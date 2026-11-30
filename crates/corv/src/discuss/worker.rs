@@ -1078,10 +1078,13 @@ async fn cancel_turn(
         session,
         position_allocator,
         awaiting_turn,
-        activity_update_tx,
         usage,
         ..
     } = state;
+    if *awaiting_turn {
+        let _ = reply.send(Ok(()));
+        return Ok(());
+    }
     if let Some(terminal) = agent_node_terminal.take() {
         let _ = terminal.send(AgentNodeTerminalResult::Failed {
             error: DiscussError::SessionCancelled { discuss_session_id },
@@ -1114,7 +1117,7 @@ async fn cancel_turn(
         usage.bind_assistant_position(assistant_position);
     }
     session.cancel(CancelNotification::new(session.session_id().clone()))?;
-    set_turn_activity(awaiting_turn, true, activity_update_tx, discuss_session_id).await?;
+    // The cancel notification does not end the in-flight prompt. Its response releases the worker.
     let _ = reply.send(Ok(()));
     Ok(())
 }

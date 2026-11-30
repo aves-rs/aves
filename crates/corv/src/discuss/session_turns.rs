@@ -328,7 +328,7 @@ impl Actor {
         if !self.server_running {
             return Err(DiscussError::ShuttingDown);
         }
-        // A cancel always leaves the session idle, even when no live turn is left to stop.
+        // Without a worker there is no prompt response left to wait for.
         let Some(entry) = self.worker_registry.get(&discuss_session_id) else {
             self.publish_turn_ended(discuss_session_id).await;
             return Ok(DiscussResponse::Success);
@@ -349,7 +349,7 @@ impl Actor {
             return Ok(DiscussResponse::Success);
         }
         match timeout(CANCEL_TURN_DEADLINE, reply_rx).await {
-            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Ok(()))) => return Ok(DiscussResponse::Success),
             Ok(Ok(Err(error))) => return Err(error),
             Ok(Err(_)) => {
                 self.recover_cancel_turn_worker(discuss_session_id, DiscussError::OneshotReply)

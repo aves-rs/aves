@@ -7103,6 +7103,31 @@ async fn removing_a_worker_mid_turn_publishes_the_turn_end() {
     ));
 }
 
+#[tokio::test]
+async fn cancellation_acknowledgement_does_not_publish_idle_for_a_live_turn() {
+    let (bus_requester, _mock) = MockBus::new(8);
+    let (broadcast_tx, mut broadcasts) = mpsc::channel(4);
+    let (_, receiver) = mpsc::channel(1);
+    let mut actor = make_actor(receiver, HashMap::new(), bus_requester, broadcast_tx).await;
+    let id = DiscussSessionId::new();
+    let (command_tx, mut commands) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        let Some(WorkerCommand::CancelTurn { reply }) = commands.recv().await else {
+            panic!("expected a cancel command");
+        };
+        reply.send(Ok(())).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut entry = test_worker_entry(command_tx, task);
+    entry.active_turn = true;
+    actor.worker_registry.insert(id, entry);
+
+    assert!(matches!(actor.handle_cancel_turn(id).await, Ok(DiscussResponse::Success)));
+    assert!(actor.worker_registry[&id].active_turn);
+    assert!(broadcasts.try_recv().is_err());
+    actor.worker_registry.remove(&id).unwrap().join_handle.abort();
+}
+
 /// Cancelling a session with no live turn still leaves subscribers with an idle session.
 #[tokio::test]
 async fn cancel_without_a_live_turn_publishes_idle() {

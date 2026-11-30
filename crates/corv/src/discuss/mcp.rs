@@ -1,4 +1,4 @@
-//! Discuss-owned MCP tool collation and the service shared by ACP and HTTP transports.
+//! Discuss-owned MCP collation and the service shared by ACP and HTTP transports.
 
 use std::str::FromStr;
 use std::{collections::HashSet, error::Error, fmt::Debug, future::Future, pin::Pin, sync::Arc};
@@ -11,7 +11,8 @@ use rmcp::ServiceExt;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData, Implementation, JsonObject,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use schemars::Schema;
@@ -296,6 +297,22 @@ pub(super) async fn compose_custom_mcps(
 
 pub(super) type DetailProjection<E> = fn(&E) -> Value;
 
+/// Names of the published resource operations for one MCP route.
+#[derive(Clone, Copy, Debug)]
+pub struct McpResourceDesignation {
+    /// Domain route slug.
+    pub route_slug: &'static str,
+    /// Operation listing resources.
+    pub list_operation: &'static str,
+    /// Operation reading one resource.
+    pub read_operation: &'static str,
+}
+
+struct McpResources<E: 'static> {
+    list: &'static RequestOperationDescriptor<BusRpcContext, E>,
+    read: &'static RequestOperationDescriptor<BusRpcContext, E>,
+}
+
 /// A collated tool retains the SDK payload and its generated bus descriptor.
 struct McpToolSpec<E: 'static> {
     tool: Tool,
@@ -305,6 +322,7 @@ struct McpToolSpec<E: 'static> {
 
 pub(super) struct McpSpec<E: 'static> {
     tools: Vec<McpToolSpec<E>>,
+    resources: Option<McpResources<E>>,
 }
 
 impl<E: 'static> McpSpec<E> {
@@ -325,32 +343,56 @@ pub(super) struct McpDomainSpec<E: 'static> {
 #[derive(Clone)]
 pub(super) struct HttpMcpBearer(pub(super) Jwt);
 
+#[cfg(test)]
 pub(super) fn collate_mcp_specs<E: 'static>(
     publications: &[DomainPublication<BusRpcContext, E>],
 ) -> Result<Vec<McpDomainSpec<E>>, McpCollationError> {
+    collate_mcp_specs_with_resources(publications, &[])
+}
+
+pub(super) fn collate_mcp_specs_with_resources<E: 'static>(
+    publications: &[DomainPublication<BusRpcContext, E>],
+    designations: &[McpResourceDesignation],
+) -> Result<Vec<McpDomainSpec<E>>, McpCollationError> {
+    let mut designated_routes = HashSet::new();
+    for item in designations {
+        if !designated_routes.insert(item.route_slug) {
+            return Err(McpCollationError::DuplicateResourceDesignation { route_slug: item.route_slug.to_owned() });
+        }
+        if !publications.iter().any(|domain| domain.route_slug == item.route_slug) {
+            return Err(McpCollationError::MissingResourceOperation { operation: item.list_operation.to_owned() });
+        }
+    }
     publications
         .iter()
         .map(|domain| {
             let mut tools = Vec::new();
+            let mut names = HashSet::new();
             let operations: &'static [_] = domain.operations;
+            let resources = designations.iter().find(|item| item.route_slug == domain.route_slug).map(|item| {
+                let resolve = |name: &str| operations.iter().find(|op| op.mcp_eligible && op.operation == name)
+                    .ok_or_else(|| McpCollationError::MissingResourceOperation { operation: name.to_owned() });
+                Ok::<_, McpCollationError>(McpResources { list: resolve(item.list_operation)?, read: resolve(item.read_operation)? })
+            }).transpose()?;
             for descriptor in operations
                 .iter()
                 .filter(|descriptor| descriptor.mcp_eligible)
             {
-                if tools
-                    .iter()
-                    .any(|tool: &McpToolSpec<E>| tool.descriptor.operation == descriptor.operation)
-                {
+                if !names.insert(descriptor.operation) {
                     return Err(McpCollationError::DuplicateQualifiedName {
                         qualified_operation: descriptor.qualified_operation.to_owned(),
                     });
+                }
+                // Resource providers are intentionally not exposed as tools.
+                if resources.as_ref().is_some_and(|r| std::ptr::eq(r.list, descriptor) || std::ptr::eq(r.read, descriptor)) {
+                    continue;
                 }
                 tools.push(build_mcp_tool(descriptor)?);
             }
             Ok(McpDomainSpec {
                 server_name: domain.server_name,
                 route_slug: domain.route_slug,
-                spec: Arc::new(McpSpec { tools }),
+                spec: Arc::new(McpSpec { tools, resources }),
             })
         })
         .collect()
@@ -380,7 +422,7 @@ fn build_mcp_tool<E: 'static>(
     })
 }
 
-/// Builds native Discuss MCP services from generated domain publications.
+/// Builds tools-only native services. Use `discuss_mcp_domains_with_resources` for resources.
 pub fn discuss_mcp_domains<E>(
     publications: &[DomainPublication<BusRpcContext, E>],
     error_details: fn(&E) -> Value,
@@ -389,7 +431,19 @@ pub fn discuss_mcp_domains<E>(
 where
     E: Error + Send + Sync + 'static,
 {
-    let domains = collate_mcp_specs(publications)?;
+    discuss_mcp_domains_with_resources(publications, &[], error_details, application_name)
+}
+
+/// Builds native services with designated resource operations.
+pub fn discuss_mcp_domains_with_resources<E>(
+    publications: &[DomainPublication<BusRpcContext, E>],
+    designations: &[McpResourceDesignation],
+    error_details: fn(&E) -> Value,
+    application_name: &'static str,
+) -> Result<Vec<DiscussMcpDomain>, DiscussError>
+where E: Error + Send + Sync + 'static,
+{
+    let domains = collate_mcp_specs_with_resources(publications, designations)?;
     Ok(domains
         .into_iter()
         .map(|domain| DiscussMcpDomain {
@@ -462,12 +516,75 @@ impl<E: 'static> ApplicationMcpService<E> {
     }
 }
 
+impl<E: Error + Send + Sync + 'static> ApplicationMcpService<E> {
+    fn tools_list(&self) -> ListToolsResult {
+        ListToolsResult::with_all_items(self.spec.tools.iter().map(|tool| tool.tool.clone()).collect())
+    }
+
+    async fn call_tool_for(&self, request: CallToolRequestParams, bearer: Option<&HttpMcpBearer>) -> Result<CallToolResponse, ErrorData> {
+        let tool_name = request.name.as_ref();
+        let tool = resolve_mcp_tool(&self.spec, tool_name)?;
+        let arguments = Value::Object(request.arguments.unwrap_or_default());
+        tracing::debug!(route = tool_name, parameters = %arguments, "MCP route request");
+        let context = self.context.with_jwt(select_request_jwt(bearer, &self.worker_jwt));
+        match dispatch_selected_tool(tool, context, arguments).await {
+            Ok(value) => {
+                tracing::debug!(result = %truncated_debug(&value), "MCP route success");
+                Ok(mcp_success_response(tool.image_response, value).into())
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "MCP route error");
+                Ok(mcp_tool_error(&error, self.error_details).into())
+            }
+        }
+    }
+
+    async fn dispatch_resource(
+        &self,
+        descriptor: &'static RequestOperationDescriptor<BusRpcContext, E>,
+        bearer: Option<&HttpMcpBearer>,
+        arguments: Value,
+    ) -> Result<Value, ErrorData> {
+        let context = self.context.with_jwt(select_request_jwt(bearer, &self.worker_jwt));
+        (descriptor.dispatch)(context, arguments).await.map_err(|error| {
+            ErrorData::internal_error(error.to_string(), Some(serde_json::json!({ "error": (self.error_details)(&error), "message": error.to_string() })))
+        })
+    }
+
+    async fn list_resources_for(&self, bearer: Option<&HttpMcpBearer>) -> Result<ListResourcesResult, ErrorData> {
+        let resources = self.spec.resources.as_ref().ok_or_else(|| ErrorData::method_not_found::<rmcp::model::ListResourcesRequestMethod>())?;
+        let value = self.dispatch_resource(resources.list, bearer, serde_json::json!({})).await?;
+        let items: Vec<Resource> = serde_json::from_value(value.get("resources").cloned().unwrap_or(Value::Null))
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(ListResourcesResult::with_all_items(items))
+    }
+
+    async fn read_resource_for(&self, uri: &str, bearer: Option<&HttpMcpBearer>) -> Result<ReadResourceResponse, ErrorData> {
+        let resources = self.spec.resources.as_ref().ok_or_else(|| ErrorData::method_not_found::<rmcp::model::ReadResourceRequestMethod>())?;
+        let value = self.dispatch_resource(resources.read, bearer, serde_json::json!({"uri": uri})).await?;
+        let contents = value.get("contents").filter(|value| !value.is_null())
+            .ok_or_else(|| ErrorData::resource_not_found("resource not found", None))?;
+        let contents: ResourceContents = serde_json::from_value(contents.clone())
+            .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        Ok(ReadResourceResult::new(vec![contents]).into())
+    }
+}
+
+fn request_bearer(context: &RequestContext<RoleServer>) -> Option<&HttpMcpBearer> {
+    context.extensions.get::<Parts>().and_then(|parts| parts.extensions.get::<HttpMcpBearer>())
+}
+
 impl<E: 'static> ServerHandler for ApplicationMcpService<E>
 where
     E: Error + Send + Sync + 'static,
 {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let capabilities = if self.spec.resources.is_some() {
+            ServerCapabilities::builder().enable_tools().enable_resources().build()
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
+        };
+        ServerConfig::new(capabilities)
             .with_protocol_version(ProtocolVersion::V_2025_03_26)
             .with_server_info(Implementation::new(self.application_name, env!("CARGO_PKG_VERSION")))
             .with_instructions("Application tools")
@@ -478,19 +595,22 @@ where
         request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let tools: Vec<_> = self
-            .spec
-            .tools
-            .iter()
-            .map(|tool| tool.tool.clone())
-            .collect();
+        let result = self.tools_list();
         tracing::debug!(
             route = "tools/list",
             parameters = %truncated_debug(&request),
-            tool_count = tools.len(),
+            tool_count = result.tools.len(),
             "MCP route request"
         );
-        Ok(ListToolsResult::with_all_items(tools))
+        Ok(result)
+    }
+
+    async fn list_resources(&self, _request: Option<PaginatedRequestParams>, context: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
+        self.list_resources_for(request_bearer(&context)).await
+    }
+
+    async fn read_resource(&self, request: ReadResourceRequestParams, context: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
+        self.read_resource_for(&request.uri, request_bearer(&context)).await
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -502,27 +622,7 @@ where
         request: CallToolRequestParams,
         request_context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let tool_name = request.name.as_ref();
-        let tool = resolve_mcp_tool(&self.spec, tool_name)?;
-        let arguments = Value::Object(request.arguments.unwrap_or_default());
-        tracing::debug!(route = tool_name, parameters = %arguments, "MCP route request");
-        let bearer = request_context
-            .extensions
-            .get::<Parts>()
-            .and_then(|parts| parts.extensions.get::<HttpMcpBearer>());
-        let context = self
-            .context
-            .with_jwt(select_request_jwt(bearer, &self.worker_jwt));
-        match dispatch_selected_tool(tool, context, arguments).await {
-            Ok(value) => {
-                tracing::debug!(result = %truncated_debug(&value), "MCP route success");
-                Ok(mcp_success_response(tool.image_response, value).into())
-            }
-            Err(error) => {
-                tracing::error!(error = %error, "MCP route error");
-                Ok(mcp_tool_error(&error, self.error_details).into())
-            }
-        }
+        self.call_tool_for(request, request_bearer(&request_context)).await
     }
 }
 
@@ -651,6 +751,12 @@ fn truncated_debug(value: &(impl Debug + ?Sized)) -> String {
 /// Structural failures while collating generated MCP operation metadata.
 #[derive(Debug, Error)]
 pub(super) enum McpCollationError {
+    /// More than one designation targets the same route.
+    #[error("duplicate MCP resource designation: {route_slug}")]
+    DuplicateResourceDesignation { route_slug: String },
+    /// A resource provider operation is not published.
+    #[error("missing MCP resource operation: {operation}")]
+    MissingResourceOperation { operation: String },
     /// Two eligible operations share one domain-local tool name.
     #[error("duplicate qualified MCP tool name: {qualified_operation}")]
     DuplicateQualifiedName { qualified_operation: String },
@@ -781,6 +887,51 @@ mod tests {
 
     fn io_error_details(error: &std::io::Error) -> Value {
         json!({ "kind": format!("{:?}", error.kind()) })
+    }
+
+    fn resource_list_dispatch(_: BusRpcContext, _: Value) -> OperationDispatchFuture<std::io::Error> {
+        Box::pin(async { Ok(json!({ "resources": [
+            { "uri": "test://one", "name": "one", "mimeType": "text/plain" },
+            { "uri": "test://two", "name": "two", "description": "second" }
+        ] })) })
+    }
+
+    fn resource_read_dispatch(_: BusRpcContext, arguments: Value) -> OperationDispatchFuture<std::io::Error> {
+        Box::pin(async move {
+            match arguments.get("uri").and_then(Value::as_str) {
+                Some("test://one") => Ok(json!({ "contents": { "uri": "test://one", "mimeType": "text/plain", "text": "content" } })),
+                Some("test://failure") => Err(std::io::Error::other("typed descriptor failure")),
+                _ => Ok(json!({ "contents": null })),
+            }
+        })
+    }
+
+    static RESOURCE_OPERATIONS: [RequestOperationDescriptor<BusRpcContext, std::io::Error>; 2] = [
+        RequestOperationDescriptor {
+            domain: "resource", operation: "listResources", qualified_operation: "resource.listResources",
+            canonical_variant: "Resource::List", kind: RequestOperationKind::Query, mcp_eligible: true,
+            input_type: "Input", response_type: "Output", response_variant: "List", input_schema,
+            output_schema: object_output_schema, dispatch: resource_list_dispatch,
+        },
+        RequestOperationDescriptor {
+            domain: "resource", operation: "readResource", qualified_operation: "resource.readResource",
+            canonical_variant: "Resource::Read", kind: RequestOperationKind::Query, mcp_eligible: true,
+            input_type: "Input", response_type: "Output", response_variant: "Read", input_schema,
+            output_schema: object_output_schema, dispatch: resource_read_dispatch,
+        },
+    ];
+
+    static RESOURCE_PUBLICATION: [DomainPublication<BusRpcContext, std::io::Error>; 1] = [DomainPublication {
+        server_name: "Resource", route_slug: "resource", operations: &RESOURCE_OPERATIONS,
+    }];
+
+    const RESOURCE_DESIGNATION: McpResourceDesignation = McpResourceDesignation {
+        route_slug: "resource", list_operation: "listResources", read_operation: "readResource",
+    };
+
+    fn resource_service(designations: &[McpResourceDesignation]) -> ApplicationMcpService<std::io::Error> {
+        let domains = collate_mcp_specs_with_resources(&RESOURCE_PUBLICATION, designations).unwrap();
+        ApplicationMcpService::new(domains[0].spec.clone(), BusRpcContext::unavailable(), Jwt::from_opaque("worker".into()), io_error_details, "test")
     }
 
     static SYNTHETIC_OPERATIONS: [RequestOperationDescriptor<BusRpcContext, std::io::Error>; 1] =
@@ -1145,6 +1296,7 @@ mod tests {
     fn tool_lookup_is_domain_local_and_unknown_names_never_dispatch() {
         let spec = McpSpec {
             tools: vec![build_mcp_tool(descriptor()).expect("valid descriptor")],
+            resources: None,
         };
         let error = match resolve_mcp_tool(&spec, "missing") {
             Err(error) => error,
@@ -1161,6 +1313,77 @@ mod tests {
         assert_eq!(domains[1].spec.tools.len(), 1);
         assert!(domains[2].spec.tools.is_empty());
         assert!(!Arc::ptr_eq(&domains[0].spec, &domains[1].spec));
+    }
+
+    #[test]
+    fn resource_designations_resolve_and_remove_only_the_designated_tools() {
+        let designation = McpResourceDesignation { route_slug: "synthetic", list_operation: "read", read_operation: "read" };
+        let domains = collate_mcp_specs_with_resources(&SYNTHETIC_PUBLICATIONS, &[designation]).unwrap();
+        assert!(domains[0].spec.resources.is_some());
+        assert!(resolve_mcp_tool(&domains[0].spec, "read").is_err());
+        assert!(domains[1].spec.resources.is_none());
+        assert!(resolve_mcp_tool(&domains[1].spec, "read").is_ok());
+        let missing = McpResourceDesignation { read_operation: "missing", ..designation };
+        assert!(matches!(collate_mcp_specs_with_resources(&SYNTHETIC_PUBLICATIONS, &[missing]), Err(McpCollationError::MissingResourceOperation { .. })));
+    }
+
+    #[test]
+    fn resource_capability_is_only_advertised_for_designated_domains() {
+        let designation = McpResourceDesignation { route_slug: "synthetic", list_operation: "read", read_operation: "read" };
+        let domains = collate_mcp_specs_with_resources(&SYNTHETIC_PUBLICATIONS, &[designation]).unwrap();
+        for (index, domain) in domains.iter().enumerate() {
+            let service = ApplicationMcpService::new(domain.spec.clone(), BusRpcContext::unavailable(), Jwt::from_opaque("worker".into()), io_error_details, "test");
+            let info = service.get_info();
+            assert_eq!(info.protocol_version, ProtocolVersion::V_2025_03_26);
+            assert!(info.capabilities.tools.is_some());
+            assert_eq!(info.capabilities.resources.is_some(), index == 0);
+            if let Some(resources) = info.capabilities.resources {
+                assert_ne!(resources.subscribe, Some(true));
+                assert_ne!(resources.list_changed, Some(true));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resources_list_and_read_project_the_designated_responses() {
+        let service = resource_service(&[RESOURCE_DESIGNATION]);
+        let bearer = HttpMcpBearer(Jwt::from_opaque("http-token".into()));
+        assert!(service.tools_list().tools.is_empty());
+        let request: CallToolRequestParams = serde_json::from_value(json!({"name":"listResources", "arguments":{}})).unwrap();
+        assert_eq!(service.call_tool_for(request, None).await.unwrap_err().message, "unknown MCP tool: listResources");
+        let list = service.list_resources_for(Some(&bearer)).await.unwrap();
+        assert_eq!(list.next_cursor, None);
+        assert_eq!(list.resources.len(), 2);
+        assert_eq!(list.resources[0].uri, "test://one");
+        assert_eq!(list.resources[0].mime_type.as_deref(), Some("text/plain"));
+        assert_eq!(list.resources[1].description.as_deref(), Some("second"));
+        let read = service.read_resource_for("test://one", None).await.unwrap();
+        let value = serde_json::to_value(read).unwrap();
+        assert_eq!(value["contents"][0], json!({ "uri": "test://one", "mimeType": "text/plain", "text": "content" }));
+        assert_eq!(service.read_resource_for("test://missing", None).await.unwrap_err().code.0, -32002);
+        let error = service.read_resource_for("test://failure", Some(&bearer)).await.unwrap_err();
+        assert_eq!(error.code.0, -32603);
+        assert_eq!(error.data, Some(json!({"error": {"kind": "Other"}, "message": "typed descriptor failure"})));
+    }
+
+    #[tokio::test]
+    async fn legacy_no_designation_preserves_all_tools_and_dispatch() {
+        let domains = discuss_mcp_domains(&RESOURCE_PUBLICATION, io_error_details, "test").unwrap();
+        assert_eq!(domains.len(), 1);
+        let service = resource_service(&[]);
+        let info = service.get_info();
+        assert!(info.capabilities.tools.is_some());
+        assert!(info.capabilities.resources.is_none());
+        assert_eq!(service.tools_list().tools.len(), 2);
+        for name in ["listResources", "readResource"] {
+            assert!(service.get_tool(name).is_some());
+            let request: CallToolRequestParams = serde_json::from_value(json!({"name": name, "arguments": {"uri":"test://one"}})).unwrap();
+            let result = service.call_tool_for(request, None).await.unwrap();
+            let value = serde_json::to_value(result).unwrap();
+            assert!(value["structuredContent"].get(if name == "listResources" { "resources" } else { "contents" }).is_some());
+        }
+        assert!(resolve_mcp_tool(&service.spec, "missing").is_err());
+        assert_eq!(service.list_resources_for(None).await.unwrap_err().code.0, -32601);
     }
 
     #[test]

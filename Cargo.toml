@@ -25,6 +25,8 @@ aves-kea = { path = "crates/kea" }
 
 [workspace.dependencies]
 agent-client-protocol = { version = "=5.5.1" }
+android-native-keyring-store = { version = "=2.0.0" }
+apple-native-keyring-store = { version = "=1.0.3", features = ["protected"] }
 arc-malachitebft-app-channel = { version = "=0.8.2" }
 arc-malachitebft-codec = { version = "=0.8.2" }
 arc-malachitebft-config = { version = "=0.8.2" }

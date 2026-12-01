@@ -1,5 +1,5 @@
 use iroh::SecretKey;
-use keyring::Entry;
+use keyring_core::Entry;
 
 #[cfg(all(target_os = "linux", feature = "keyring", not(test)))]
 use zbus_secret_service_keyring_store::cred::Wrapper;
@@ -34,6 +34,7 @@ impl MachineIdentityKeyring {
             return Err(AvesAuthError::EmptyKeyringNamespace);
         }
 
+        Self::initialize_store()?;
         let entry = Entry::new(namespace, MACHINE_IDENTITY_ENTRY)?;
         let secret_key = Self::load_or_create_entry(&entry)?;
         #[cfg(all(target_os = "linux", feature = "keyring"))]
@@ -47,7 +48,7 @@ impl MachineIdentityKeyring {
         let mut application = namespace.chars();
         let first = application.next().expect("validated nonempty namespace");
         let label = format!("{}{} - Machine Identity", first.to_uppercase(), application.as_str());
-        let result = entry.inner.get_credential().and_then(|entry| {
+        let result = entry.get_credential().and_then(|entry| {
             if let Some(credential) = entry.as_any().downcast_ref::<Wrapper>()
                 && credential.get_label()? != label
             {
@@ -65,12 +66,24 @@ impl MachineIdentityKeyring {
         use keyring_core::api::CredentialStoreApi;
 
         if let Some(store) = &self.mock_store {
-            return Ok(Entry {
-                inner: store.build(&self.namespace, MACHINE_IDENTITY_ENTRY, None)?,
-            });
+            return Ok(store.build(&self.namespace, MACHINE_IDENTITY_ENTRY, None)?);
         }
 
+        Self::initialize_store()?;
         Ok(Entry::new(&self.namespace, MACHINE_IDENTITY_ENTRY)?)
+    }
+
+    fn initialize_store() -> Result<(), AvesAuthError> {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        keyring::v1::Entry::store_status()
+            .as_ref()
+            .map_err(|error| keyring::Error::PlatformFailure(Box::new(std::io::Error::other(error.to_string()))))?;
+
+        #[cfg(target_os = "android")]
+        keyring_core::set_default_store(android_native_keyring_store::Store::new()?);
+        #[cfg(target_os = "ios")]
+        keyring_core::set_default_store(apple_native_keyring_store::protected::Store::new()?);
+        Ok(())
     }
 
     fn validated_secret(secret: Vec<u8>) -> Result<SecretKey, AvesAuthError> {
@@ -117,10 +130,9 @@ impl MachineIdentityKeyring {
         }
 
         let entry = if let Some(store) = &mock_store {
-            Entry {
-                inner: store.build(namespace, MACHINE_IDENTITY_ENTRY, None)?,
-            }
+            store.build(namespace, MACHINE_IDENTITY_ENTRY, None)?
         } else {
+            Self::initialize_store()?;
             Entry::new(namespace, MACHINE_IDENTITY_ENTRY)?
         };
         let secret_key = Self::load_or_create_entry(&entry)?;

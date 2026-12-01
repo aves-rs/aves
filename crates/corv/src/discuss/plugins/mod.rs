@@ -28,17 +28,16 @@ use serde_json::{Map, Value};
 
 use super::assets::markdown_metadata;
 use super::error::DiscussError;
-use super::launch_types::{
-    LaunchLimitation, LaunchLimitationReason, LaunchLimitationSubject, LaunchPermissionOutcome, SessionLaunchConfig,
-};
+use super::launch_types::{LaunchLimitation, LaunchLimitationReason, LaunchLimitationSubject, SessionLaunchConfig};
 use super::library::{
     AgentDefinition, AgentId, AgentRole, AgentSelectionView, AssetLibrary, CustomAgentDefinition,
     CustomSkillDefinition, SkillBundleFile, SkillDefinition, SkillId, TeamDefinition,
 };
+use super::policy::{LevelSupport, PolicyEntry, PolicyLevel, ProviderPolicyCapabilities};
 use super::types::{DiscussConfigOption, DiscussConfigOptionValue, DiscussMemberOverrides, DiscussUtilityPayload};
 use super::usage::{DiscussUsageEvidence, UsageCaptureEvent, capture_standard_usage};
 use files::{RenderedFile, write_rendered_files};
-pub(super) use launch::{LaunchContext, LaunchPreparation, LaunchSelections, intersect_rules, merge_metadata};
+pub(super) use launch::{LaunchContext, LaunchPreparation, LaunchSelections, merge_metadata};
 pub use subagents::SubagentTracker;
 
 /// Input category bit, shared by guaranteed and incomplete category masks.
@@ -81,6 +80,13 @@ use opencode::{OPENCODE_PLUGIN_NAME, OpenCodeCaptureState, PLUGIN as OPENCODE_AG
 /// Plugins must not merge these values with Provider defaults. An entry is
 /// present only when a Team member has an explicit, non-default override.
 pub type ConfigSettings = BTreeMap<String, String>;
+
+/// Ordered policy entries for one agent's destination.
+#[derive(Clone, Debug)]
+pub struct AgentPolicyEmission {
+    pub agent_id: String,
+    pub entries: Vec<PolicyEntry>,
+}
 
 pub(super) fn append_installed_instructions(
     plugin: &dyn DiscussAgentPlugin,
@@ -566,18 +572,6 @@ pub trait DiscussAgentPlugin: Sync {
         config: &SessionLaunchConfig,
     ) -> Result<LaunchPreparation, DiscussError> {
         let mut limitations = Vec::new();
-        if let Some(rules) = intersect_rules(&config.rule_sources) {
-            for rule in rules.rules {
-                limitations.push(LaunchLimitation {
-                    subject: LaunchLimitationSubject::Permission {
-                        operation: rule.operation,
-                        requested: rule.effect,
-                        actual: LaunchPermissionOutcome::Inherited,
-                    },
-                    reason: LaunchLimitationReason::InheritedUnverifiedConfiguration,
-                });
-            }
-        }
         for index in 0..config.plugin_references.len() {
             limitations.push(LaunchLimitation {
                 subject: LaunchLimitationSubject::PluginReference { index },
@@ -700,6 +694,43 @@ pub trait DiscussAgentPlugin: Sync {
         member_settings: Option<&ConfigSettings>,
     ) -> Result<Vec<RenderedFile>, DiscussError>;
 
+    /// Render policy only when this provider explicitly supports it.
+    fn render_agent_with_policy(
+        &self,
+        library: AssetLibrary,
+        agent_id: &AgentId,
+        member_settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<Vec<RenderedFile>, DiscussError> {
+        if policy.is_some_and(|policy| !policy.entries.is_empty()) {
+            return Err(DiscussError::UnsupportedCapability {
+                capability: "agent policy emission".to_owned(),
+            });
+        }
+        self.render_agent(library, agent_id, member_settings)
+    }
+
+    /// Native destination for an agent, if policy emission is supported.
+    fn agent_target_path(&self, _root: &Path, _agent_id: &AgentId) -> Option<PathBuf> {
+        None
+    }
+
+    /// Policy levels and schema this provider can emit.
+    fn policy_capabilities(&self) -> ProviderPolicyCapabilities {
+        ProviderPolicyCapabilities {
+            provider: self.workspace_label().to_owned(),
+            payload_schema: Value::Null,
+            levels: [PolicyLevel::Team, PolicyLevel::AgentGlobal, PolicyLevel::AgentProject]
+                .into_iter()
+                .map(|level| LevelSupport {
+                    level,
+                    emittable: false,
+                    reason: Some("Policy emission is unsupported".to_owned()),
+                })
+                .collect(),
+        }
+    }
+
     /// Render one complete skill bundle without writing it.
     fn render_skill(&self, skill: &SkillDefinition) -> Result<Vec<RenderedFile>, DiscussError>;
 
@@ -748,6 +779,45 @@ pub trait DiscussAgentPlugin: Sync {
         )
     }
 
+    /// Materialize one member using its resolved policy.
+    fn install_team_member_with_policy(
+        &self,
+        library: AssetLibrary,
+        root: &Path,
+        agent_id: &AgentId,
+        member_settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<(), DiscussError> {
+        let settings = member_settings.filter(|settings| !settings.is_empty());
+        write_rendered_files(
+            self.workspace_label(),
+            root,
+            &self.render_agent_with_policy(library, agent_id, settings, policy)?,
+        )
+    }
+
+    /// Materialize each team member with its own policy and settings.
+    fn install_team_with_member_overrides_with_policy(
+        &self,
+        library: AssetLibrary,
+        root: &Path,
+        team: &TeamDefinition,
+        member_settings: &BTreeMap<AgentId, ConfigSettings>,
+        policies: &BTreeMap<AgentId, AgentPolicyEmission>,
+    ) -> Result<(), DiscussError> {
+        let mut files = Vec::new();
+        for id in once(&team.leader).chain(&team.followers) {
+            let settings = member_settings
+                .get(id)
+                .filter(|settings| !settings.is_empty());
+            files.extend(self.render_agent_with_policy(library, id, settings, policies.get(id))?);
+        }
+        for id in &team.skills {
+            files.extend(self.render_skill(resolve_skill(library, id)?)?);
+        }
+        write_rendered_files(self.workspace_label(), root, &files)
+    }
+
     /// Remove a canonical Team while retaining assets shared by another Team.
     fn destroy_team(
         &self,
@@ -793,6 +863,23 @@ pub trait DiscussAgentPlugin: Sync {
     ) -> Result<(), DiscussError> {
         let file = render_agent_file(&AgentSelectionView::from_custom(agent, role), member_settings)?;
         write_rendered_files(DEFAULT_PLUGIN_NAME, root, &[file])
+    }
+
+    /// Materialize an owned agent without dropping a non-empty policy.
+    fn install_custom_agent_with_policy(
+        &self,
+        root: &Path,
+        agent: &CustomAgentDefinition,
+        role: Option<AgentRole>,
+        member_settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<(), DiscussError> {
+        if policy.is_some_and(|policy| !policy.entries.is_empty()) {
+            return Err(DiscussError::UnsupportedCapability {
+                capability: "agent policy emission".to_owned(),
+            });
+        }
+        self.install_custom_agent(root, agent, role, member_settings)
     }
 
     /// Materialize an owned skill using the default workspace layout.

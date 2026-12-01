@@ -1,27 +1,28 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v1::schema::{Meta, ToolCall, ToolCallStatus, ToolCallUpdate};
 use serde::{Deserialize, Serialize};
-use serde_json::{Error as JsonError, Value};
+use serde_json::Value;
 
 use super::super::error::DiscussError;
 use super::super::launch_types::{
-    Effect, LaunchLimitation, LaunchLimitationReason, LaunchLimitationSubject, Operation, SessionLaunchConfig,
+    LaunchLimitation, LaunchLimitationReason, LaunchLimitationSubject, SessionLaunchConfig,
 };
 use super::super::library::{
     AgentId, AgentRole, AgentSelectionView, AssetLibrary, CustomAgentDefinition, CustomSkillDefinition,
     SkillDefinition, SkillId,
 };
+use super::super::policy::{LevelSupport, PolicyLevel, ProviderPolicyCapabilities};
 use super::super::types::DiscussUtilityPayload;
 use super::files::{RenderedFile, write_rendered_files};
 use super::launch;
 use super::subagents::{SubagentObservation, tool_status_state};
 use super::{
-    BILLING_INPUT, BILLING_OUTPUT, BILLING_TOTAL, BillingCategorySemantics, ConfigSettings, ConnectionStrategy,
-    DiscussAgentPlugin, LaunchContext, LaunchPreparation, ManagedConfig, PluginCaptureState, PrimaryAgentSelection,
-    json_object, markdown_metadata, remove_file, render_skill_contents, render_skill_file, resolve_agent,
+    AgentPolicyEmission, BILLING_INPUT, BILLING_OUTPUT, BILLING_TOTAL, BillingCategorySemantics, ConfigSettings,
+    ConnectionStrategy, DiscussAgentPlugin, LaunchContext, LaunchPreparation, ManagedConfig, PluginCaptureState,
+    PrimaryAgentSelection, json_object, markdown_metadata, remove_file, render_skill_contents, render_skill_file,
+    resolve_agent,
 };
 
 pub const CLAUDE_PLUGIN_NAME: &str = "claude-acp";
@@ -44,31 +45,55 @@ struct AgentFrontmatter<'a> {
     settings: BTreeMap<String, String>,
 }
 
-#[derive(Default, Serialize)]
-struct Permissions {
-    allow: Vec<&'static str>,
-    ask: Vec<&'static str>,
-    deny: Vec<&'static str>,
-}
-
-#[derive(Serialize)]
-struct Settings {
-    permissions: Permissions,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeOptions<'a> {
-    settings: &'a Path,
-    disallowed_tools: &'a [&'static str],
-}
-
-#[derive(Serialize)]
-struct ClaudeCode<'a> {
-    options: ClaudeOptions<'a>,
-}
-
 impl DiscussAgentPlugin for ClaudePlugin {
+    fn policy_capabilities(&self) -> ProviderPolicyCapabilities {
+        policy_capabilities(CLAUDE_PLUGIN_NAME, true, &["default", "acceptEdits", "plan", "dontAsk"])
+    }
+
+    fn agent_target_path(&self, root: &Path, id: &AgentId) -> Option<PathBuf> {
+        Some(root.join(self.installed_agent_path(id)))
+    }
+
+    fn render_agent_with_policy(
+        &self,
+        library: AssetLibrary,
+        id: &AgentId,
+        settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<Vec<RenderedFile>, DiscussError> {
+        let mut files = self.render_agent(library, id, settings)?;
+        apply_policy(
+            &mut files[0],
+            id,
+            settings,
+            policy,
+            true,
+            false,
+            &["default", "acceptEdits", "plan", "dontAsk"],
+        )?;
+        Ok(files)
+    }
+
+    fn install_custom_agent_with_policy(
+        &self,
+        root: &Path,
+        agent: &CustomAgentDefinition,
+        role: Option<AgentRole>,
+        settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<(), DiscussError> {
+        let mut file = render_agent(&AgentSelectionView::from_custom(agent, role), settings)?;
+        apply_policy(
+            &mut file,
+            &agent.id,
+            settings,
+            policy,
+            true,
+            false,
+            &["default", "acceptEdits", "plan", "dontAsk"],
+        )?;
+        write_rendered_files(CLAUDE_PLUGIN_NAME, root, &[file])
+    }
     fn managed_config(&self) -> Option<ManagedConfig> {
         Some(ManagedConfig::WorkspaceFile {
             plugin: CLAUDE_PLUGIN_NAME,
@@ -99,7 +124,7 @@ impl DiscussAgentPlugin for ClaudePlugin {
 
     fn launch_preparation(
         &self,
-        context: &LaunchContext,
+        _context: &LaunchContext,
         config: &SessionLaunchConfig,
     ) -> Result<LaunchPreparation, DiscussError> {
         launch::validate_supplied_inputs(config)?;
@@ -112,56 +137,8 @@ impl DiscussAgentPlugin for ClaudePlugin {
                 reason: LaunchLimitationReason::UnsupportedPluginReference,
             })
             .collect();
-        let Some(rules) = launch::intersect_rules(&config.rule_sources) else {
-            return Ok(LaunchPreparation {
-                meta: None,
-                limitations,
-            });
-        };
-        let mut permissions = Permissions::default();
-        for rule in rules.rules {
-            let tools: &[&str] = match rule.operation {
-                Operation::Read => &["Read", "Glob", "Grep"],
-                Operation::Write => &["Edit", "Write", "NotebookEdit"],
-                Operation::Execute => &["Bash", "PowerShell"],
-            };
-            match rule.effect {
-                Effect::Allow => &mut permissions.allow,
-                Effect::Ask => &mut permissions.ask,
-                Effect::Deny => &mut permissions.deny,
-            }
-            .extend_from_slice(tools);
-        }
-        let settings_path = context.settings_root.join("settings.json");
-        let serialize_error = |error: JsonError| DiscussError::WorkspaceSerialize {
-            plugin: CLAUDE_PLUGIN_NAME.to_owned(),
-            path: settings_path.to_string_lossy().into_owned(),
-            format: "json".to_owned(),
-            message: error.to_string(),
-        };
-        let options = ClaudeCode {
-            options: ClaudeOptions {
-                settings: &settings_path,
-                disallowed_tools: &permissions.deny,
-            },
-        };
-        let value = serde_json::to_value(options).map_err(serialize_error)?;
-        let contents = serde_json::to_string(&Settings { permissions }).map_err(serialize_error)?;
-        fs::create_dir_all(&context.settings_root).map_err(|error| DiscussError::WorkspaceIo {
-            plugin: CLAUDE_PLUGIN_NAME.to_owned(),
-            path: context.settings_root.to_string_lossy().into_owned(),
-            message: error.to_string(),
-        })?;
-        write_rendered_files(
-            CLAUDE_PLUGIN_NAME,
-            &context.settings_root,
-            &[RenderedFile {
-                relative_path: PathBuf::from("settings.json"),
-                contents,
-            }],
-        )?;
         Ok(LaunchPreparation {
-            meta: Some([(String::from("claudeCode"), value)].into_iter().collect()),
+            meta: None,
             limitations,
         })
     }
@@ -303,6 +280,142 @@ impl DiscussAgentPlugin for ClaudePlugin {
     }
 }
 
+/// Shared conservative composition for native agent frontmatter policies.
+pub(super) fn policy_capabilities(provider: &str, deny: bool, modes: &[&str]) -> ProviderPolicyCapabilities {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "tools".into(),
+        if deny {
+            serde_json::json!({"type":"array", "items":{"type":"string", "pattern":"^[^()]+$"}})
+        } else {
+            serde_json::json!({"type":"array", "items":{"type":"string"}})
+        },
+    );
+    if deny {
+        properties.insert(
+            "disallowedTools".into(),
+            serde_json::json!({"type":"array", "items":{"type":"string", "pattern":"^[^()]+$"}}),
+        );
+    }
+    let key = if deny {
+        "permissionMode"
+    } else {
+        "commandExecutionPolicy"
+    };
+    properties.insert(key.into(), serde_json::json!({"type":"string", "enum": modes}));
+    ProviderPolicyCapabilities {
+        provider: provider.to_owned(),
+        payload_schema: serde_json::json!({"type":"object", "properties":properties, "additionalProperties":false}),
+        levels: [PolicyLevel::Team, PolicyLevel::AgentGlobal, PolicyLevel::AgentProject]
+            .into_iter()
+            .map(|level| {
+                let emittable = level != PolicyLevel::Team;
+                LevelSupport {
+                    level,
+                    emittable,
+                    reason: (!emittable)
+                        .then(|| "Team policy would follow members into other teams and standalone runs".to_owned()),
+                }
+            })
+            .collect(),
+    }
+}
+
+pub(super) fn apply_policy(
+    file: &mut RenderedFile,
+    id: &AgentId,
+    settings: Option<&ConfigSettings>,
+    policy: Option<&AgentPolicyEmission>,
+    deny: bool,
+    grok: bool,
+    modes: &[&str],
+) -> Result<(), DiscussError> {
+    let Some(policy) = policy.filter(|p| !p.entries.is_empty()) else {
+        return Ok(());
+    };
+    let invalid = |key: &str| DiscussError::Validation {
+        message: format!("agent {id}: invalid or conflicting policy key {key}"),
+    };
+    let mode_key = if deny {
+        "permissionMode"
+    } else {
+        "commandExecutionPolicy"
+    };
+    let mut tools: Option<Vec<String>> = None;
+    let mut denied: Option<Vec<String>> = None;
+    let mut mode: Option<String> = None;
+    for entry in &policy.entries {
+        let object = entry
+            .payload
+            .as_object()
+            .ok_or_else(|| invalid("payload"))?;
+        for (key, value) in object {
+            if settings.is_some_and(|s| s.contains_key(key)) {
+                return Err(invalid(key));
+            }
+            match key.as_str() {
+                "tools" | "disallowedTools" if key == "tools" || deny => {
+                    let list = value
+                        .as_array()
+                        .ok_or_else(|| invalid(key))?
+                        .iter()
+                        .map(|v| {
+                            v.as_str()
+                                .filter(|s| grok || !deny || (!s.is_empty() && !s.contains('(') && !s.contains(')')))
+                                .map(str::to_owned)
+                                .ok_or_else(|| invalid(key))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if key == "tools" {
+                        if let Some(existing) = &mut tools {
+                            existing.retain(|tool| list.contains(tool));
+                        } else {
+                            tools = Some(list);
+                        }
+                    } else {
+                        let existing = denied.get_or_insert_with(Vec::new);
+                        for tool in list {
+                            if !existing.contains(&tool) {
+                                existing.push(tool);
+                            }
+                        }
+                    }
+                }
+                k if k == mode_key => {
+                    let value = value
+                        .as_str()
+                        .filter(|v| modes.contains(v))
+                        .ok_or_else(|| invalid(key))?;
+                    if mode.as_deref().is_some_and(|old| old != value) {
+                        return Err(invalid(key));
+                    }
+                    mode = Some(value.to_owned());
+                }
+                _ => return Err(invalid(key)),
+            }
+        }
+    }
+    let mut fields = serde_json::Map::new();
+    if let Some(tools) = tools {
+        fields.insert("tools".into(), serde_json::json!(tools));
+    }
+    if let Some(denied) = denied {
+        fields.insert("disallowedTools".into(), serde_json::json!(denied));
+    }
+    if let Some(mode) = mode {
+        fields.insert(mode_key.into(), serde_json::json!(mode));
+    }
+    if !fields.is_empty() {
+        let yaml = yaml_serde::to_string(&fields).map_err(|e| invalid(&e.to_string()))?;
+        let boundary = file.contents[4..]
+            .find("\n---\n")
+            .ok_or_else(|| invalid("frontmatter"))?
+            + 5;
+        file.contents.insert_str(boundary, &yaml);
+    }
+    Ok(())
+}
+
 /// claude-agent-acp reports a subagent, for a client without native subagent sessions, as its
 /// `Agent` (formerly `Task`) tool call: `_meta.claudeCode.toolName` names the tool, `rawInput`
 /// carries `subagent_type` and `description`, and the ACP status follows the subagent. Without
@@ -403,11 +516,60 @@ fn render_markdown<T: Serialize>(path: &Path, frontmatter: &T, body: &str) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::launch_types::{Rule, RuleSet};
     use super::super::super::test_library;
-    use super::super::super::types::{DiscussSessionId, DiscussSubagentRecord};
+    use super::super::super::types::DiscussSubagentRecord;
     use super::super::subagents::SubagentTracker;
     use super::*;
+
+    #[test]
+    fn policy_composes_without_widening() {
+        use super::super::super::policy::PolicyEntry;
+        let library = test_library::library();
+        let agent = library.agents_for().next().unwrap();
+        let entry = |payload| PolicyEntry {
+            set_id: "s".into(),
+            set_name: "s".into(),
+            revision: 1,
+            level: PolicyLevel::AgentGlobal,
+            project_id: None,
+            payload,
+        };
+        let mut policy = AgentPolicyEmission {
+            agent_id: agent.id.to_string(),
+            entries: vec![
+                entry(
+                    serde_json::json!({"tools":["Read","Edit"],"disallowedTools":["mcp__*"],"permissionMode":"plan"}),
+                ),
+                entry(
+                    serde_json::json!({"tools":["Read"],"disallowedTools":["Bash","mcp__*"],"permissionMode":"plan"}),
+                ),
+            ],
+        };
+        let file = PLUGIN
+            .render_agent_with_policy(library, &agent.id, None, Some(&policy))
+            .unwrap()
+            .remove(0);
+        assert!(file.contents.contains("tools:\n- Read\n"));
+        assert!(file.contents.contains("disallowedTools:"));
+        assert!(file.contents.contains("permissionMode: plan"));
+        assert!(!file.contents.contains("- Edit"));
+        policy
+            .entries
+            .push(entry(serde_json::json!({"permissionMode":"default"})));
+        assert!(
+            PLUGIN
+                .render_agent_with_policy(library, &agent.id, None, Some(&policy))
+                .is_err()
+        );
+        let caps = PLUGIN.policy_capabilities();
+        assert!(!caps.levels[0].emittable && caps.levels[1].emittable && caps.levels[2].emittable);
+        assert!(
+            !caps
+                .payload_schema
+                .to_string()
+                .contains("bypassPermissions")
+        );
+    }
 
     fn subagent(payload: Option<DiscussUtilityPayload>) -> DiscussSubagentRecord {
         match payload {
@@ -452,202 +614,20 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn session_metadata_and_settings_are_independent() {
-        let directory = tempdir().expect("workspace");
-        let first = LaunchContext::new(directory.path(), DiscussSessionId::new());
-        let second = LaunchContext::new(directory.path(), DiscussSessionId::new());
-        let config = |effect| SessionLaunchConfig {
-            rule_sources: vec![RuleSet {
-                rules: vec![Rule {
-                    operation: Operation::Read,
-                    effect,
-                }],
-            }],
-            ..Default::default()
-        };
-        let first_meta = PLUGIN
-            .launch_preparation(&first, &config(Effect::Allow))
-            .expect("first")
-            .meta
-            .expect("meta");
-        let second_meta = PLUGIN
-            .launch_preparation(&second, &config(Effect::Deny))
-            .expect("second")
-            .meta
-            .expect("meta");
-        let first_path = first.settings_root.join("settings.json");
-        let second_path = second.settings_root.join("settings.json");
-        assert_ne!(first_path, second_path);
-        assert_eq!(
-            first_meta["claudeCode"]["options"]["settings"],
-            serde_json::json!(first_path)
-        );
-        assert_eq!(
-            second_meta["claudeCode"]["options"]["settings"],
-            serde_json::json!(second_path)
-        );
-        assert!(
-            !first_meta["claudeCode"]["options"]["disallowedTools"]
-                .as_array()
-                .expect("first denied tools")
-                .contains(&serde_json::json!("Read"))
-        );
-        assert!(
-            second_meta["claudeCode"]["options"]["disallowedTools"]
-                .as_array()
-                .expect("second denied tools")
-                .contains(&serde_json::json!("Read"))
-        );
-        let first_settings: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(first_path).expect("first settings")).expect("json");
-        let second_settings: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(second_path).expect("second settings")).expect("json");
-        assert!(
-            first_settings["permissions"]["allow"]
-                .as_array()
-                .expect("allow")
-                .contains(&serde_json::json!("Read"))
-        );
-        assert!(
-            second_settings["permissions"]["deny"]
-                .as_array()
-                .expect("deny")
-                .contains(&serde_json::json!("Read"))
-        );
-        assert!(PLUGIN.materializes_session_config());
-        assert!(
-            PLUGIN
-                .materialize_session_config(directory.path(), &[], &config(Effect::Deny))
-                .expect("no root config")
-                .is_empty()
-        );
-        assert!(!directory.path().join(".claude/settings.json").exists());
-        assert!(!directory.path().join(".mcp.json").exists());
-    }
-
-    #[test]
-    fn each_effect_maps_every_operation_group() {
-        let directory = tempdir().expect("workspace");
-        let context = LaunchContext::new(directory.path(), DiscussSessionId::new());
-        let tools = serde_json::json!([
-            "Read",
-            "Glob",
-            "Grep",
-            "Edit",
-            "Write",
-            "NotebookEdit",
-            "Bash",
-            "PowerShell"
-        ]);
-        for (effect, field) in [(Effect::Allow, "allow"), (Effect::Ask, "ask"), (Effect::Deny, "deny")] {
-            let config = SessionLaunchConfig {
-                rule_sources: vec![RuleSet {
-                    rules: [Operation::Read, Operation::Write, Operation::Execute]
-                        .into_iter()
-                        .map(|operation| Rule { operation, effect })
-                        .collect(),
-                }],
-                ..Default::default()
-            };
-            PLUGIN
-                .launch_preparation(&context, &config)
-                .expect("prepare");
-            let settings: serde_json::Value = serde_json::from_str(
-                &fs::read_to_string(context.settings_root.join("settings.json")).expect("settings"),
-            )
-            .expect("json");
-            assert_eq!(settings["permissions"][field], tools);
-        }
-    }
-
-    #[test]
-    fn permissions_map_effects_and_denied_tools_to_session_settings() {
-        let directory = tempdir().expect("workspace");
-        let context = LaunchContext::new(directory.path(), DiscussSessionId::new());
+    fn launch_preparation_only_reports_plugin_references() {
+        let context = LaunchContext;
         let config = SessionLaunchConfig {
-            rule_sources: vec![RuleSet {
-                rules: vec![
-                    Rule {
-                        operation: Operation::Read,
-                        effect: Effect::Allow,
-                    },
-                    Rule {
-                        operation: Operation::Write,
-                        effect: Effect::Ask,
-                    },
-                    Rule {
-                        operation: Operation::Execute,
-                        effect: Effect::Deny,
-                    },
-                ],
-            }],
-            plugin_references: vec!["opaque".into(), "other".into()],
+            plugin_references: vec!["plugin".into()],
             ..Default::default()
         };
-        let result = PLUGIN
+        let prepared = PLUGIN
             .launch_preparation(&context, &config)
-            .expect("prepare");
-        let path = context.settings_root.join("settings.json");
-        let settings: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).expect("settings")).expect("json");
+            .expect("preparation");
+        assert!(prepared.meta.is_none());
+        assert_eq!(prepared.limitations.len(), 1);
         assert_eq!(
-            settings,
-            serde_json::json!({"permissions": {
-                "allow": ["Read", "Glob", "Grep"],
-                "ask": ["Edit", "Write", "NotebookEdit"],
-                "deny": ["Bash", "PowerShell"]
-            }})
-        );
-        let meta = result.meta.expect("metadata");
-        assert_eq!(
-            meta["claudeCode"]["options"],
-            serde_json::json!({
-                "settings": path, "disallowedTools": ["Bash", "PowerShell"]
-            })
-        );
-        assert_eq!(result.limitations.len(), 2);
-        for (index, limitation) in result.limitations.iter().enumerate() {
-            assert_eq!(limitation.subject, LaunchLimitationSubject::PluginReference { index });
-            assert_eq!(limitation.reason, LaunchLimitationReason::UnsupportedPluginReference);
-        }
-        assert!(!directory.path().join("settings.json").exists());
-        assert!(!directory.path().join(".claude/settings.json").exists());
-        assert_eq!(PLUGIN.connection_strategy(), ConnectionStrategy::Shared);
-    }
-
-    #[test]
-    fn no_sources_inherit_but_assigned_empty_source_denies_all() {
-        let directory = tempdir().expect("workspace");
-        let context = LaunchContext::new(directory.path(), DiscussSessionId::new());
-        let result = PLUGIN
-            .launch_preparation(&context, &SessionLaunchConfig::default())
-            .expect("prepare");
-        assert!(result.meta.is_none());
-        assert!(!context.settings_root.exists());
-        let config = SessionLaunchConfig {
-            rule_sources: vec![RuleSet::default()],
-            ..Default::default()
-        };
-        let result = PLUGIN
-            .launch_preparation(&context, &config)
-            .expect("prepare");
-        let settings: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(context.settings_root.join("settings.json")).expect("settings"))
-                .expect("json");
-        let denied = serde_json::json!([
-            "Read",
-            "Glob",
-            "Grep",
-            "Edit",
-            "Write",
-            "NotebookEdit",
-            "Bash",
-            "PowerShell"
-        ]);
-        assert_eq!(settings["permissions"]["deny"], denied);
-        assert_eq!(
-            result.meta.expect("metadata")["claudeCode"]["options"]["disallowedTools"],
-            denied
+            prepared.limitations[0].subject,
+            LaunchLimitationSubject::PluginReference { index: 0 }
         );
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "aves"
-version = "0.33.0"
+version = "0.34.0"
 repository = "https://github.com/aves-rs/aves"
 description = "Typed async application runtime with domain messaging, RPC, and durable workflow automation"
 authors = { workspace = true }
@@ -30,13 +30,12 @@ test-support = []
 [build-dependencies]
 
 [dev-dependencies]
-keyring-core = { workspace = true }
 tempfile = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 
 [dependencies]
 # internal
-aves_macros = { path = "macros", version = "=0.33.0" }
+aves_macros = { path = "macros", version = "=0.34.0" }
 
 # external
 arc-malachitebft-app-channel.workspace = true
@@ -66,6 +65,7 @@ iroh-docs = { workspace = true }
 iroh-gossip = { workspace = true }
 jsonwebtoken = { workspace = true }
 keyring = { workspace = true }
+keyring-core = { workspace = true }
 num-integer = { workspace = true }
 oxc = { workspace = true }
 pkcs8 = { workspace = true }
@@ -92,3 +92,9 @@ zeroize = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus-secret-service-keyring-store = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = { workspace = true }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { workspace = true }

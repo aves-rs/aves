@@ -23,6 +23,8 @@ mod mcp_relay;
 mod messages;
 mod migration;
 mod plugins;
+pub mod policy;
+mod policy_emission;
 mod pricing;
 mod provider;
 mod report_types;
@@ -57,40 +59,46 @@ pub use elicitation::{
 };
 pub use error::DiscussError;
 pub use launch_types::{
-    AcpProvider, Effect, LaunchLimitation, LaunchLimitationReason, LaunchLimitationSubject, LaunchPermissionOutcome,
-    Operation, Rule, RuleSet, SessionCliLogin, SessionCliTool, SessionLaunchConfig,
+    AcpProvider, LaunchLimitation, LaunchLimitationReason, LaunchLimitationSubject, LegacyPermissionOutcome,
+    SessionCliLogin, SessionCliTool, SessionLaunchConfig,
 };
 pub use library::{
     AgentDefinition, AgentId, AgentRole, AgentSummary, AssetLibrary, CommandDefinition, CommandId, CommandSummary,
     SkillBundleFile, SkillDefinition, SkillId, SkillSummary, TeamDefinition, TeamSummary,
 };
-pub use mcp::discuss_mcp_domains;
-pub use mcp_http::run_mcp;
+pub use mcp::{McpResourceDesignation, discuss_mcp_domains, discuss_mcp_domains_with_resources};
+pub use mcp_http::{run_mcp, run_mcp_with_resources};
 pub use messages::{
     AddProviderInput, AnswerElicitationInput, AnswerPermissionInput, ArchiveSessionInput, AssignMcpInput,
     AttachedSessionEnsuredOutput, CancelElicitationInput, CancelSessionInput, CancelTurnInput,
     ChangeSessionWorkingDirInput, ConfigOptionsOutput, ConnectProviderSessionInput, CreateCustomMcpInput,
     DeleteCustomMcpInput, DiscussBroadcast, DiscussResponse, DisposeInspectorInput, EnsureAttachedSessionInput,
     EnsureAttachedSessionOutcome, GetConfigOptionsInput, GetCustomAgentOutput, GetCustomSkillOutput,
-    GetProviderAuthStatusInput, GetProviderManagedConfigInput, GetServerStatusInput, GetSessionModesInput,
-    ImportCustomAgentFromUrlInput, ImportCustomSkillFromUrlInput, InstallTeamAndStartSessionInput, InstallTeamInput,
-    InstallTeamOutput, ListCustomMcpsInput, ListCustomMcpsOutput, ListProvidersInput, ListSessionsInput,
-    LoadSessionInput, NewSessionInput, ProviderAuthStatusOutput, ProviderManagedConfigOutput,
-    ProviderRemoveSuccessOutput, ProvidersListOutput, RecordAllowanceInput, RemoveProviderInput, RemoveSessionInput,
-    RenameSessionInput, ReserveInspectorInput, ReserveInspectorOutput, ResolveSessionIdentityInput, SendUserTurnInput,
-    SessionIdentityResolvedOutput, SessionListOutput, SessionLoadOutput, SetConfigOptionInput,
-    SetProviderManagedConfigInput, SetSessionModeInput, StartInspectorInput, StartProviderInput, StartServerInput,
-    StopProviderInput, StopServerInput, SuccessOutput, UnarchiveSessionInput, UnassignMcpInput, UpdateCustomMcpInput,
-    discuss_operation_descriptors_with_root_error, dispatch_add_provider, dispatch_archive_session,
-    dispatch_connect_provider_session, dispatch_get_config_options, dispatch_get_provider_auth_status,
-    dispatch_get_provider_managed_config, dispatch_get_server_status, dispatch_get_session_modes,
-    dispatch_install_team, dispatch_install_team_and_start_session, dispatch_list_custom_mcps, dispatch_list_providers,
+    GetProviderAuthStatusInput, GetProviderManagedConfigInput, GetProviderPolicySchemaInput, GetServerStatusInput,
+    GetSessionModesInput, ImportCustomAgentFromUrlInput, ImportCustomSkillFromUrlInput,
+    InstallTeamAndStartSessionInput, InstallTeamInput, InstallTeamOutput, ListCustomMcpsInput, ListCustomMcpsOutput,
+    ListProvidersInput, ListSessionsInput, LoadSessionInput, NewSessionInput, ProviderAuthStatusOutput,
+    ProviderManagedConfigOutput, ProviderPolicySchemaOutput, ProviderRemoveSuccessOutput, ProvidersListOutput,
+    RecordAllowanceInput, RemoveProviderInput, RemoveSessionInput, RenameSessionInput, ReserveInspectorInput,
+    ReserveInspectorOutput, ResolveSessionIdentityInput, SendUserTurnInput, SessionIdentityResolvedOutput,
+    SessionListOutput, SessionLoadOutput, SetConfigOptionInput, SetProviderManagedConfigInput, SetSessionModeInput,
+    StartInspectorInput, StartProviderInput, StartServerInput, StopProviderInput, StopServerInput, SuccessOutput,
+    UnarchiveSessionInput, UnassignMcpInput, UpdateCustomMcpInput, discuss_operation_descriptors_with_root_error,
+    dispatch_add_provider, dispatch_archive_session, dispatch_connect_provider_session, dispatch_get_config_options,
+    dispatch_get_provider_auth_status, dispatch_get_provider_managed_config, dispatch_get_provider_policy_schema,
+    dispatch_get_server_status, dispatch_get_session_modes, dispatch_install_team,
+    dispatch_install_team_and_start_session, dispatch_list_custom_mcps, dispatch_list_providers,
     dispatch_list_sessions, dispatch_load_session, dispatch_record_allowance, dispatch_remove_provider,
     dispatch_remove_session, dispatch_rename_session, dispatch_set_config_option, dispatch_set_session_mode,
     dispatch_start_provider, dispatch_start_server, dispatch_stop_provider, dispatch_stop_server,
     dispatch_unarchive_session, rpc_router, send_new_session,
 };
 pub use plugins::install_team_at_root;
+pub use policy::{
+    EmissionScope, EmittedTarget, LevelSupport, MemberPolicy, PolicyEmissionState, PolicyEntry, PolicyLevel,
+    PolicyMemberRef, PolicyResolutionError, PolicyResolutionErrorKind, PolicyResolutionPort, PolicyResolutionRequest,
+    PolicySnapshot, ProjectPolicyTarget, ProviderPolicyCapabilities, ProviderPolicySchema,
+};
 pub use report_types::{
     DiscussAllowanceAccountInfo, DiscussAllowanceAmount, DiscussAllowanceExtraWindow, DiscussAllowancePool,
     DiscussAllowanceProjection, DiscussAllowanceResetKind, DiscussAllowanceSavedResets, DiscussAllowanceStale,

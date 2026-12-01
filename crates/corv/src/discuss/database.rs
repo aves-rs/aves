@@ -1026,6 +1026,9 @@ pub(super) fn cleanup_warning(provider_name: &str, leader_id: &str, error: &Disc
         agent_id: Some(leader_id.to_string()),
         path,
         message: error.to_string(),
+        level: None,
+        set_name: None,
+        project: None,
     }
 }
 

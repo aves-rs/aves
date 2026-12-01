@@ -41,8 +41,8 @@ use super::super::agent_nodes::AgentNodeTickResult;
 use super::super::asset_sources::AssetSource;
 use super::super::boot::{DiscussBootOptions, DiscussSettings};
 use super::super::catalog_types::{
-    AgentThemeColor, CustomSkillBundleFile, IncompleteTeamClaim, InstalledClaimBasis, TeamCatalogEntry,
-    TeamCatalogMember, TeamDefinitionKind,
+    AgentThemeColor, CustomSkillBundleFile, IncompleteTeamClaim, InstalledAssetKind, InstalledClaimBasis,
+    TeamCatalogEntry, TeamCatalogMember, TeamDefinitionKind,
 };
 use super::super::launch_types::{LaunchLimitation, LaunchLimitationReason, LaunchLimitationSubject};
 use super::super::library::AgentId;
@@ -778,8 +778,1418 @@ async fn make_actor(
         allowance: None,
         pricing_task: None,
         directories: None,
+        policy_resolution: None,
         accounting_retention_days: 0,
     }
+}
+
+#[tokio::test]
+async fn recorded_team_write_without_policy_port_and_prior_state_needs_no_snapshot() {
+    let (bus_tx, _) = MockBus::new(1);
+    let (broadcast_tx, _) = mpsc::channel(1);
+    let (actor, _temp_dir) = make_migrated_actor(bus_tx, broadcast_tx).await;
+    let (leader_id, _, _) = canonical_test_team();
+    let request = DiscussRequestPayload::InstallTeam {
+        leader_id,
+        provider_name: "opencode".to_string(),
+        member_overrides: BTreeMap::new(),
+        theme_color: None,
+        root: None,
+    };
+
+    assert!(
+        actor
+            .resolve_write_policy(&request)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+struct FixedPolicyPort {
+    result: Result<PolicySnapshot, super::super::policy::PolicyResolutionError>,
+    requests: std::sync::Mutex<Vec<PolicyResolutionRequest>>,
+}
+
+impl PolicyResolutionPort for FixedPolicyPort {
+    fn resolve(
+        &self,
+        request: PolicyResolutionRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<PolicySnapshot, super::super::policy::PolicyResolutionError>>
+                + Send
+                + '_,
+        >,
+    > {
+        self.requests.lock().unwrap().push(request);
+        let result = self.result.clone();
+        Box::pin(async move { result })
+    }
+}
+
+async fn policy_request(actor: &mut Actor, payload: DiscussRequestPayload) -> Result<DiscussResponse, DiscussError> {
+    let (reply_to, reply) = oneshot::channel();
+    actor
+        .handle_message(DiscussRequest { payload, reply_to })
+        .await;
+    reply.await.expect("actor reply")
+}
+
+fn policy_install(leader_id: &str) -> DiscussRequestPayload {
+    DiscussRequestPayload::InstallTeam {
+        leader_id: leader_id.to_owned(),
+        provider_name: "opencode".to_owned(),
+        member_overrides: BTreeMap::new(),
+        theme_color: None,
+        root: None,
+    }
+}
+
+#[tokio::test]
+async fn rooted_team_install_rejects_workspace_and_accepts_fresh_root() {
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _) = mpsc::channel(8);
+    let (mut actor, temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".to_owned(), provider());
+    fs::create_dir_all(&actor.agents_workspace).unwrap();
+    let leader = actor.library.teams_for().next().unwrap().leader.to_string();
+    let request = |root| DiscussRequestPayload::InstallTeam {
+        leader_id: leader.clone(),
+        provider_name: "opencode".to_owned(),
+        member_overrides: BTreeMap::new(),
+        theme_color: None,
+        root: Some(root),
+    };
+    let workspace = actor.agents_workspace.clone();
+    assert!(
+        policy_request(&mut actor, request(workspace))
+            .await
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let alias = temp.path().join("workspace-alias");
+        std::os::unix::fs::symlink(&actor.agents_workspace, &alias).unwrap();
+        assert!(policy_request(&mut actor, request(alias)).await.is_err());
+    }
+    let fresh = temp.path().join("fresh-launch-root");
+    assert!(policy_request(&mut actor, request(fresh)).await.is_ok());
+}
+
+#[tokio::test]
+async fn builtin_recorded_write_persists_and_reproduces_member_policy() {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel, ProjectPolicyTarget};
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".to_owned(), provider());
+    fs::create_dir_all(&actor.agents_workspace).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let team = actor.library.teams_for().next().unwrap();
+    let leader = team.leader.to_string();
+    let ids: Vec<_> = std::iter::once(&team.leader)
+        .chain(&team.followers)
+        .cloned()
+        .collect();
+    let entry = PolicyEntry {
+        set_id: "global".into(),
+        set_name: "Global".into(),
+        revision: 1,
+        level: PolicyLevel::AgentGlobal,
+        project_id: None,
+        payload: json!([{"action":"edit","resource":"*","effect":"deny"}]),
+    };
+    let project_entry = PolicyEntry {
+        set_id: "project".into(),
+        set_name: "Project".into(),
+        revision: 2,
+        level: PolicyLevel::AgentProject,
+        project_id: Some("project-1".into()),
+        payload: json!([{"action":"read","resource":"*","effect":"ask"}]),
+    };
+    let members: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let agent = actor
+                .library
+                .agents_for()
+                .find(|agent| &agent.id == id)
+                .unwrap();
+            MemberPolicy {
+                agent_id: id.to_string(),
+                agent_name: agent.name.to_string(),
+                workspace_entries: vec![entry.clone()],
+                project_targets: vec![ProjectPolicyTarget {
+                    project_id: "project-1".into(),
+                    project_root: project.path().to_path_buf(),
+                    entries: vec![entry.clone(), project_entry.clone()],
+                }],
+                report_entries: vec![],
+            }
+        })
+        .collect();
+    let snapshot = PolicySnapshot {
+        team_id: leader.clone(),
+        provider: "opencode".into(),
+        members,
+    };
+    let port = Arc::new(FixedPolicyPort {
+        result: Ok(snapshot.clone()),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(port.clone()));
+    policy_request(&mut actor, policy_install(&leader))
+        .await
+        .expect("recorded installation");
+    assert_eq!(port.requests.lock().unwrap().len(), 1);
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    let state = load_policy_emission_state(&conn, &leader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.members, snapshot.members);
+    assert_eq!(state.emitted.len(), ids.len() * 2);
+    let plugin = plugins::for_agent("opencode");
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::SetInstalledAssetInstructions {
+            provider_name: "opencode".into(),
+            asset_kind: InstalledAssetKind::Agent,
+            asset_id: ids[0].to_string(),
+            instructions: "Distinct saved instruction".into(),
+        },
+    )
+    .await
+    .unwrap();
+    for root in [actor.agents_workspace.as_path(), project.path()] {
+        let text = fs::read_to_string(root.join(plugin.installed_agent_path(&ids[0]))).unwrap();
+        assert_eq!(text.matches("Distinct saved instruction").count(), 1);
+    }
+    // Recorded project roots are protected from policy-free launch materialization.
+    let project_install = |root| DiscussRequestPayload::InstallTeam {
+        leader_id: leader.clone(),
+        provider_name: "opencode".into(),
+        member_overrides: BTreeMap::new(),
+        theme_color: None,
+        root: Some(root),
+    };
+    assert!(
+        policy_request(&mut actor, project_install(project.path().to_path_buf()))
+            .await
+            .is_err()
+    );
+    #[cfg(unix)]
+    {
+        let alias = _temp.path().join("project-alias");
+        std::os::unix::fs::symlink(project.path(), &alias).unwrap();
+        assert!(
+            policy_request(&mut actor, project_install(alias))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(port.requests.lock().unwrap().len(), 1);
+    for id in &ids {
+        let workspace_file = actor.agents_workspace.join(plugin.installed_agent_path(id));
+        let project_file = project.path().join(plugin.installed_agent_path(id));
+        let workspace_text = fs::read_to_string(&workspace_file).unwrap();
+        let project_text = fs::read_to_string(&project_file).unwrap();
+        assert!(workspace_text.contains("permissions:") && workspace_text.contains("deny"));
+        assert!(!workspace_text.contains("ask"));
+        assert!(project_text.contains("deny") && project_text.contains("ask"));
+        fs::remove_file(&workspace_file).unwrap();
+        actor
+            .rewrite_installed_asset(
+                plugin,
+                "opencode",
+                &actor.agents_workspace,
+                CustomInstallationKind::Agent,
+                id.as_ref(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(fs::read_to_string(workspace_file).unwrap().contains("deny"));
+    }
+    assert_eq!(port.requests.lock().unwrap().len(), 1);
+    // Uninstall withdraws owned project files; a later install can claim them again.
+    assert!(matches!(
+        policy_request(&mut actor, DiscussRequestPayload::UninstallTeam { leader_id: leader.clone() }).await,
+        Ok(DiscussResponse::UninstallTeam { warnings }) if warnings.is_empty()
+    ));
+    for id in &ids {
+        assert!(
+            !project
+                .path()
+                .join(plugin.installed_agent_path(id))
+                .exists()
+        );
+    }
+    let DiscussResponse::InstallTeam { warnings } = policy_request(&mut actor, policy_install(&leader))
+        .await
+        .unwrap()
+    else {
+        panic!("install response")
+    };
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.kind == CleanupWarning::POLICY_TARGET_CONFLICT)
+    );
+    for id in &ids {
+        assert!(
+            project
+                .path()
+                .join(plugin.installed_agent_path(id))
+                .exists()
+        );
+    }
+    assert_eq!(port.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        load_policy_emission_state(&conn, &leader)
+            .await
+            .unwrap()
+            .unwrap(),
+        state
+    );
+    let installation = load_discuss_team_installation(&conn, &leader)
+        .await
+        .unwrap()
+        .unwrap();
+    upsert_discuss_team_installation(
+        &conn,
+        &leader,
+        "opencode",
+        "0.0.0",
+        &installation.member_overrides_json,
+        &installation.members_json,
+        installation.theme_color_json.as_deref(),
+    )
+    .await
+    .unwrap();
+    let upgraded_file = actor
+        .agents_workspace
+        .join(plugin.installed_agent_path(&ids[0]));
+    fs::remove_file(&upgraded_file).unwrap();
+    actor.upgrade_installed_teams().await;
+    assert!(fs::read_to_string(upgraded_file).unwrap().contains("deny"));
+    for root in [actor.agents_workspace.as_path(), project.path()] {
+        let text = fs::read_to_string(root.join(plugin.installed_agent_path(&ids[0]))).unwrap();
+        assert_eq!(text.matches("Distinct saved instruction").count(), 1);
+    }
+    assert_eq!(port.requests.lock().unwrap().len(), 2);
+    let session_root = tempfile::tempdir().unwrap();
+    let session_request = |cwd| DiscussRequestPayload::InstallTeamAndStartSession {
+        leader_id: leader.clone(),
+        provider_name: "opencode".into(),
+        discuss_session_id: DiscussSessionId::new(),
+        setup: DiscussSessionSetup::Team {
+            leader_id: leader.clone(),
+        },
+        session_name: None,
+        launch_config: None,
+        session_cwd: cwd,
+        application_mcp_enabled: None,
+    };
+    let recorded_session = session_request(None);
+    assert!(
+        !serde_json::to_string(&recorded_session)
+            .unwrap()
+            .contains("policy")
+    );
+    assert_eq!(
+        actor.resolve_write_policy(&recorded_session).await.unwrap(),
+        Some(snapshot.clone())
+    );
+    let rooted_session = session_request(Some(session_root.path().to_path_buf()));
+    assert!(
+        actor
+            .resolve_write_policy(&rooted_session)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(port.requests.lock().unwrap().len(), 3);
+    let mut root_request = policy_install(&leader);
+    if let DiscussRequestPayload::InstallTeam { root, .. } = &mut root_request {
+        *root = Some(session_root.path().to_path_buf());
+    }
+    policy_request(&mut actor, root_request).await.unwrap();
+    let session_text = fs::read_to_string(
+        session_root
+            .path()
+            .join(plugin.installed_agent_path(&ids[0])),
+    )
+    .unwrap();
+    assert!(!session_text.contains("permissions:"));
+    assert_eq!(port.requests.lock().unwrap().len(), 3);
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::EditTeam {
+            leader_id: leader.clone(),
+            provider_name: "opencode".into(),
+            member_overrides: BTreeMap::new(),
+            theme_color: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(port.requests.lock().unwrap().len(), 4);
+    assert_eq!(
+        load_policy_emission_state(&conn, &leader)
+            .await
+            .unwrap()
+            .unwrap()
+            .members,
+        snapshot.members
+    );
+    actor.policy_resolution = None;
+    assert!(matches!(
+        policy_request(&mut actor, policy_install(&leader)).await,
+        Err(DiscussError::UnsupportedCapability { .. })
+    ));
+    assert_eq!(
+        load_policy_emission_state(&conn, &leader)
+            .await
+            .unwrap()
+            .unwrap()
+            .members,
+        snapshot.members
+    );
+
+    // A new, user-owned target is not overwritten; an old owned project target is withdrawn.
+    let user_project = tempfile::tempdir().unwrap();
+    let user_path = user_project
+        .path()
+        .join(plugin.installed_agent_path(&ids[0]));
+    fs::create_dir_all(user_path.parent().unwrap()).unwrap();
+    fs::write(&user_path, "user-authored").unwrap();
+    let mut changed = snapshot.clone();
+    for member in &mut changed.members {
+        member.project_targets.clear();
+    }
+    changed.members[0]
+        .project_targets
+        .push(ProjectPolicyTarget {
+            project_id: "user-project".into(),
+            project_root: user_project.path().to_path_buf(),
+            entries: vec![entry.clone(), project_entry.clone()],
+        });
+    let replacement = Arc::new(FixedPolicyPort {
+        result: Ok(changed),
+        requests: std::sync::Mutex::new(vec![]),
+    });
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(replacement));
+    let DiscussResponse::InstallTeam { warnings } = policy_request(&mut actor, policy_install(&leader))
+        .await
+        .unwrap()
+    else {
+        panic!("install response")
+    };
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.kind == CleanupWarning::POLICY_TARGET_CONFLICT)
+    );
+    assert_eq!(fs::read_to_string(user_path).unwrap(), "user-authored");
+    for id in &ids {
+        assert!(
+            !project
+                .path()
+                .join(plugin.installed_agent_path(id))
+                .exists()
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_policy_resolution_has_no_installation_or_files() {
+    use super::super::policy::{PolicyResolutionError, PolicyResolutionErrorKind};
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".to_owned(), provider());
+    let (leader, _, _) = canonical_test_team();
+    let port = Arc::new(FixedPolicyPort {
+        result: Err(PolicyResolutionError {
+            kind: PolicyResolutionErrorKind::Other,
+            message: "unavailable".into(),
+        }),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(port.clone()));
+    assert!(
+        policy_request(&mut actor, policy_install(&leader))
+            .await
+            .is_err()
+    );
+    assert_eq!(port.requests.lock().unwrap().len(), 1);
+    assert!(!actor.agents_workspace.exists());
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    assert!(
+        load_discuss_team_installation(&conn, &leader)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        load_policy_emission_state(&conn, &leader)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn conflicting_claude_project_modes_fail_before_installation() {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel, ProjectPolicyTarget};
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("claude-acp".into(), provider());
+    let project = tempfile::tempdir().unwrap();
+    let (leader, _, _) = canonical_test_team();
+    let entries = ["plan", "default"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, mode)| PolicyEntry {
+            set_id: format!("set-{index}"),
+            set_name: format!("Set {index}"),
+            revision: 1,
+            level: PolicyLevel::AgentProject,
+            project_id: Some("project".into()),
+            payload: json!({"permissionMode": mode}),
+        })
+        .collect();
+    let snapshot = PolicySnapshot {
+        team_id: leader.clone(),
+        provider: "claude-acp".into(),
+        members: vec![MemberPolicy {
+            agent_id: leader.clone(),
+            agent_name: "Leader".into(),
+            workspace_entries: vec![],
+            project_targets: vec![ProjectPolicyTarget {
+                project_id: "project".into(),
+                project_root: project.path().to_path_buf(),
+                entries,
+            }],
+            report_entries: vec![],
+        }],
+    };
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(Arc::new(FixedPolicyPort {
+        result: Ok(snapshot),
+        requests: std::sync::Mutex::new(vec![]),
+    })));
+    let mut request = policy_install(&leader);
+    if let DiscussRequestPayload::InstallTeam { provider_name, .. } = &mut request {
+        *provider_name = "claude-acp".into();
+    }
+    assert!(policy_request(&mut actor, request).await.is_err());
+    assert!(!actor.agents_workspace.exists());
+    assert!(fs::read_dir(project.path()).unwrap().next().is_none());
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    assert!(
+        load_discuss_team_installation(&conn, &leader)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        load_policy_emission_state(&conn, &leader)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn failed_second_project_write_compensates_and_retry_succeeds() {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel, ProjectPolicyTarget};
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".into(), provider());
+    fs::create_dir_all(&actor.agents_workspace).unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let blocker = second.path().join(".opencode/agents");
+    fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    fs::write(&blocker, "block directory creation").unwrap();
+    let (leader, id, _) = canonical_test_team();
+    let entry = PolicyEntry {
+        set_id: "project".into(),
+        set_name: "Project".into(),
+        revision: 1,
+        level: PolicyLevel::AgentProject,
+        project_id: Some("project".into()),
+        payload: json!([{"action":"edit","resource":"*","effect":"deny"}]),
+    };
+    let targets = [first.path(), second.path()]
+        .into_iter()
+        .enumerate()
+        .map(|(index, root)| ProjectPolicyTarget {
+            project_id: index.to_string(),
+            project_root: root.to_path_buf(),
+            entries: vec![entry.clone()],
+        })
+        .collect();
+    let snapshot = PolicySnapshot {
+        team_id: leader.clone(),
+        provider: "opencode".into(),
+        members: vec![MemberPolicy {
+            agent_id: leader.clone(),
+            agent_name: "Leader".into(),
+            workspace_entries: vec![],
+            project_targets: targets,
+            report_entries: vec![],
+        }],
+    };
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(Arc::new(FixedPolicyPort {
+        result: Ok(snapshot),
+        requests: std::sync::Mutex::new(vec![]),
+    })));
+    let path = plugins::for_agent("opencode").installed_agent_path(&id);
+    assert!(
+        policy_request(&mut actor, policy_install(&leader))
+            .await
+            .is_err()
+    );
+    assert!(!first.path().join(&path).exists());
+    assert!(!second.path().join(&path).exists());
+    fs::remove_file(blocker).unwrap();
+    let DiscussResponse::InstallTeam { warnings } = policy_request(&mut actor, policy_install(&leader))
+        .await
+        .unwrap()
+    else {
+        panic!("install response")
+    };
+    assert!(
+        !warnings
+            .iter()
+            .any(|warning| warning.kind == CleanupWarning::POLICY_TARGET_CONFLICT)
+    );
+    assert!(first.path().join(&path).exists());
+    assert!(second.path().join(&path).exists());
+}
+
+#[tokio::test]
+async fn custom_team_recorded_write_emits_custom_agent_policy() {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel};
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".into(), provider());
+    fs::create_dir_all(&actor.agents_workspace).unwrap();
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::CreateCustomAgent {
+            agent_id: Some("custom-leader".into()),
+            name: "Custom leader".into(),
+            job_title: "Lead".into(),
+            description: "Leads".into(),
+            body: "Instructions".into(),
+        },
+    )
+    .await
+    .unwrap();
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::CreateCustomTeam {
+            leader_id: "custom-leader".into(),
+            display_name: "Team".into(),
+            followers: vec![],
+            skills: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let entry = PolicyEntry {
+        set_id: "set".into(),
+        set_name: "Set".into(),
+        revision: 1,
+        level: PolicyLevel::AgentGlobal,
+        project_id: None,
+        payload: json!([{"action":"edit","resource":"*","effect":"deny"}]),
+    };
+    let snapshot = PolicySnapshot {
+        team_id: "custom-leader".into(),
+        provider: "opencode".into(),
+        members: vec![MemberPolicy {
+            agent_id: "custom-leader".into(),
+            agent_name: "Custom leader".into(),
+            workspace_entries: vec![entry],
+            project_targets: vec![],
+            report_entries: vec![],
+        }],
+    };
+    let port = Arc::new(FixedPolicyPort {
+        result: Ok(snapshot.clone()),
+        requests: std::sync::Mutex::new(vec![]),
+    });
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(port.clone()));
+    policy_request(&mut actor, policy_install("custom-leader"))
+        .await
+        .unwrap();
+    let contents = fs::read_to_string(
+        actor
+            .agents_workspace
+            .join(".opencode/agents/custom-leader.md"),
+    )
+    .unwrap();
+    assert!(contents.contains("permissions:") && contents.contains("deny"));
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    assert_eq!(
+        load_policy_emission_state(&conn, "custom-leader")
+            .await
+            .unwrap()
+            .unwrap()
+            .members,
+        snapshot.members
+    );
+    assert_eq!(port.requests.lock().unwrap().len(), 1);
+
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::CreateCustomAgent {
+            agent_id: Some("new-follower".into()),
+            name: "Follower".into(),
+            job_title: "Reviewer".into(),
+            description: "Reviews".into(),
+            body: "Review".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let mut updated = snapshot.clone();
+    let mut unsupported = updated.members[0].workspace_entries[0].clone();
+    unsupported.level = PolicyLevel::Team;
+    updated.members[0].report_entries.push(unsupported);
+    let mut follower = updated.members[0].clone();
+    follower.agent_id = "new-follower".into();
+    follower.agent_name = "Follower".into();
+    updated.members.push(follower);
+    let port = Arc::new(FixedPolicyPort {
+        result: Ok(updated.clone()),
+        requests: std::sync::Mutex::new(vec![]),
+    });
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(port.clone()));
+    let DiscussResponse::UpdateCustomTeam { warnings, .. } = policy_request(
+        &mut actor,
+        DiscussRequestPayload::UpdateCustomTeam {
+            leader_id: "custom-leader".into(),
+            display_name: "Team".into(),
+            followers: vec!["new-follower".into()],
+            skills: vec![],
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("update response")
+    };
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.kind == CleanupWarning::POLICY_LEVEL_UNSUPPORTED)
+    );
+    let requests = port.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0]
+            .members
+            .iter()
+            .map(|m| m.agent_id.as_str())
+            .collect::<Vec<_>>(),
+        ["custom-leader", "new-follower"]
+    );
+    drop(requests);
+    let follower_path = actor
+        .agents_workspace
+        .join(".opencode/agents/new-follower.md");
+    let first_follower = fs::read_to_string(&follower_path).unwrap();
+    assert!(first_follower.contains("deny"));
+    assert_eq!(
+        load_policy_emission_state(&conn, "custom-leader")
+            .await
+            .unwrap()
+            .unwrap()
+            .members,
+        updated.members
+    );
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::CreateCustomAgent {
+            agent_id: Some("other-leader".into()),
+            name: "Other".into(),
+            job_title: "Lead".into(),
+            description: "Leads".into(),
+            body: "Lead".into(),
+        },
+    )
+    .await
+    .unwrap();
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::CreateCustomTeam {
+            leader_id: "other-leader".into(),
+            display_name: "Other team".into(),
+            followers: vec!["new-follower".into()],
+            skills: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    let mut other_snapshot = updated.clone();
+    other_snapshot.team_id = "other-leader".into();
+    other_snapshot.members[0].agent_id = "other-leader".into();
+    other_snapshot.members[0].agent_name = "Other".into();
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(Arc::new(FixedPolicyPort {
+        result: Ok(other_snapshot.clone()),
+        requests: std::sync::Mutex::new(vec![]),
+    })));
+    policy_request(&mut actor, policy_install("other-leader"))
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(follower_path).unwrap(), first_follower);
+    assert_eq!(
+        load_policy_emission_state(&conn, "other-leader")
+            .await
+            .unwrap()
+            .unwrap()
+            .members,
+        other_snapshot.members
+    );
+}
+
+#[tokio::test]
+async fn shared_member_workspace_policy_is_identical_for_both_teams() {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel, ProjectPolicyTarget};
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(16);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".into(), provider());
+    fs::create_dir_all(&actor.agents_workspace).unwrap();
+    for (id, name) in [
+        ("first-leader", "First"),
+        ("second-leader", "Second"),
+        ("shared-member", "Shared"),
+    ] {
+        policy_request(
+            &mut actor,
+            DiscussRequestPayload::CreateCustomAgent {
+                agent_id: Some(id.into()),
+                name: name.into(),
+                job_title: "Agent".into(),
+                description: "Agent".into(),
+                body: "Instructions".into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for leader in ["first-leader", "second-leader"] {
+        policy_request(
+            &mut actor,
+            DiscussRequestPayload::CreateCustomTeam {
+                leader_id: leader.into(),
+                display_name: leader.into(),
+                followers: vec!["shared-member".into()],
+                skills: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let entries = vec![PolicyEntry {
+        set_id: "shared-set".into(),
+        set_name: "Shared policy".into(),
+        revision: 1,
+        level: PolicyLevel::AgentGlobal,
+        project_id: None,
+        payload: json!([{"action":"edit","resource":"*","effect":"deny"}]),
+    }];
+    let path = actor
+        .agents_workspace
+        .join(".opencode/agents/shared-member.md");
+    let mut first_file = None;
+    for leader in ["first-leader", "second-leader"] {
+        let snapshot = PolicySnapshot {
+            team_id: leader.into(),
+            provider: "opencode".into(),
+            members: vec![MemberPolicy {
+                agent_id: "shared-member".into(),
+                agent_name: "Shared".into(),
+                workspace_entries: entries.clone(),
+                project_targets: vec![],
+                report_entries: vec![],
+            }],
+        };
+        let port = Arc::new(FixedPolicyPort {
+            result: Ok(snapshot.clone()),
+            requests: std::sync::Mutex::new(vec![]),
+        });
+        actor.policy_resolution = Some(ServiceReader::from_published_test_service(port.clone()));
+        policy_request(&mut actor, policy_install(leader))
+            .await
+            .unwrap();
+        assert_eq!(port.requests.lock().unwrap().len(), 1);
+        let contents = fs::read(&path).unwrap();
+        assert!(String::from_utf8_lossy(&contents).contains("deny"));
+        if let Some(first) = &first_file {
+            assert_eq!(&contents, first);
+        } else {
+            first_file = Some(contents);
+        }
+        let conn = actor.persistence.acquire_connection().await.unwrap();
+        assert_eq!(
+            load_policy_emission_state(&conn, leader)
+                .await
+                .unwrap()
+                .unwrap()
+                .members,
+            snapshot.members
+        );
+        assert!(
+            load_discuss_team_installation(&conn, leader)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::UninstallTeam {
+            leader_id: "second-leader".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let project_file = project.path().join(".opencode/agents/shared-member.md");
+    let project_snapshot = |leader: &str, revision, effect: &str| {
+        let mut entry = entries[0].clone();
+        entry.revision = revision;
+        entry.level = PolicyLevel::AgentProject;
+        entry.project_id = Some("project".into());
+        entry.payload = json!([{"action":"edit","resource":"*","effect":effect}]);
+        PolicySnapshot {
+            team_id: leader.into(),
+            provider: "opencode".into(),
+            members: vec![MemberPolicy {
+                agent_id: "shared-member".into(),
+                agent_name: "Shared".into(),
+                workspace_entries: vec![],
+                project_targets: vec![ProjectPolicyTarget {
+                    project_id: "project".into(),
+                    project_root: project.path().to_path_buf(),
+                    entries: vec![entry],
+                }],
+                report_entries: vec![],
+            }],
+        }
+    };
+    for (leader, revision, effect) in [("first-leader", 1, "deny"), ("second-leader", 2, "ask")] {
+        let port = Arc::new(FixedPolicyPort {
+            result: Ok(project_snapshot(leader, revision, effect)),
+            requests: std::sync::Mutex::new(vec![]),
+        });
+        actor.policy_resolution = Some(ServiceReader::from_published_test_service(port));
+        let DiscussResponse::InstallTeam { warnings } = policy_request(&mut actor, policy_install(leader))
+            .await
+            .unwrap()
+        else {
+            panic!("install response")
+        };
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.kind == CleanupWarning::POLICY_TARGET_CONFLICT)
+        );
+        assert!(fs::read_to_string(&project_file).unwrap().contains(effect));
+    }
+    let mut detached = project_snapshot("first-leader", 1, "deny");
+    detached.members.clear();
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(Arc::new(FixedPolicyPort {
+        result: Ok(detached),
+        requests: std::sync::Mutex::new(vec![]),
+    })));
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::UpdateCustomTeam {
+            leader_id: "first-leader".into(),
+            display_name: "first-leader".into(),
+            followers: vec![],
+            skills: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(fs::read_to_string(&project_file).unwrap().contains("ask"));
+    let mut detached = project_snapshot("second-leader", 2, "ask");
+    detached.members.clear();
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(Arc::new(FixedPolicyPort {
+        result: Ok(detached),
+        requests: std::sync::Mutex::new(vec![]),
+    })));
+    policy_request(
+        &mut actor,
+        DiscussRequestPayload::UpdateCustomTeam {
+            leader_id: "second-leader".into(),
+            display_name: "second-leader".into(),
+            followers: vec![],
+            skills: vec![],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!project_file.exists());
+}
+
+#[tokio::test]
+async fn team_policy_levels_are_reported_for_all_harnesses() {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel};
+    for provider_name in ["opencode", "claude-acp", "grok-build", "antigravity-acp", "codex-acp"] {
+        let (bus, _) = MockBus::new(8);
+        let (broadcast, _receiver) = mpsc::channel(8);
+        let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+        actor.agents.insert(provider_name.into(), provider());
+        fs::create_dir_all(&actor.agents_workspace).unwrap();
+        let (leader, _, _) = canonical_test_team();
+        let entry = PolicyEntry {
+            set_id: "team-set".into(),
+            set_name: "Team set".into(),
+            revision: 1,
+            level: PolicyLevel::Team,
+            project_id: None,
+            payload: json!([]),
+        };
+        let snapshot = PolicySnapshot {
+            team_id: leader.clone(),
+            provider: provider_name.into(),
+            members: vec![MemberPolicy {
+                agent_id: leader.clone(),
+                agent_name: "Leader".into(),
+                workspace_entries: vec![entry],
+                project_targets: vec![],
+                report_entries: vec![],
+            }],
+        };
+        let port = Arc::new(FixedPolicyPort {
+            result: Ok(snapshot),
+            requests: std::sync::Mutex::new(vec![]),
+        });
+        actor.policy_resolution = Some(ServiceReader::from_published_test_service(port));
+        let mut request = policy_install(&leader);
+        if let DiscussRequestPayload::InstallTeam {
+            provider_name: name, ..
+        } = &mut request
+        {
+            *name = provider_name.into();
+        }
+        let DiscussResponse::InstallTeam { warnings } = policy_request(&mut actor, request).await.unwrap() else {
+            panic!("install response")
+        };
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.kind == CleanupWarning::POLICY_LEVEL_UNSUPPORTED
+                    && warning.provider_name == provider_name
+                    && warning.agent_id.as_deref() == Some(leader.as_str())
+                    && warning.level == Some(PolicyLevel::Team)
+                    && warning.set_name.as_deref() == Some("Team set"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn recorded_workspace_policy_uses_each_harness_native_fields() {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel};
+    let cases = [
+        (
+            "claude-acp",
+            json!({"tools":["Read"],"disallowedTools":["Bash"],"permissionMode":"plan"}),
+            "tools",
+            "Read",
+        ),
+        (
+            "grok-build",
+            json!({"disallowedTools":["Bash"]}),
+            "disallowedTools",
+            "Bash",
+        ),
+        (
+            "antigravity-acp",
+            json!({"tools":["Read"],"commandExecutionPolicy":"sandbox"}),
+            "commandExecutionPolicy",
+            "sandbox",
+        ),
+    ];
+    for (provider_name, payload, field, value) in cases {
+        let (bus, _) = MockBus::new(8);
+        let (broadcast, _receiver) = mpsc::channel(8);
+        let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+        actor.agents.insert(provider_name.into(), provider());
+        fs::create_dir_all(&actor.agents_workspace).unwrap();
+        let (leader, id, _) = canonical_test_team();
+        let entry = PolicyEntry {
+            set_id: "set".into(),
+            set_name: "Set".into(),
+            revision: 1,
+            level: PolicyLevel::AgentGlobal,
+            project_id: None,
+            payload,
+        };
+        let snapshot = PolicySnapshot {
+            team_id: leader.clone(),
+            provider: provider_name.into(),
+            members: vec![MemberPolicy {
+                agent_id: leader.clone(),
+                agent_name: "Leader".into(),
+                workspace_entries: vec![entry],
+                project_targets: vec![],
+                report_entries: vec![],
+            }],
+        };
+        actor.policy_resolution = Some(ServiceReader::from_published_test_service(Arc::new(FixedPolicyPort {
+            result: Ok(snapshot.clone()),
+            requests: std::sync::Mutex::new(vec![]),
+        })));
+        let mut request = policy_install(&leader);
+        if let DiscussRequestPayload::InstallTeam {
+            provider_name: name, ..
+        } = &mut request
+        {
+            *name = provider_name.into();
+        }
+        policy_request(&mut actor, request).await.unwrap();
+        let path = actor
+            .agents_workspace
+            .join(plugins::for_agent(provider_name).installed_agent_path(&id));
+        let content = fs::read_to_string(path).unwrap();
+        assert!(
+            content.contains(field) && content.contains(value),
+            "{provider_name}: {content}"
+        );
+        let conn = actor.persistence.acquire_connection().await.unwrap();
+        assert_eq!(
+            load_policy_emission_state(&conn, &leader)
+                .await
+                .unwrap()
+                .unwrap()
+                .members,
+            snapshot.members
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_reports_all_policy_levels_without_policy_targets() {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel, ProjectPolicyTarget};
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("codex-acp".into(), provider());
+    fs::create_dir_all(&actor.agents_workspace).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let (leader, _, _) = canonical_test_team();
+    let make_entry = |level, name: &str, project_id| PolicyEntry {
+        set_id: name.into(),
+        set_name: name.into(),
+        revision: 1,
+        level,
+        project_id,
+        payload: json!({}),
+    };
+    let snapshot = PolicySnapshot {
+        team_id: leader.clone(),
+        provider: "codex-acp".into(),
+        members: vec![MemberPolicy {
+            agent_id: leader.clone(),
+            agent_name: "Leader".into(),
+            workspace_entries: vec![
+                make_entry(PolicyLevel::Team, "team", None),
+                make_entry(PolicyLevel::AgentGlobal, "global", None),
+            ],
+            project_targets: vec![ProjectPolicyTarget {
+                project_id: "project".into(),
+                project_root: project.path().to_path_buf(),
+                entries: vec![make_entry(
+                    PolicyLevel::AgentProject,
+                    "project-set",
+                    Some("project".into()),
+                )],
+            }],
+            report_entries: vec![],
+        }],
+    };
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(Arc::new(FixedPolicyPort {
+        result: Ok(snapshot.clone()),
+        requests: std::sync::Mutex::new(vec![]),
+    })));
+    let mut request = policy_install(&leader);
+    if let DiscussRequestPayload::InstallTeam { provider_name, .. } = &mut request {
+        *provider_name = "codex-acp".into();
+    }
+    let DiscussResponse::InstallTeam { warnings } = policy_request(&mut actor, request).await.unwrap() else {
+        panic!("install response")
+    };
+    for (level, set, project_id) in [
+        (PolicyLevel::Team, "team", None),
+        (PolicyLevel::AgentGlobal, "global", None),
+        (PolicyLevel::AgentProject, "project-set", Some("project")),
+    ] {
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.kind == CleanupWarning::POLICY_LEVEL_UNSUPPORTED
+                    && w.provider_name == "codex-acp"
+                    && w.agent_id.as_deref() == Some(leader.as_str())
+                    && w.level == Some(level)
+                    && w.set_name.as_deref() == Some(set)
+                    && w.project.as_deref() == project_id)
+        );
+    }
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    let state = load_policy_emission_state(&conn, &leader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.members, snapshot.members);
+    assert!(state.emitted.is_empty());
+    assert_eq!(fs::read_dir(project.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn project_target_symlink_escape_rejects_write_without_side_effects() {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel, ProjectPolicyTarget};
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".into(), provider());
+    fs::create_dir_all(&actor.agents_workspace).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), project.path().join(".opencode")).unwrap();
+    let (leader, _, _) = canonical_test_team();
+    let entry = PolicyEntry {
+        set_id: "project".into(),
+        set_name: "Project".into(),
+        revision: 1,
+        level: PolicyLevel::AgentProject,
+        project_id: Some("project".into()),
+        payload: json!([{"action":"edit","resource":"*","effect":"deny"}]),
+    };
+    let snapshot = PolicySnapshot {
+        team_id: leader.clone(),
+        provider: "opencode".into(),
+        members: vec![MemberPolicy {
+            agent_id: leader.clone(),
+            agent_name: "Leader".into(),
+            workspace_entries: vec![],
+            project_targets: vec![ProjectPolicyTarget {
+                project_id: "project".into(),
+                project_root: project.path().to_path_buf(),
+                entries: vec![entry],
+            }],
+            report_entries: vec![],
+        }],
+    };
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(Arc::new(FixedPolicyPort {
+        result: Ok(snapshot),
+        requests: std::sync::Mutex::new(vec![]),
+    })));
+    assert!(
+        policy_request(&mut actor, policy_install(&leader))
+            .await
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&actor.agents_workspace).unwrap().count(), 0);
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    assert!(
+        load_discuss_team_installation(&conn, &leader)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        load_policy_emission_state(&conn, &leader)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn schema_migration_does_not_materialize_agent_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("agents");
+    let database = open_local_db(temp.path()).await.unwrap();
+    apply_discuss_migrations(&database).await.unwrap();
+    assert!(!workspace.exists());
+    let conn = connect_database(&database).await.unwrap();
+    assert!(
+        load_policy_emission_state(&conn, "uninstalled")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!workspace.exists());
+}
+
+fn session_policy_snapshot(leader: &str) -> PolicySnapshot {
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel};
+    PolicySnapshot {
+        team_id: leader.to_owned(),
+        provider: "opencode".into(),
+        members: vec![MemberPolicy {
+            agent_id: leader.to_owned(),
+            agent_name: "Leader".into(),
+            workspace_entries: vec![PolicyEntry {
+                set_id: "session-set".into(),
+                set_name: "Session set".into(),
+                revision: 1,
+                level: PolicyLevel::AgentGlobal,
+                project_id: None,
+                payload: json!([{"action":"edit","resource":"*","effect":"deny"}]),
+            }],
+            project_targets: vec![],
+            report_entries: vec![],
+        }],
+    }
+}
+
+fn session_team_request(leader: &str, cwd: Option<PathBuf>) -> DiscussRequestPayload {
+    DiscussRequestPayload::InstallTeamAndStartSession {
+        leader_id: leader.to_owned(),
+        provider_name: "opencode".into(),
+        discuss_session_id: DiscussSessionId::new(),
+        setup: DiscussSessionSetup::Team {
+            leader_id: leader.to_owned(),
+        },
+        session_name: None,
+        launch_config: None,
+        session_cwd: cwd,
+        application_mcp_enabled: None,
+    }
+}
+
+#[tokio::test]
+async fn install_and_start_without_cwd_records_the_resolved_policy_before_session_start() {
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".into(), provider());
+    fs::create_dir_all(&actor.agents_workspace).unwrap();
+    let (leader, id, _) = canonical_test_team();
+    let snapshot = session_policy_snapshot(&leader);
+    let port = Arc::new(FixedPolicyPort {
+        result: Ok(snapshot.clone()),
+        requests: std::sync::Mutex::new(vec![]),
+    });
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(port.clone()));
+
+    // The stopped provider prevents a worker launch after the recorded installation.
+    assert!(matches!(
+        policy_request(&mut actor, session_team_request(&leader, None)).await,
+        Err(DiscussError::ProviderNotRunning { .. })
+    ));
+    let requests = port.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].team_id, leader);
+    assert_eq!(requests[0].provider, "opencode");
+    drop(requests);
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    let state = load_policy_emission_state(&conn, &leader)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(state.members, snapshot.members);
+    let contents = fs::read_to_string(
+        actor
+            .agents_workspace
+            .join(plugins::for_agent("opencode").installed_agent_path(&id)),
+    )
+    .unwrap();
+    assert!(contents.contains("permissions:") && contents.contains("deny"));
+}
+
+#[tokio::test]
+async fn session_team_root_materialization_never_resolves_or_copies_policy() {
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    let (leader, id, _) = canonical_test_team();
+    let port = Arc::new(FixedPolicyPort {
+        result: Ok(session_policy_snapshot(&leader)),
+        requests: std::sync::Mutex::new(vec![]),
+    });
+    let mut actor = actor;
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(port.clone()));
+    let root = tempfile::tempdir().unwrap();
+
+    actor
+        .materialize_custom_team_at_root("opencode", root.path(), &leader, None)
+        .await
+        .unwrap();
+    let contents = fs::read_to_string(
+        root.path()
+            .join(plugins::for_agent("opencode").installed_agent_path(&id)),
+    )
+    .unwrap();
+    assert!(!contents.contains("permissions:"));
+    assert!(port.requests.lock().unwrap().is_empty());
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    assert!(
+        load_policy_emission_state(&conn, &leader)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!actor.agents_workspace.exists());
+}
+
+#[tokio::test]
+async fn install_and_start_with_cwd_does_not_resolve_policy() {
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".into(), provider());
+    let (leader, id, _) = canonical_test_team();
+    let port = Arc::new(FixedPolicyPort {
+        result: Ok(session_policy_snapshot(&leader)),
+        requests: std::sync::Mutex::new(vec![]),
+    });
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(port.clone()));
+    let root = tempfile::tempdir().unwrap();
+    let mut supervisor =
+        ProviderSupervisor::new("opencode".into(), plugins::for_agent("opencode").connection_strategy());
+    assert!(supervisor.claim_start().unwrap());
+    supervisor.complete_start().unwrap();
+    actor
+        .provider_supervisors
+        .insert("opencode".into(), supervisor);
+    let _launch_result = policy_request(
+        &mut actor,
+        session_team_request(&leader, Some(root.path().to_path_buf())),
+    )
+    .await;
+    assert!(port.requests.lock().unwrap().is_empty());
+    let contents = fs::read_to_string(
+        root.path()
+            .join(plugins::for_agent("opencode").installed_agent_path(&id)),
+    )
+    .unwrap();
+    assert!(!contents.contains("permissions:"));
+    assert!(!actor.agents_workspace.exists());
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    assert!(
+        load_policy_emission_state(&conn, &leader)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1454,6 +2864,7 @@ async fn team_catalog_install_edit_move_and_uninstall_roundtrip_persists_state()
                 "custom-a".to_string(),
                 initial_values,
                 Some(AgentThemeColor::Warning),
+                None,
             )
             .await,
         Ok(DiscussResponse::InstallTeam { warnings }) if warnings.is_empty()
@@ -1497,6 +2908,7 @@ async fn team_catalog_install_edit_move_and_uninstall_roundtrip_persists_state()
                 "custom-a".to_string(),
                 edited_values,
                 Some(AgentThemeColor::Error),
+                None,
             )
             .await,
         Ok(DiscussResponse::EditTeam { warnings }) if warnings.is_empty()
@@ -1524,6 +2936,7 @@ async fn team_catalog_install_edit_move_and_uninstall_roundtrip_persists_state()
                 "custom-b".to_string(),
                 DiscussMemberOverrides::new(),
                 Some(AgentThemeColor::Primary),
+                None,
             )
             .await,
         Ok(DiscussResponse::EditTeam { warnings }) if warnings.is_empty()
@@ -1544,6 +2957,7 @@ async fn team_catalog_install_edit_move_and_uninstall_roundtrip_persists_state()
                 agent_id.clone(),
                 "custom-a".to_string(),
                 DiscussMemberOverrides::new(),
+                None,
                 None,
             )
             .await
@@ -1603,6 +3017,7 @@ async fn same_provider_team_edit_rematerializes_member_settings() {
                 ConfigSettings::from([("model".to_string(), "first".to_string())]),
             )]),
             None,
+            None,
         )
         .await
         .expect("install");
@@ -1614,6 +3029,7 @@ async fn same_provider_team_edit_rematerializes_member_settings() {
                 agent_id.clone(),
                 ConfigSettings::from([("model".to_string(), "second".to_string())]),
             )]),
+            None,
             None,
         )
         .await
@@ -1734,6 +3150,7 @@ async fn agent_move_and_provider_cascade_report_cleanup_warnings_after_commit() 
             agent_id.clone(),
             "custom".to_string(),
             DiscussMemberOverrides::new(),
+            None,
             None,
         )
         .await
@@ -3615,6 +5032,7 @@ async fn make_migrated_actor(
         allowance: None,
         pricing_task: None,
         directories: None,
+        policy_resolution: None,
         accounting_retention_days: 0,
     };
     (actor, temp_dir)
@@ -6276,6 +7694,9 @@ fn discuss_team_responses_serde_roundtrip() {
         agent_id: Some("chief-of-staff".to_string()),
         path: Some(".opencode/agents/chief-of-staff.md".to_string()),
         message: "leftover file".to_string(),
+        level: None,
+        set_name: None,
+        project: None,
     };
     let responses = [
         DiscussResponse::ListTeamCatalog {
@@ -6551,6 +7972,9 @@ fn cleanup_warning_serde_roundtrip() {
         agent_id: Some("chief-of-staff".to_string()),
         path: Some(".opencode/agents/chief-of-staff.md".to_string()),
         message: "leftover file".to_string(),
+        level: None,
+        set_name: None,
+        project: None,
     };
 
     let json = serde_json::to_value(&warning).expect("serialize cleanup warning");
@@ -7101,6 +8525,39 @@ async fn removing_a_worker_mid_turn_publishes_the_turn_end() {
         broadcasts.try_recv(),
         Ok(DiscussResponse::SessionActivity { discuss_session_id, active: false }) if discuss_session_id == busy
     ));
+}
+
+#[tokio::test]
+async fn cancellation_acknowledgement_does_not_publish_idle_for_a_live_turn() {
+    let (bus_requester, _mock) = MockBus::new(8);
+    let (broadcast_tx, mut broadcasts) = mpsc::channel(4);
+    let (_, receiver) = mpsc::channel(1);
+    let mut actor = make_actor(receiver, HashMap::new(), bus_requester, broadcast_tx).await;
+    let id = DiscussSessionId::new();
+    let (command_tx, mut commands) = mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        let Some(WorkerCommand::CancelTurn { reply }) = commands.recv().await else {
+            panic!("expected a cancel command");
+        };
+        reply.send(Ok(())).unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut entry = test_worker_entry(command_tx, task);
+    entry.active_turn = true;
+    actor.worker_registry.insert(id, entry);
+
+    assert!(matches!(
+        actor.handle_cancel_turn(id).await,
+        Ok(DiscussResponse::Success)
+    ));
+    assert!(actor.worker_registry[&id].active_turn);
+    assert!(broadcasts.try_recv().is_err());
+    actor
+        .worker_registry
+        .remove(&id)
+        .unwrap()
+        .join_handle
+        .abort();
 }
 
 /// Cancelling a session with no live turn still leaves subscribers with an idle session.

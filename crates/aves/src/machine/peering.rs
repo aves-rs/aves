@@ -1,19 +1,22 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex, OnceLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
-    endpoint::{Connection, PortmapperConfig, presets},
+    endpoint::{
+        AfterHandshakeOutcome, Connection, EndpointHooks, PortmapperConfig, RecvStream, SendStream,
+        WeakConnectionHandle, presets,
+    },
     protocol::{AcceptError, ProtocolHandler, Router},
 };
 use iroh_blobs::{
@@ -31,7 +34,7 @@ use iroh_docs::{
 };
 use iroh_gossip::net::Gossip;
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, watch};
 
 use crate::auth::{
     AUTH_ALPN, AuthAdmissionRegistry, AuthCapability, AuthFirstContactHandler, AuthSudoService, MachineIssuerId,
@@ -71,7 +74,118 @@ pub struct MachinePeerServices {
     native_changes: watch::Sender<()>,
 }
 
+/// Failures while using a peer pipe.
+#[derive(Debug, Error)]
+pub enum PeerPipeError {
+    /// Machine revoked or replaced this pipe.
+    #[error("peer pipe was cancelled")]
+    Cancelled,
+    /// The underlying stream failed.
+    #[error("peer pipe stream failed: {0}")]
+    Stream(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+/// A revocable sending half of a peer pipe.
+pub struct PeerPipeSend {
+    stream: SendStream,
+    cancel: watch::Sender<bool>,
+}
+
+impl PeerPipeSend {
+    /// Writes a complete buffer unless the pipe is revoked or replaced.
+    pub async fn write_all(&mut self, bytes: &[u8]) -> Result<(), PeerPipeError> {
+        let mut cancelled = self.cancel.subscribe();
+        if *cancelled.borrow() {
+            return Err(PeerPipeError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|value| *value) => Err(PeerPipeError::Cancelled),
+            result = self.stream.write_all(bytes) => result.map_err(|error| {
+                self.cancel.send_replace(true);
+                PeerPipeError::Stream(Box::new(error))
+            }),
+        }
+    }
+}
+
+impl Drop for PeerPipeSend {
+    fn drop(&mut self) {
+        self.cancel.send_replace(true);
+        let _ = self.stream.reset(0u32.into());
+    }
+}
+
+/// A revocable receiving half of a peer pipe.
+pub struct PeerPipeRecv {
+    stream: RecvStream,
+    cancel: watch::Sender<bool>,
+}
+
+impl PeerPipeRecv {
+    /// Reads a complete buffer unless the pipe is revoked or replaced.
+    pub async fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), PeerPipeError> {
+        let mut cancelled = self.cancel.subscribe();
+        if *cancelled.borrow() {
+            return Err(PeerPipeError::Cancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|value| *value) => Err(PeerPipeError::Cancelled),
+            result = self.stream.read_exact(bytes) => result.map_err(|error| {
+                self.cancel.send_replace(true);
+                PeerPipeError::Stream(Box::new(error))
+            }),
+        }
+    }
+}
+
+impl Drop for PeerPipeRecv {
+    fn drop(&mut self) {
+        self.cancel.send_replace(true);
+        let _ = self.stream.stop(0u32.into());
+    }
+}
+
+/// One established, peer-scoped pipe delivered to the registered consumer.
+pub struct PeerPipe {
+    /// Authenticated remote machine.
+    pub peer: MachineIssuerId,
+    /// Outbound half.
+    pub send: PeerPipeSend,
+    /// Inbound half.
+    pub recv: PeerPipeRecv,
+}
+
 impl MachinePeerServices {
+    /// Registers the consumer of peer pipes, replacing the previous consumer.
+    pub fn register_pipe_consumer(&self, consumer: impl Fn(PeerPipe) + Send + Sync + 'static) {
+        let connections = &self.connectivity.0.gossip_connections;
+        *connections
+            .consumer
+            .lock()
+            .expect("pipe consumer lock poisoned") = Some(Arc::new(consumer));
+        connections
+            .consumer_generation
+            .fetch_add(1, Ordering::Release);
+        connections.changes.send_replace(());
+    }
+
+    /// Waits until the requested machine has a validated pipe.
+    pub async fn wait_pipe_ready(&self, peer: MachineIssuerId) -> Result<(), PeerPipeError> {
+        let mut ready = self.connectivity.0.gossip_connections.ready.subscribe();
+        ready
+            .wait_for(|peers| peers.contains(&peer))
+            .await
+            .map(|_| ())
+            .map_err(|_| PeerPipeError::Cancelled)
+    }
+
+    /// Subscribes to the current set of machines with validated pipes.
+    pub fn subscribe_pipe_ready(&self) -> watch::Receiver<Vec<MachineIssuerId>> {
+        self.connectivity.0.gossip_connections.ready.subscribe()
+    }
+
     /// Returns the current endpoint; connectivity changes can replace it.
     #[cfg(test)]
     pub async fn endpoint(&self) -> Endpoint {
@@ -137,6 +251,341 @@ pub struct PeerConnectivity(Arc<ConnectivityState>);
 struct ConnectivityState {
     enabled: AtomicBool,
     controller: OnceLock<Weak<ConnectivityController>>,
+    gossip_connections: Arc<GossipConnections>,
+}
+
+type PipeConsumer = Arc<dyn Fn(PeerPipe) + Send + Sync>;
+
+/// Observes Gossip handshakes without extending the lifetime of their connections.
+struct GossipConnections {
+    peers: StdMutex<HashMap<iroh::PublicKey, HashMap<usize, WeakConnectionHandle>>>,
+    changes: watch::Sender<()>,
+    ready: watch::Sender<Vec<MachineIssuerId>>,
+    consumer: StdMutex<Option<PipeConsumer>>,
+    consumer_generation: AtomicU64,
+}
+
+impl fmt::Debug for GossipConnections {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GossipConnections")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for GossipConnections {
+    fn default() -> Self {
+        Self {
+            peers: StdMutex::new(HashMap::new()),
+            changes: watch::channel(()).0,
+            ready: watch::channel(Vec::new()).0,
+            consumer: StdMutex::new(None),
+            consumer_generation: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GossipConnectionHook(Arc<GossipConnections>);
+
+impl EndpointHooks for GossipConnectionHook {
+    async fn after_handshake(&self, connection: &Connection) -> AfterHandshakeOutcome {
+        if connection.alpn() != iroh_gossip::net::GOSSIP_ALPN {
+            return AfterHandshakeOutcome::Accept;
+        }
+        let peer = connection.remote_id();
+        let id = connection.stable_id();
+        let weak = connection.weak_handle();
+        let closed = weak.closed();
+        self.0
+            .peers
+            .lock()
+            .expect("gossip connection lock poisoned")
+            .entry(peer)
+            .or_default()
+            .insert(id, weak);
+        self.0.changes.send_replace(());
+        let connections = self.0.clone();
+        tokio::spawn(async move {
+            closed.await;
+            let mut peers = connections
+                .peers
+                .lock()
+                .expect("gossip connection lock poisoned");
+            if let Some(entries) = peers.get_mut(&peer) {
+                entries.remove(&id);
+                if entries.is_empty() {
+                    peers.remove(&peer);
+                }
+            }
+            drop(peers);
+            connections.changes.send_replace(());
+        });
+        AfterHandshakeOutcome::Accept
+    }
+}
+
+const PIPE_BOOTSTRAP: &[u8] = b"aves-peer-pipe\x01";
+
+enum PipeEvent {
+    OpenFailed(iroh::PublicKey, usize, u64),
+    Candidate(iroh::PublicKey, usize, u64, SendStream, RecvStream),
+    Ended(iroh::PublicKey, u64),
+}
+
+#[derive(Default)]
+struct PeerPipeState {
+    generation: u64,
+    accepts: HashMap<usize, tokio::task::JoinHandle<()>>,
+    opening: Option<(usize, tokio::task::JoinHandle<()>)>,
+    failed: HashSet<usize>,
+    active: Option<(usize, u64, watch::Sender<bool>)>,
+}
+
+impl PeerPipeState {
+    fn stop(&mut self) {
+        for (_, task) in self.accepts.drain() {
+            task.abort();
+        }
+        if let Some((_, task)) = self.opening.take() {
+            task.abort();
+        }
+        if let Some((_, _, cancel)) = self.active.take() {
+            cancel.send_replace(true);
+        }
+    }
+}
+
+impl Drop for PeerPipeState {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct PipeReadyGuard(watch::Sender<Vec<MachineIssuerId>>);
+
+impl Drop for PipeReadyGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(Vec::new());
+    }
+}
+
+/// Reconciles admission and observed Gossip connections without polling.
+async fn run_peer_pipes(connections: Arc<GossipConnections>, registry: AuthAdmissionRegistry, local: iroh::PublicKey) {
+    let _ready_guard = PipeReadyGuard(connections.ready.clone());
+    let mut changes = connections.changes.subscribe();
+    let mut generation = registry.subscribe_generation();
+    let (events, mut received) = mpsc::channel(64);
+    let mut peers: HashMap<iroh::PublicKey, PeerPipeState> = HashMap::new();
+    let mut serial = 0u64;
+    let mut consumer_generation = connections.consumer_generation.load(Ordering::Acquire);
+    loop {
+        let current_consumer = connections.consumer_generation.load(Ordering::Acquire);
+        if current_consumer != consumer_generation {
+            peers.clear();
+            consumer_generation = current_consumer;
+        }
+        let observed = connections
+            .peers
+            .lock()
+            .expect("gossip connection lock poisoned")
+            .clone();
+        let has_consumer = connections
+            .consumer
+            .lock()
+            .expect("pipe consumer lock poisoned")
+            .is_some();
+        peers.retain(|peer, state| {
+            let admitted = observed.contains_key(peer)
+                && registry.allows_protocol(&MachineIssuerId::from(*peer), NativeProtocol::Gossip)
+                && has_consumer;
+            if !admitted {
+                state.stop();
+            }
+            admitted
+        });
+        for (peer, entries) in &observed {
+            if !has_consumer || !registry.allows_protocol(&MachineIssuerId::from(*peer), NativeProtocol::Gossip) {
+                continue;
+            }
+            let state = peers.entry(*peer).or_insert_with(|| {
+                serial = serial.wrapping_add(1);
+                let mut state = PeerPipeState::default();
+                state.generation = serial;
+                state
+            });
+            state.accepts.retain(|id, task| {
+                if entries.contains_key(id) {
+                    true
+                } else {
+                    task.abort();
+                    false
+                }
+            });
+            state.failed.retain(|id| entries.contains_key(id));
+            if state
+                .opening
+                .as_ref()
+                .is_some_and(|(id, _)| !entries.contains_key(id))
+                && let Some((_, task)) = state.opening.take()
+            {
+                task.abort();
+            }
+            if state
+                .active
+                .as_ref()
+                .is_some_and(|(id, _, _)| !entries.contains_key(id))
+                && let Some((_, _, cancel)) = state.active.take()
+            {
+                cancel.send_replace(true);
+            }
+            if local.as_bytes() > peer.as_bytes() {
+                if state.active.is_none()
+                    && state.opening.is_none()
+                    && let Some((id, weak)) = entries.iter().find(|(id, _)| !state.failed.contains(*id))
+                {
+                    let id = *id;
+                    state.opening = Some((
+                        id,
+                        tokio::spawn(open_peer_pipe(
+                            *peer,
+                            id,
+                            state.generation,
+                            weak.clone(),
+                            events.clone(),
+                        )),
+                    ));
+                }
+            } else if local != *peer {
+                for (id, weak) in entries {
+                    let generation = state.generation;
+                    state.accepts.entry(*id).or_insert_with(|| {
+                        tokio::spawn(accept_peer_pipes(*peer, *id, generation, weak.clone(), events.clone()))
+                    });
+                }
+            }
+        }
+        connections.ready.send_replace(
+            peers
+                .iter()
+                .filter_map(|(peer, state)| state.active.as_ref().map(|_| MachineIssuerId::from(*peer)))
+                .collect(),
+        );
+
+        tokio::select! {
+            changed = changes.changed() => if changed.is_err() { break; },
+            changed = generation.changed() => if changed.is_err() { break; },
+            event = received.recv() => match event {
+                Some(PipeEvent::OpenFailed(peer, id, generation)) => {
+                    if let Some(state) = peers.get_mut(&peer)
+                        && state.generation == generation && state.opening.as_ref().is_some_and(|(opening, _)| *opening == id) {
+                        state.opening.take();
+                        state.failed.insert(id);
+                    }
+                }
+                Some(PipeEvent::Candidate(peer, id, generation, mut send, mut recv)) => {
+                    let admitted = registry.allows_protocol(&MachineIssuerId::from(peer), NativeProtocol::Gossip);
+                    let live = connections.peers.lock().expect("gossip connection lock poisoned")
+                        .get(&peer).is_some_and(|entries| entries.contains_key(&id));
+                    let consumer = connections.consumer.lock().expect("pipe consumer lock poisoned").clone();
+                    if let Some(state) = peers.get_mut(&peer) {
+                        if state.generation == generation && state.opening.as_ref().is_some_and(|(opening, _)| *opening == id) {
+                            state.opening.take();
+                        }
+                        if state.generation == generation && admitted && live
+                            && let Some(consumer) = consumer {
+                            if let Some((_, _, previous)) = state.active.take() {
+                                previous.send_replace(true);
+                            }
+                            serial = serial.wrapping_add(1);
+                            let (cancel, mut cancelled) = watch::channel(false);
+                            state.active = Some((id, serial, cancel.clone()));
+                            let notify = events.clone();
+                            let token = serial;
+                            tokio::spawn(async move {
+                                let _ = cancelled.wait_for(|value| *value).await;
+                                let _ = notify.send(PipeEvent::Ended(peer, token)).await;
+                            });
+                            consumer(PeerPipe {
+                                peer: MachineIssuerId::from(peer),
+                                send: PeerPipeSend { stream: send, cancel: cancel.clone() },
+                                recv: PeerPipeRecv { stream: recv, cancel },
+                            });
+                            continue;
+                        }
+                    }
+                    let _ = send.reset(0u32.into());
+                    let _ = recv.stop(0u32.into());
+                }
+                Some(PipeEvent::Ended(peer, token)) => {
+                    if let Some(state) = peers.get_mut(&peer)
+                        && state.active.as_ref().is_some_and(|(_, current, _)| *current == token) {
+                        state.active.take();
+                    }
+                }
+                None => break,
+            },
+        }
+    }
+    for state in peers.values_mut() {
+        state.stop();
+    }
+    connections.ready.send_replace(Vec::new());
+}
+
+async fn open_peer_pipe(
+    peer: iroh::PublicKey,
+    id: usize,
+    generation: u64,
+    weak: WeakConnectionHandle,
+    events: mpsc::Sender<PipeEvent>,
+) {
+    let result = async {
+        let connection = weak.upgrade()?;
+        let (mut send, recv) = connection.open_bi().await.ok()?;
+        if send.write_all(PIPE_BOOTSTRAP).await.is_err() {
+            return None;
+        }
+        Some((send, recv))
+    }
+    .await;
+    let event = match result {
+        Some((send, recv)) => PipeEvent::Candidate(peer, id, generation, send, recv),
+        None => PipeEvent::OpenFailed(peer, id, generation),
+    };
+    let _ = events.send(event).await;
+}
+
+async fn accept_peer_pipes(
+    peer: iroh::PublicKey,
+    id: usize,
+    generation: u64,
+    weak: WeakConnectionHandle,
+    events: mpsc::Sender<PipeEvent>,
+) {
+    loop {
+        let Some(connection) = weak.upgrade() else {
+            break;
+        };
+        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+            break;
+        };
+        drop(connection);
+        let mut bootstrap = [0u8; PIPE_BOOTSTRAP.len()];
+        let valid = tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut bootstrap)).await;
+        if !matches!(valid, Ok(Ok(()))) || bootstrap.as_slice() != PIPE_BOOTSTRAP {
+            let _ = send.reset(0u32.into());
+            let _ = recv.stop(0u32.into());
+            continue;
+        }
+        if events
+            .send(PipeEvent::Candidate(peer, id, generation, send, recv))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
 }
 
 impl fmt::Debug for PeerConnectivity {
@@ -154,6 +603,7 @@ impl PeerConnectivity {
         Self(Arc::new(ConnectivityState {
             enabled: AtomicBool::new(enabled),
             controller: OnceLock::new(),
+            gossip_connections: Arc::new(GossipConnections::default()),
         }))
     }
 
@@ -254,6 +704,7 @@ struct ConnectivityController {
     auth: AuthFirstContactHandler,
     pairing: PairingOwner,
     registry: AuthAdmissionRegistry,
+    pipe_task: tokio::task::JoinHandle<()>,
     lifecycle: tokio::sync::Mutex<ConnectivityLifecycle>,
 }
 
@@ -340,7 +791,12 @@ impl IrohSubstrate {
             source: Box::new(source),
         })?;
 
-        let endpoint = bind_endpoint(secret_key, connectivity.is_enabled()).await?;
+        let endpoint = bind_endpoint(
+            secret_key,
+            connectivity.is_enabled(),
+            connectivity.0.gossip_connections.clone(),
+        )
+        .await?;
         // Sync responses contain up to 10 MiB of raw bytes, expanded by JSON encoding.
         let gossip = Gossip::builder()
             .max_message_size(64 * 1024 * 1024)
@@ -404,6 +860,11 @@ impl IrohSubstrate {
             connectivity: connectivity.clone(),
             registry: registry.clone(),
         });
+        let pipe_task = tokio::spawn(run_peer_pipes(
+            connectivity.0.gossip_connections.clone(),
+            registry.clone(),
+            secret_key.public(),
+        ));
         let controller = Arc::new(ConnectivityController {
             root,
             secret_key,
@@ -412,6 +873,7 @@ impl IrohSubstrate {
             auth,
             pairing,
             registry,
+            pipe_task,
             lifecycle: tokio::sync::Mutex::new(ConnectivityLifecycle {
                 router: Some(router),
                 stopped: false,
@@ -446,6 +908,14 @@ impl RunningIrohSubstrate {
     pub async fn shutdown_router(&self) -> Result<(), IrohSubstrateError> {
         let mut lifecycle = self.controller.lifecycle.lock().await;
         lifecycle.stopped = true;
+        self.controller.pipe_task.abort();
+        self.controller
+            .services
+            .connectivity
+            .0
+            .gossip_connections
+            .ready
+            .send_replace(Vec::new());
         self.controller
             .services
             .connectivity
@@ -468,6 +938,12 @@ impl RunningIrohSubstrate {
 
     pub async fn close_endpoint(&self) {
         self.endpoint().await.close().await;
+    }
+}
+
+impl Drop for ConnectivityController {
+    fn drop(&mut self) {
+        self.pipe_task.abort();
     }
 }
 
@@ -545,7 +1021,12 @@ impl ConnectivityController {
         enabled: bool,
         sync_peers: HashMap<NamespaceId, EndpointAddr>,
     ) -> Result<(MachineNativeServices, Router), IrohSubstrateError> {
-        let endpoint = bind_endpoint(&self.secret_key, enabled).await?;
+        let endpoint = bind_endpoint(
+            &self.secret_key,
+            enabled,
+            self.services.connectivity.0.gossip_connections.clone(),
+        )
+        .await?;
         // Keep the rebuilt transport compatible with coordination sync responses.
         let gossip = Gossip::builder()
             .max_message_size(64 * 1024 * 1024)
@@ -651,7 +1132,11 @@ fn start_router(config: RouterConfig) -> Router {
         .spawn()
 }
 
-async fn bind_endpoint(secret_key: &SecretKey, connectivity_enabled: bool) -> Result<Endpoint, IrohSubstrateError> {
+async fn bind_endpoint(
+    secret_key: &SecretKey,
+    connectivity_enabled: bool,
+    gossip_connections: Arc<GossipConnections>,
+) -> Result<Endpoint, IrohSubstrateError> {
     let endpoint_builder = if connectivity_enabled {
         Endpoint::builder(presets::N0)
     } else {
@@ -663,6 +1148,7 @@ async fn bind_endpoint(secret_key: &SecretKey, connectivity_enabled: bool) -> Re
             .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))?
     };
     endpoint_builder
+        .hooks(GossipConnectionHook(gossip_connections))
         .secret_key(secret_key.clone())
         .bind()
         .await
@@ -749,7 +1235,9 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_peer_connectivity_binds_without_relays() {
-        let endpoint = bind_endpoint(&SecretKey::generate(), false).await.unwrap();
+        let endpoint = bind_endpoint(&SecretKey::generate(), false, Arc::new(GossipConnections::default()))
+            .await
+            .unwrap();
         assert_eq!(endpoint.addr().relay_urls().count(), 0);
         assert!(
             endpoint

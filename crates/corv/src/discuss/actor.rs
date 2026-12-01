@@ -33,10 +33,11 @@ use super::database::persist_accounting_prune;
 use super::error::DiscussError;
 use super::identity::resolve as resolve_identity;
 use super::launch_types::{AcpProvider, SessionLaunchConfig};
-use super::library::AssetLibrary;
+use super::library::{AgentId, AssetLibrary, ResolvedAgent, ResolvedTeam};
 use super::messages::{DiscussRequest, DiscussRequestPayload, DiscussResponse, acp_request_kind};
 use super::migration::MIGRATIONS as DISCUSS_MIGRATIONS;
 use super::plugins;
+use super::policy::{PolicyMemberRef, PolicyResolutionPort, PolicyResolutionRequest, PolicySnapshot};
 use super::pricing::{PriceIndex, spawn as spawn_pricing};
 use super::provider::effective_workspace_copy_sources;
 use super::report_types::DiscussAllowanceProjection;
@@ -46,7 +47,7 @@ use super::session::{
 };
 use super::storage::{
     CustomInstallationKind, DiscussPersistence, load_discuss_agent_config, load_discuss_session,
-    load_discuss_team_installation, present_acp_session_id, upsert_discuss_agent_config,
+    load_discuss_team_installation, load_policy_emission_state, present_acp_session_id, upsert_discuss_agent_config,
 };
 use super::supervisor::{CallbackRouteRegistry, ProviderSupervisor};
 use super::types::{
@@ -223,10 +224,104 @@ pub(super) struct Actor {
     allowance: Option<AllowanceService>,
     pricing_task: Option<JoinHandle<()>>,
     pub(super) directories: Option<ServiceReader<BootDirectories>>,
+    /// Late-bound resolver; an unpublished service means policy resolution is unavailable.
+    pub(super) policy_resolution: Option<ServiceReader<dyn PolicyResolutionPort>>,
     accounting_retention_days: u32,
 }
 
 impl Actor {
+    /// Resolve policy before a recorded Team write, without dispatching to Discuss.
+    async fn resolve_write_policy(
+        &self,
+        payload: &DiscussRequestPayload,
+    ) -> Result<Option<PolicySnapshot>, DiscussError> {
+        let (leader, provider, pending) = match payload {
+            DiscussRequestPayload::InstallTeam {
+                leader_id,
+                provider_name,
+                root: None,
+                ..
+            }
+            | DiscussRequestPayload::EditTeam {
+                leader_id,
+                provider_name,
+                ..
+            }
+            | DiscussRequestPayload::InstallTeamAndStartSession {
+                leader_id,
+                provider_name,
+                session_cwd: None,
+                ..
+            } => (leader_id, provider_name.clone(), None),
+            DiscussRequestPayload::UpdateCustomTeam {
+                leader_id, followers, ..
+            } => {
+                if self
+                    .library
+                    .teams_for()
+                    .any(|team| team.leader.as_ref() == leader_id)
+                {
+                    return Ok(None);
+                }
+                let conn = self.persistence.acquire_connection().await?;
+                let Some(installation) = load_discuss_team_installation(&conn, leader_id).await? else {
+                    return Ok(None);
+                };
+                if super::storage::load_custom_team(&conn, leader_id)
+                    .await?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                (leader_id, installation.provider_name, Some(followers))
+            }
+            _ => return Ok(None),
+        };
+        let Some(port) = self.policy_resolution.as_ref().and_then(ServiceReader::get) else {
+            let conn = self.persistence.acquire_connection().await?;
+            if load_policy_emission_state(&conn, leader).await?.is_some() {
+                return Err(DiscussError::UnsupportedCapability {
+                    capability: "policy resolution unavailable".to_owned(),
+                });
+            }
+            return Ok(None);
+        };
+        let leader_id = AgentId::try_from(leader.clone())?;
+        let team = self.resolve_team(&leader_id).await?;
+        let followers = match pending {
+            Some(followers) => followers
+                .iter()
+                .cloned()
+                .map(AgentId::try_from)
+                .collect::<Result<Vec<_>, _>>()?,
+            None => match team {
+                ResolvedTeam::Builtin(team) => team.followers.clone(),
+                ResolvedTeam::Custom(team) => team.followers.clone(),
+            },
+        };
+        let mut members = Vec::new();
+        for id in std::iter::once(leader_id).chain(followers) {
+            let name = match self.resolve_agent(&id).await? {
+                ResolvedAgent::Builtin(agent) => agent.name.to_string(),
+                ResolvedAgent::Custom(agent) => agent.name.clone(),
+            };
+            members.push(PolicyMemberRef {
+                agent_id: id.to_string(),
+                agent_name: name,
+            });
+        }
+        port.resolve(PolicyResolutionRequest {
+            team_id: leader.clone(),
+            provider,
+            members,
+        })
+        .await
+        .map(Some)
+        .map_err(|error| DiscussError::Validation {
+            message: error.to_string(),
+        })
+    }
+
     /// Return the most recent observed allowance snapshot while the server is running.
     pub(super) fn current_allowance(&self) -> Result<&[DiscussAllowanceProjection], DiscussError> {
         if !self.server_running {
@@ -406,6 +501,7 @@ impl Actor {
             allowance: None,
             pricing_task: None,
             directories: None,
+            policy_resolution: None,
             accounting_retention_days,
         };
 
@@ -463,6 +559,13 @@ impl Actor {
             self.start_custom_import(&payload, reply_to);
             return;
         }
+        let policy = match self.resolve_write_policy(&payload).await {
+            Ok(policy) => policy,
+            Err(error) => {
+                let _ = reply_to.send(Err(error));
+                return;
+            }
+        };
         let catalog_write = matches!(
             &payload,
             DiscussRequestPayload::CreateCustomAgent { .. }
@@ -568,6 +671,11 @@ impl Actor {
                 unreachable!("RefreshProviderConfig is handled above")
             }
             DiscussRequestPayload::ListProviders => self.handle_list_providers().await,
+            DiscussRequestPayload::GetProviderPolicySchema { provider_name } => {
+                Ok(DiscussResponse::ProviderPolicySchema {
+                    schema: plugins::for_agent(&provider_name).policy_capabilities(),
+                })
+            }
             DiscussRequestPayload::GetProviderConfig { provider_name } => {
                 self.handle_get_provider_config(&provider_name).await
             }
@@ -726,7 +834,7 @@ impl Actor {
                 followers,
                 skills,
             } => {
-                self.handle_update_custom_team(leader_id, display_name, followers, skills)
+                self.handle_update_custom_team(leader_id, display_name, followers, skills, policy.as_ref())
                     .await
             }
             DiscussRequestPayload::DeleteCustomTeam { leader_id } => self.handle_delete_custom_team(leader_id).await,
@@ -747,7 +855,7 @@ impl Actor {
                     violation: "provider is not installed".to_string(),
                 }),
                 None => {
-                    self.handle_install_team(leader_id, provider_name, member_overrides, theme_color)
+                    self.handle_install_team(leader_id, provider_name, member_overrides, theme_color, policy.as_ref())
                         .await
                 }
             },
@@ -757,7 +865,7 @@ impl Actor {
                 member_overrides,
                 theme_color,
             } => {
-                self.handle_edit_team(leader_id, provider_name, member_overrides, theme_color)
+                self.handle_edit_team(leader_id, provider_name, member_overrides, theme_color, policy.as_ref())
                     .await
             }
             DiscussRequestPayload::UninstallTeam { leader_id } => self.handle_uninstall_team(leader_id).await,
@@ -787,7 +895,7 @@ impl Actor {
                         ),
                         None => (BTreeMap::new(), None),
                     };
-                    let (setup, session_config_overrides) = if session_cwd.is_some() {
+                    let (setup, session_config_overrides, warnings) = if session_cwd.is_some() {
                         let settings = if self
                             .resolve_persisted_acp_session_id(discuss_session_id, None)
                             .await?
@@ -800,11 +908,23 @@ impl Actor {
                         } else {
                             BTreeMap::new()
                         };
-                        (DiscussSessionSetup::TeamAtRoot { leader_id }, settings)
+                        (DiscussSessionSetup::TeamAtRoot { leader_id }, settings, Vec::new())
                     } else {
-                        self.handle_install_team(leader_id, provider_name.clone(), member_overrides, theme_color)
+                        let response = self
+                            .handle_install_team(
+                                leader_id,
+                                provider_name.clone(),
+                                member_overrides,
+                                theme_color,
+                                policy.as_ref(),
+                            )
                             .await?;
-                        (setup, BTreeMap::new())
+                        let DiscussResponse::InstallTeam { warnings } = response else {
+                            return Err(DiscussError::Validation {
+                                message: "unexpected Team installation response".to_owned(),
+                            });
+                        };
+                        (setup, BTreeMap::new(), warnings)
                     };
                     self.spawn_session(
                         discuss_session_id,
@@ -823,7 +943,8 @@ impl Actor {
                             flow_mcp_endpoints: None,
                         },
                     )
-                    .await
+                    .await?;
+                    Ok(DiscussResponse::InstallTeamAndStartSession { warnings })
                 }
                 .await
             }

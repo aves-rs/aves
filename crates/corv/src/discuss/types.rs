@@ -1013,6 +1013,24 @@ pub struct CleanupWarning {
     pub path: Option<String>,
     /// Human-readable cleanup failure details.
     pub message: String,
+    /// Policy level involved, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<super::policy::PolicyLevel>,
+    /// Policy set involved, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_name: Option<String>,
+    /// Project involved, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+impl CleanupWarning {
+    /// An assigned level cannot be emitted by the provider.
+    pub const POLICY_LEVEL_UNSUPPORTED: &'static str = "PolicyLevelUnsupported";
+    /// The provider cannot represent an assigned policy.
+    pub const POLICY_ASSIGNMENT_UNSUPPORTED: &'static str = "PolicyAssignmentUnsupported";
+    /// A target is occupied by conflicting content.
+    pub const POLICY_TARGET_CONFLICT: &'static str = "PolicyTargetConflict";
 }
 
 // ── ACP protocol payload types ─────────────────────────────────────────────

@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use aves::auth::Jwt;
 use aves::bus::{BusControlError, BusRpcContext, DomainPublication, OpaqueRequestEnvelope};
 
-use super::mcp::{ApplicationMcpService, HttpMcpBearer, collate_mcp_specs};
+use super::mcp::{ApplicationMcpService, HttpMcpBearer, McpResourceDesignation, collate_mcp_specs_with_resources};
 
 fn mcp_session_manager() -> LocalSessionManager {
     let mut manager = LocalSessionManager::default();
@@ -25,7 +25,7 @@ fn mcp_session_manager() -> LocalSessionManager {
     manager
 }
 
-/// Serve application MCP publications over HTTP with bearer admission before bus ingress.
+/// Serve tools only; use `run_mcp_with_resources` to designate resource providers.
 pub async fn run_mcp<E: Error + Send + Sync + 'static>(
     listener: TcpListener,
     bus: mpsc::Sender<OpaqueRequestEnvelope>,
@@ -34,11 +34,34 @@ pub async fn run_mcp<E: Error + Send + Sync + 'static>(
     error_details: fn(&E) -> Value,
     application_name: &'static str,
 ) -> Result<(), BusControlError> {
+    run_mcp_with_resources(
+        listener,
+        bus,
+        shutdown,
+        publications,
+        &[],
+        error_details,
+        application_name,
+    )
+    .await
+}
+
+/// Serve application MCP publications and designated resources over HTTP.
+pub async fn run_mcp_with_resources<E: Error + Send + Sync + 'static>(
+    listener: TcpListener,
+    bus: mpsc::Sender<OpaqueRequestEnvelope>,
+    shutdown: oneshot::Receiver<()>,
+    publications: fn() -> Vec<DomainPublication<BusRpcContext, E>>,
+    designations: &[McpResourceDesignation],
+    error_details: fn(&E) -> Value,
+    application_name: &'static str,
+) -> Result<(), BusControlError> {
     let publications = publications();
-    let domains = collate_mcp_specs(&publications).map_err(|error| BusControlError::Serve {
-        protocol: "MCP",
-        source: Box::new(error),
-    })?;
+    let domains =
+        collate_mcp_specs_with_resources(&publications, designations).map_err(|error| BusControlError::Serve {
+            protocol: "MCP",
+            source: Box::new(error),
+        })?;
     let cancellation = CancellationToken::new();
     let mut router = axum08::Router::new();
     for domain in domains {

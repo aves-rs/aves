@@ -8,37 +8,6 @@ use specta::{DataType, Generics, Type, TypeCollection};
 use aves::flow::AgentNodeConfig;
 
 use super::error::DiscussError;
-/// A broad operation understood by permission translators.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, Type, ::schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Operation {
-    Read,
-    Write,
-    Execute,
-}
-
-/// Permission effects in increasing order of restriction.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize, Type, ::schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Effect {
-    Allow,
-    Ask,
-    Deny,
-}
-
-/// A whole-operation rule.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ::schemars::JsonSchema)]
-pub struct Rule {
-    pub operation: Operation,
-    pub effect: Effect,
-}
-
-/// One resolved source of operation rules.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, ::schemars::JsonSchema)]
-pub struct RuleSet {
-    pub rules: Vec<Rule>,
-}
-
 /// Explicit command-line tool identity, without credentials or process arguments.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, ::schemars::JsonSchema)]
 pub struct SessionCliTool {
@@ -61,8 +30,6 @@ pub enum SessionCliLogin {
 /// Session-specific inputs for a future provider launch.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ::schemars::JsonSchema)]
 pub struct SessionLaunchConfig {
-    #[serde(default)]
-    pub rule_sources: Vec<RuleSet>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
     #[serde(default)]
@@ -100,14 +67,14 @@ pub struct LaunchLimitation {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Type, ::schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchLimitationSubject {
-    /// A requested permission and the native outcome.
+    /// Historical permission limitation; never produced for new launches.
     Permission {
-        /// The affected operation.
-        operation: Operation,
-        /// The requested permission effect.
-        requested: Effect,
-        /// The native or inherited outcome.
-        actual: LaunchPermissionOutcome,
+        /// Historical operation.
+        operation: String,
+        /// Historical requested effect.
+        requested: String,
+        /// Historical native or inherited outcome.
+        actual: LegacyPermissionOutcome,
     },
     /// Session-only configuration isolation is unavailable.
     ConfigurationIsolation,
@@ -123,15 +90,16 @@ pub enum LaunchLimitationSubject {
     },
 }
 
-/// The native permission outcome, or unverified inherited settings.
+/// Historical outcomes retained only to read stored launch limitations.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Type, ::schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum LaunchPermissionOutcome {
-    /// A native permission effect.
-    Effect(Effect),
-    /// A native mode identifier.
+pub enum LegacyPermissionOutcome {
+    /// Historical native effect.
+    #[serde(rename = "effect")]
+    Applied(String),
+    /// Historical native mode.
     Mode(String),
-    /// Inherited settings whose effect has not been verified.
+    /// Historical unverified inherited setting.
     Inherited,
 }
 
@@ -141,7 +109,7 @@ pub enum LaunchPermissionOutcome {
 pub enum LaunchLimitationReason {
     /// The native harness lacks the requested control.
     UnsupportedNativeControl,
-    /// Native mode selection couples multiple permissions.
+    /// Historical mode coupling; never produced for new launches.
     ModeCoupling,
     /// Inherited configuration remains unverified.
     InheritedUnverifiedConfiguration,
@@ -266,6 +234,23 @@ impl From<McpServer> for AcpProvider {
             application_mcp_enabled: false,
             workspace_copy_sources: None,
             managed_document: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LaunchLimitation;
+
+    #[test]
+    fn reads_historical_permission_limitation() {
+        for stored in [
+            r#"[{"subject":{"permission":{"operation":"write","requested":"deny","actual":{"mode":"agent"}}},"reason":"mode_coupling"}]"#,
+            r#"[{"subject":{"permission":{"operation":"read","requested":"ask","actual":{"effect":"allow"}}},"reason":"unsupported_native_control"}]"#,
+            r#"[{"subject":{"permission":{"operation":"execute","requested":"ask","actual":"inherited"}},"reason":"unavailable_advertised_option"}]"#,
+        ] {
+            let limitations: Vec<LaunchLimitation> = serde_json::from_str(stored).expect("historical limitations");
+            assert_eq!(limitations.len(), 1);
         }
     }
 }

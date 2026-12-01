@@ -170,6 +170,9 @@ impl Actor {
                     agent_id: None,
                     path: None,
                     message: error.to_string(),
+                    level: None,
+                    set_name: None,
+                    project: None,
                 };
                 Ok((Some(config.document(None)?), vec![warning]))
             }
@@ -1217,6 +1220,9 @@ impl Actor {
                 agent_id: None,
                 path: None,
                 message: error.to_string(),
+                level: None,
+                set_name: None,
+                project: None,
             });
         }
 

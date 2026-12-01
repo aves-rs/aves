@@ -1,5 +1,3 @@
-pub(super) mod permissions;
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     env::{self, VarError},
@@ -21,6 +19,7 @@ use super::super::library::{
     AgentId, AgentRole, AgentSelectionView, AssetLibrary, CustomAgentDefinition, CustomSkillDefinition,
     SkillDefinition, SkillId, TeamDefinition,
 };
+use super::super::policy::{LevelSupport, PolicyLevel, ProviderPolicyCapabilities};
 use super::super::types::{
     DiscussSubagentRecord, DiscussSubagentSurfaceState, DiscussTodoItem, DiscussTodoSnapshot, DiscussTodoStatus,
     DiscussUtilityPayload,
@@ -28,9 +27,10 @@ use super::super::types::{
 use super::files::{RenderedFile, write_rendered_files};
 use super::subagents::{SubagentObservation, SubagentTracker, tool_status_state};
 use super::{
-    BILLING_INPUT, BILLING_OUTPUT, BILLING_TOTAL, BillingCategorySemantics, ConfigSettings, ConnectionStrategy,
-    DiscussAgentPlugin, LaunchContext, LaunchPreparation, ManagedConfig, PluginCaptureState, PrimaryAgentSelection,
-    json_object, markdown_metadata, render_skill_contents, render_skill_file, resolve_agent, resolve_skill,
+    AgentPolicyEmission, BILLING_INPUT, BILLING_OUTPUT, BILLING_TOTAL, BillingCategorySemantics, ConfigSettings,
+    ConnectionStrategy, DiscussAgentPlugin, LaunchContext, LaunchPreparation, ManagedConfig, PluginCaptureState,
+    PrimaryAgentSelection, json_object, markdown_metadata, render_skill_contents, render_skill_file, resolve_agent,
+    resolve_skill,
 };
 
 pub const OPENCODE_PLUGIN_NAME: &str = "opencode";
@@ -38,7 +38,6 @@ pub const OPENCODE_PLUGIN_NAME: &str = "opencode";
 const AGENTS_DIRECTORY: &str = ".opencode/agents";
 const CONFIG_PATH: &str = ".opencode/opencode.json";
 const SESSION_CONFIG_PATH: &str = ".opencode/corv-session.json";
-const SESSION_PERMISSIONS_SETTING: &str = "__corv_session_permissions";
 /// OpenCode's session config option selecting the primary agent.
 const MODE_CONFIG_ID: &str = "mode";
 /// Most `subagent` tool calls remembered per session.
@@ -208,70 +207,10 @@ impl DiscussAgentPlugin for OpenCodePlugin {
         true
     }
 
-    fn session_member_settings(
-        &self,
-        settings: &ConfigSettings,
-        config: &SessionLaunchConfig,
-    ) -> Result<ConfigSettings, DiscussError> {
-        let mut merged = settings.clone();
-        if ["permission", "permissions", "policies", SESSION_PERMISSIONS_SETTING]
-            .iter()
-            .any(|key| merged.contains_key(*key))
-            && !config.rule_sources.is_empty()
-        {
-            return Err(DiscussError::Validation {
-                message: "OpenCode agent security policy conflicts with session rules".to_string(),
-            });
-        }
-        if !config.rule_sources.is_empty()
-            && ["name", "temperature"]
-                .iter()
-                .any(|key| merged.contains_key(*key))
-        {
-            return Err(DiscussError::Validation {
-                message: "OpenCode V1 agent settings cannot be mixed with session permissions".to_string(),
-            });
-        }
-        if !config.rule_sources.is_empty() {
-            let translation = permissions::translate(&config.rule_sources);
-            if translation.resolution.is_err() {
-                return Err(DiscussError::Validation {
-                    message: "Incomplete session rule sources".to_string(),
-                });
-            }
-            let mut rules = Vec::new();
-            if let Some(tools) = merged.remove("tools") {
-                let tools: BTreeMap<String, bool> =
-                    yaml_serde::from_str(&tools).map_err(|error| DiscussError::Validation {
-                        message: error.to_string(),
-                    })?;
-                for (tool, enabled) in tools {
-                    let action = match tool.as_str() {
-                        "bash" => "shell",
-                        "write" | "patch" => "edit",
-                        "task" => "subagent",
-                        _ => tool.as_str(),
-                    };
-                    rules.push(serde_json::json!({
-                        "action": action,
-                        "resource": "*",
-                        "effect": if enabled { "allow" } else { "deny" },
-                    }));
-                }
-            }
-            // OpenCode uses the last matching rule, so session rules follow member tool rules.
-            for rule in translation.config.permissions {
-                rules.push(serde_json::to_value(rule)?);
-            }
-            merged.insert(SESSION_PERMISSIONS_SETTING.to_string(), serde_json::to_string(&rules)?);
-        }
-        Ok(merged)
-    }
-
     fn materialize_session_config(
         &self,
         root: &Path,
-        team: &[&AgentId],
+        _team: &[&AgentId],
         config: &SessionLaunchConfig,
     ) -> Result<Vec<LaunchLimitation>, DiscussError> {
         if config
@@ -332,33 +271,6 @@ impl DiscussAgentPlugin for OpenCodePlugin {
         }
         let mut ownership = SessionConfigOwnership::default();
         let mut files = Vec::new();
-        if !config.rule_sources.is_empty() {
-            let translation = permissions::translate(&config.rule_sources);
-            if translation.resolution.is_err() {
-                return Err(DiscussError::Validation {
-                    message: "Incomplete session rule sources".to_string(),
-                });
-            }
-            let permissions = serde_json::to_value(&translation.config.permissions)?;
-            if team.is_empty() {
-                let policies = serde_json::to_value(&translation.config.policies)?;
-                if object.contains_key("permission")
-                    || object
-                        .get("permissions")
-                        .is_some_and(|value| value != &permissions)
-                    || object
-                        .get("policies")
-                        .is_some_and(|value| value != &policies)
-                {
-                    return Err(DiscussError::Validation {
-                        message: "OpenCode project security policy conflicts with session rules".to_string(),
-                    });
-                }
-                object.insert("permissions".to_string(), permissions.clone());
-                object.insert("policies".to_string(), policies);
-                ownership.permissions = true;
-            }
-        }
         if !config.mcp_servers.is_empty() {
             let mut incoming = Map::new();
             for descriptor in &config.mcp_servers {
@@ -422,11 +334,7 @@ impl DiscussAgentPlugin for OpenCodePlugin {
                 servers.insert(name, value);
             }
         }
-        if !config.mcp_servers.is_empty()
-            || (!config.rule_sources.is_empty() && team.is_empty())
-            || !previous.mcp_servers.is_empty()
-            || previous.permissions
-        {
+        if !config.mcp_servers.is_empty() || !previous.mcp_servers.is_empty() || previous.permissions {
             files.push(RenderedFile {
                 relative_path: PathBuf::from("opencode.json"),
                 contents: serde_json::to_string_pretty(&project)?,
@@ -480,7 +388,7 @@ impl DiscussAgentPlugin for OpenCodePlugin {
                 message: "OpenCode requires a stdio provider".to_string(),
             });
         };
-        if config.rule_sources.is_empty() && config.mcp_servers.is_empty() && config.plugin_references.is_empty() {
+        if config.mcp_servers.is_empty() && config.plugin_references.is_empty() {
             return Ok(McpServer::Stdio(server));
         }
         let inline = server
@@ -506,26 +414,6 @@ impl DiscussAgentPlugin for OpenCodePlugin {
         } else {
             Map::new()
         };
-        if !config.rule_sources.is_empty() {
-            if ["permission", "permissions", "policies"]
-                .iter()
-                .any(|key| content.contains_key(*key))
-            {
-                return Err(DiscussError::Validation {
-                    message: "OpenCode inline security policy conflicts with session rules".to_string(),
-                });
-            }
-            let translation = permissions::translate(&config.rule_sources);
-            if translation.resolution.is_err() {
-                return Err(DiscussError::Validation {
-                    message: "Incomplete session rule sources".to_string(),
-                });
-            }
-            let fragment = serde_json::to_value(translation.config)?;
-            if let Value::Object(fragment) = fragment {
-                content.extend(fragment);
-            }
-        }
         if !config.mcp_servers.is_empty() {
             let mut servers = Map::new();
             for descriptor in &config.mcp_servers {
@@ -701,6 +589,63 @@ impl DiscussAgentPlugin for OpenCodePlugin {
         )?])
     }
 
+    fn render_agent_with_policy(
+        &self,
+        library: AssetLibrary,
+        agent_id: &AgentId,
+        member_settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<Vec<RenderedFile>, DiscussError> {
+        let agent = resolve_agent(library, agent_id)?;
+        Ok(vec![render_agent_policy(
+            &AgentSelectionView::from_builtin(agent),
+            member_settings,
+            policy,
+        )?])
+    }
+
+    fn agent_target_path(&self, root: &Path, agent_id: &AgentId) -> Option<PathBuf> {
+        Some(root.join(self.installed_agent_path(agent_id)))
+    }
+
+    fn policy_capabilities(&self) -> ProviderPolicyCapabilities {
+        ProviderPolicyCapabilities {
+            provider: OPENCODE_PLUGIN_NAME.to_owned(),
+            payload_schema: serde_json::json!({
+                "type": "array",
+                "items": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["action", "resource", "effect"],
+                    "properties": {
+                        "action": {"type": "string"},
+                        "resource": {"type": "string"},
+                        "effect": {"type": "string", "enum": ["allow", "ask", "deny"]}
+                    }
+                }
+            }),
+            levels: vec![
+                LevelSupport {
+                    level: PolicyLevel::Team,
+                    emittable: false,
+                    reason: Some(
+                        "No Team-specific native location; per-agent fanout would follow members into other teams"
+                            .to_owned(),
+                    ),
+                },
+                LevelSupport {
+                    level: PolicyLevel::AgentGlobal,
+                    emittable: true,
+                    reason: None,
+                },
+                LevelSupport {
+                    level: PolicyLevel::AgentProject,
+                    emittable: true,
+                    reason: None,
+                },
+            ],
+        }
+    }
+
     fn destroy_agent(&self, root: &Path, agent_id: &AgentId) -> Result<(), DiscussError> {
         remove_file(
             root,
@@ -751,6 +696,18 @@ impl DiscussAgentPlugin for OpenCodePlugin {
         member_settings: Option<&ConfigSettings>,
     ) -> Result<(), DiscussError> {
         let file = render_agent(&AgentSelectionView::from_custom(agent, role), member_settings)?;
+        write_rendered_files(self.workspace_label(), root, &[file])
+    }
+
+    fn install_custom_agent_with_policy(
+        &self,
+        root: &Path,
+        agent: &CustomAgentDefinition,
+        role: Option<AgentRole>,
+        member_settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<(), DiscussError> {
+        let file = render_agent_policy(&AgentSelectionView::from_custom(agent, role), member_settings, policy)?;
         write_rendered_files(self.workspace_label(), root, &[file])
     }
 
@@ -1018,18 +975,19 @@ fn render_agent(
     agent: &AgentSelectionView<'_>,
     member_settings: Option<&ConfigSettings>,
 ) -> Result<RenderedFile, DiscussError> {
+    render_agent_policy(agent, member_settings, None)
+}
+
+fn render_agent_policy(
+    agent: &AgentSelectionView<'_>,
+    member_settings: Option<&ConfigSettings>,
+    policy: Option<&AgentPolicyEmission>,
+) -> Result<RenderedFile, DiscussError> {
     let path = PathBuf::from(AGENTS_DIRECTORY).join(format!("{}.md", agent.id.normalized_destination()));
-    let mut settings = member_settings.cloned().unwrap_or_default();
-    let permissions = settings
-        .remove(SESSION_PERMISSIONS_SETTING)
-        .map(|value| serde_json::from_str::<Value>(&value))
-        .transpose()?;
+    let settings = member_settings.cloned().unwrap_or_default();
     let mut frontmatter = BTreeMap::new();
-    let has_permissions = permissions.is_some();
-    if !has_permissions {
-        let name: &str = agent.id.as_ref();
-        frontmatter.insert("name".to_string(), Value::String(name.to_string()));
-    }
+    let name: &str = agent.id.as_ref();
+    frontmatter.insert("name".to_string(), Value::String(name.to_string()));
     frontmatter.insert("description".to_string(), Value::String(agent.description.to_string()));
     frontmatter.insert(
         "mode".to_string(),
@@ -1047,8 +1005,41 @@ fn render_agent(
             .into_iter()
             .map(|(key, value)| (key, Value::String(value))),
     );
-    if let Some(permissions) = permissions {
-        frontmatter.insert("permissions".to_string(), permissions);
+    if let Some(policy) = policy.filter(|policy| !policy.entries.is_empty()) {
+        if frontmatter.contains_key("permission") || frontmatter.contains_key("permissions") {
+            return Err(DiscussError::Validation {
+                message: "OpenCode agent settings conflict with policy permissions".to_owned(),
+            });
+        }
+        let mut rules = Vec::new();
+        for entry in &policy.entries {
+            let array = entry
+                .payload
+                .as_array()
+                .ok_or_else(|| DiscussError::Validation {
+                    message: format!("OpenCode policy for agent {} must be a V2 rule array", agent.id),
+                })?;
+            for rule in array {
+                let valid = rule.as_object().is_some_and(|object| {
+                    object.len() == 3
+                        && object.get("action").is_some_and(Value::is_string)
+                        && object.get("resource").is_some_and(Value::is_string)
+                        && matches!(
+                            object.get("effect").and_then(Value::as_str),
+                            Some("allow" | "ask" | "deny")
+                        )
+                });
+                if !valid {
+                    return Err(DiscussError::Validation {
+                        message: format!("OpenCode policy for agent {} contains an invalid V2 rule", agent.id),
+                    });
+                }
+            }
+            rules.extend(array.iter().cloned());
+        }
+        if !rules.is_empty() {
+            frontmatter.insert("permissions".to_string(), Value::Array(rules));
+        }
     }
     render_markdown(&path, &frontmatter, agent.body)
 }
@@ -1104,11 +1095,149 @@ fn capture_write_error(path: &Path, error: IoError) -> DiscussError {
 
 #[cfg(test)]
 mod tests {
+    use crate::discuss::policy::PolicyEntry;
     use agent_client_protocol::v1::schema::McpServerStdio;
 
     use super::super::super::test_library;
     use super::*;
     use tempfile::tempdir;
+
+    fn policy(id: &AgentId) -> AgentPolicyEmission {
+        AgentPolicyEmission {
+            agent_id: id.to_string(),
+            entries: ["allow", "deny"]
+                .into_iter()
+                .map(|effect| PolicyEntry {
+                    set_id: effect.to_owned(),
+                    set_name: effect.to_owned(),
+                    revision: 1,
+                    level: PolicyLevel::AgentGlobal,
+                    project_id: None,
+                    payload: serde_json::json!([{ "action": "edit", "resource": "*", "effect": effect }]),
+                })
+                .collect(),
+        }
+    }
+
+    fn frontmatter(text: &str) -> Value {
+        yaml_serde::from_str(
+            text.strip_prefix("---\n")
+                .unwrap()
+                .split_once("\n---\n")
+                .unwrap()
+                .0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn policy_agent_files_preserve_order_and_scope() {
+        let workspace = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let library = test_library::library();
+        let builtin = library.agents_for().next().unwrap();
+        let id = &builtin.id;
+        let policy = policy(id);
+        let settings = ConfigSettings::from([("model".to_owned(), "example/model".to_owned())]);
+        let baseline = PLUGIN.render_agent(library, id, Some(&settings)).unwrap();
+        let empty = AgentPolicyEmission {
+            agent_id: id.to_string(),
+            entries: vec![],
+        };
+        assert_eq!(
+            baseline[0].contents,
+            PLUGIN
+                .render_agent_with_policy(library, id, Some(&settings), Some(&empty))
+                .unwrap()[0]
+                .contents
+        );
+        fs::write(workspace.path().join("opencode.json"), "unchanged").unwrap();
+        for root in [workspace.path(), project.path()] {
+            PLUGIN
+                .install_team_member_with_policy(library, root, id, Some(&settings), Some(&policy))
+                .unwrap();
+            let path = PLUGIN.agent_target_path(root, id).unwrap();
+            assert_eq!(path, root.join(PLUGIN.installed_agent_path(id)));
+            let contents = fs::read_to_string(path).unwrap();
+            let rendered = frontmatter(&contents);
+            assert_eq!(
+                rendered["permissions"],
+                serde_json::json!([
+                    {"action":"edit","resource":"*","effect":"allow"},
+                    {"action":"edit","resource":"*","effect":"deny"}
+                ])
+            );
+            assert!(rendered.get("permission").is_none());
+            let mut without_policy = rendered.as_object().unwrap().clone();
+            without_policy.remove("permissions");
+            assert_eq!(Value::Object(without_policy), frontmatter(&baseline[0].contents));
+            assert_eq!(
+                contents.split_once("\n---\n").unwrap().1,
+                baseline[0].contents.split_once("\n---\n").unwrap().1
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(workspace.path().join("opencode.json")).unwrap(),
+            "unchanged"
+        );
+        let custom = CustomAgentDefinition {
+            id: id.clone(),
+            name: "Custom".into(),
+            job_title: "Reviewer".into(),
+            description: "Review".into(),
+            body: "Review code".into(),
+            version: semver::Version::new(1, 0, 0),
+        };
+        PLUGIN
+            .install_custom_agent_with_policy(
+                project.path(),
+                &custom,
+                Some(AgentRole::Follower),
+                Some(&settings),
+                Some(&policy),
+            )
+            .unwrap();
+        let rendered = frontmatter(&fs::read_to_string(PLUGIN.agent_target_path(project.path(), id).unwrap()).unwrap());
+        assert_eq!(rendered["permissions"][0]["effect"], "allow");
+        assert_eq!(rendered["permissions"][1]["effect"], "deny");
+        assert!(rendered.get("permission").is_none());
+        let capabilities = PLUGIN.policy_capabilities();
+        assert_eq!(capabilities.payload_schema["items"]["additionalProperties"], false);
+        assert!(
+            capabilities
+                .levels
+                .iter()
+                .any(|s| s.level == PolicyLevel::Team && !s.emittable && s.reason.is_some())
+        );
+        for level in [PolicyLevel::AgentGlobal, PolicyLevel::AgentProject] {
+            assert!(
+                capabilities
+                    .levels
+                    .iter()
+                    .any(|s| s.level == level && s.emittable)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_policy_is_rejected_with_agent_identity() {
+        let library = test_library::library();
+        let agent = library.agents_for().next().unwrap();
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!([{"action":"edit","resource":"*","effect":"allow","extra":true}]),
+            serde_json::json!([{"action":"edit","resource":"*","effect":"invalid"}]),
+        ] {
+            let mut emission = policy(&agent.id);
+            emission.entries[0].payload = payload;
+            let error = PLUGIN
+                .render_agent_with_policy(library, &agent.id, None, Some(&emission))
+                .err()
+                .unwrap();
+            assert!(matches!(&error, DiscussError::Validation { .. }));
+            assert!(error.to_string().contains(agent.id.as_ref()));
+        }
+    }
 
     fn capture_fixture(mut fixture: serde_json::Value) -> Option<DiscussUtilityPayload> {
         let mut state = PluginCaptureState::OpenCode(OpenCodeCaptureState::default());
@@ -1128,7 +1257,7 @@ mod tests {
     }
 
     #[test]
-    fn materializes_permissions_and_mcp_in_session_root() {
+    fn materializes_mcp_in_session_root() {
         let root = tempdir().unwrap();
         let id = AgentId::try_from("reviewer".to_string()).unwrap();
         let agent_path = root.path().join(PLUGIN.installed_agent_path(&id));
@@ -1138,7 +1267,6 @@ mod tests {
         )
         .unwrap();
         let config = SessionLaunchConfig {
-            rule_sources: vec![Default::default()],
             mcp_servers: vec![McpServer::Stdio(McpServerStdio::new("example", "server"))],
             ..Default::default()
         };
@@ -1167,7 +1295,7 @@ mod tests {
             .unwrap()
             .0;
         let frontmatter: serde_json::Value = yaml_serde::from_str(yaml).unwrap();
-        assert_eq!(frontmatter["permissions"][0]["effect"], "deny");
+        assert!(frontmatter.get("permissions").is_none());
         assert_eq!(frontmatter["model"], "example/model");
         assert_eq!(frontmatter["mode"], "subagent");
         assert_eq!(frontmatter["description"], "Custom description");
@@ -1193,48 +1321,6 @@ mod tests {
         assert_eq!(project["theme"], "night");
         assert!(project["mcp"]["servers"].get("example").is_none());
         assert_eq!(project["mcp"]["servers"]["foreign"]["command"][0], "other");
-    }
-
-    #[test]
-    fn converts_legacy_tools_before_session_permissions() {
-        let overrides = ConfigSettings::from([("tools".to_string(), r#"{"write":true,"bash":false}"#.to_string())]);
-        let config = SessionLaunchConfig {
-            rule_sources: vec![Default::default()],
-            ..Default::default()
-        };
-        let settings = PLUGIN.session_member_settings(&overrides, &config).unwrap();
-        let id = AgentId::try_from("reviewer".to_string()).unwrap();
-        let agent = AgentSelectionView {
-            id: &id,
-            description: "Review",
-            body: "Review code",
-            role: Some(AgentRole::Leader),
-        };
-        let file = render_agent(&agent, Some(&settings)).unwrap();
-        let yaml = file
-            .contents
-            .strip_prefix("---\n")
-            .unwrap()
-            .split_once("\n---\n")
-            .unwrap()
-            .0;
-        let frontmatter: serde_json::Value = yaml_serde::from_str(yaml).unwrap();
-        assert!(frontmatter.get("tools").is_none());
-        let rules = frontmatter["permissions"].as_array().unwrap();
-        assert_eq!(rules[0]["action"], "shell");
-        assert_eq!(rules[0]["effect"], "deny");
-        assert_eq!(rules[1]["action"], "edit");
-        assert_eq!(rules[1]["effect"], "allow");
-        let last_edit = rules
-            .iter()
-            .rev()
-            .find(|rule| rule["action"] == "edit" || rule["action"] == "*")
-            .unwrap();
-        assert_eq!(last_edit["effect"], "deny");
-        let unchanged = PLUGIN
-            .session_member_settings(&overrides, &SessionLaunchConfig::default())
-            .unwrap();
-        assert_eq!(unchanged.get("tools"), overrides.get("tools"));
     }
 
     #[test]
@@ -1298,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    fn configured_launch_merges_inline_content_and_rejects_policy_conflict() {
+    fn configured_launch_merges_inline_content() {
         let workspace = tempdir().unwrap();
         let mut provider = McpServerStdio::new("OpenCode", "opencode");
         provider.env.push(EnvVariable::new("OPENCODE_CONFIG_CONTENT", r#"{"permission":{"edit":"deny"},"theme":"night","plugins":["old"],"mcp":{"servers":{"old":{"type":"local"}}}}"#));
@@ -1326,50 +1412,6 @@ mod tests {
         assert_eq!(content["plugins"], serde_json::json!(["old", "new"]));
         assert!(content["mcp"]["servers"].get("old").is_some());
         assert!(content["mcp"]["servers"].get("new").is_some());
-        let conflicting = SessionLaunchConfig {
-            rule_sources: vec![Default::default()],
-            ..Default::default()
-        };
-        assert!(matches!(
-            PLUGIN.configured_launch_server(&server, workspace.path(), &conflicting),
-            Err(DiscussError::Validation { .. })
-        ));
-    }
-
-    #[test]
-    fn configured_launch_denies_omitted_operations_from_partial_rules() {
-        use crate::discuss::launch_types::{Effect, Operation, Rule, RuleSet};
-
-        let workspace = tempdir().unwrap();
-        let original = McpServer::Stdio(McpServerStdio::new("OpenCode", "opencode"));
-        let config = SessionLaunchConfig {
-            rule_sources: vec![RuleSet {
-                rules: vec![Rule {
-                    operation: Operation::Read,
-                    effect: Effect::Allow,
-                }],
-            }],
-            ..Default::default()
-        };
-        let McpServer::Stdio(server) = PLUGIN
-            .configured_launch_server(&original, workspace.path(), &config)
-            .expect("partial rule sources launch")
-        else {
-            panic!("expected stdio");
-        };
-        let content = &server
-            .env
-            .iter()
-            .find(|entry| entry.name == "OPENCODE_CONFIG_CONTENT")
-            .unwrap()
-            .value;
-        let content: serde_json::Value = serde_json::from_str(content).unwrap();
-        assert_eq!(content["permissions"][1]["action"], "read");
-        assert_eq!(content["permissions"][1]["effect"], "allow");
-        assert_eq!(content["permissions"][2]["action"], "edit");
-        assert_eq!(content["permissions"][2]["effect"], "deny");
-        assert_eq!(content["permissions"][3]["action"], "shell");
-        assert_eq!(content["permissions"][3]["effect"], "deny");
     }
 
     #[test]

@@ -18,6 +18,7 @@ use super::catalog_types::{
 };
 use super::error::DiscussError;
 use super::launch_types::{AcpProvider, SessionLaunchConfig};
+use super::policy::ProviderPolicySchema;
 use super::report_types::{
     DiscussAllowanceGroupBy, DiscussAllowanceProjection, DiscussAllowanceReport, DiscussUsageGroupBy,
     DiscussUsageReport,
@@ -233,6 +234,10 @@ pub enum DiscussRequestPayload {
     #[operation(name = "listProviders", kind = "query", response = ProvidersListOutput, response_variant = "ProvidersList")]
     ListProviders,
 
+    /// Read the policy schema and supported levels for a provider.
+    #[operation(name = "getProviderPolicySchema", kind = "query", response = ProviderPolicySchemaOutput, response_variant = "ProviderPolicySchema")]
+    GetProviderPolicySchema { provider_name: String },
+
     /// Aggregate retained token evidence over an inclusive range.
     #[operation(name = "getTokenUsageReport", kind = "query", response = TokenUsageReportOutput, response_variant = "TokenUsageReport")]
     GetTokenUsageReport {
@@ -352,7 +357,7 @@ pub enum DiscussRequestPayload {
     },
 
     /// Install a Team and resolve a new session in one serialized actor request.
-    #[operation(name = "installTeamAndStartSession", kind = "mutation", response = SuccessOutput, response_variant = "Success")]
+    #[operation(name = "installTeamAndStartSession", kind = "mutation", response = InstallTeamAndStartSessionOutput, response_variant = "InstallTeamAndStartSession")]
     InstallTeamAndStartSession {
         /// Team leader to install and use for the session.
         leader_id: String,
@@ -554,7 +559,7 @@ pub enum DiscussRequestPayload {
         skills: Vec<String>,
     },
     /// Update a user-defined Team.
-    #[operation(name = "updateCustomTeam", kind = "mutation", response = SuccessOutput, response_variant = "Success")]
+    #[operation(name = "updateCustomTeam", kind = "mutation", response = UpdateCustomTeamOutput, response_variant = "UpdateCustomTeam")]
     UpdateCustomTeam {
         leader_id: String,
         display_name: String,
@@ -753,6 +758,7 @@ pub(super) fn acp_request_kind(payload: &DiscussRequestPayload) -> &'static str 
         DiscussRequestPayload::DisposeInspector { .. } => "disposeInspector",
         DiscussRequestPayload::AddProvider { .. } => "addProvider",
         DiscussRequestPayload::ListProviders => "listProviders",
+        DiscussRequestPayload::GetProviderPolicySchema { .. } => "getProviderPolicySchema",
         DiscussRequestPayload::GetProviderConfig { .. } => "getProviderConfig",
         DiscussRequestPayload::GetProviderManagedConfig { .. } => "getProviderManagedConfig",
         DiscussRequestPayload::SetProviderManagedConfig { .. } => "setProviderManagedConfig",
@@ -817,6 +823,8 @@ pub(super) fn acp_request_kind(payload: &DiscussRequestPayload) -> &'static str 
 #[aves::bus_responses]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DiscussResponse {
+    /// Provider policy schema and emission support.
+    ProviderPolicySchema { schema: ProviderPolicySchema },
     /// The result of checking the existing provider attachment.
     AttachedSessionEnsured { outcome: EnsureAttachedSessionOutcome },
     /// Session and configured agent associated with a verified identity.
@@ -920,6 +928,12 @@ pub enum DiscussResponse {
 
     /// Team installation completed, possibly with cleanup warnings.
     InstallTeam { warnings: Vec<CleanupWarning> },
+
+    /// Team update completed, possibly with policy warnings.
+    UpdateCustomTeam { warnings: Vec<CleanupWarning> },
+
+    /// Team installation and session start completed, possibly with policy warnings.
+    InstallTeamAndStartSession { warnings: Vec<CleanupWarning> },
 
     /// Team edit completed, possibly with cleanup warnings.
     EditTeam { warnings: Vec<CleanupWarning> },

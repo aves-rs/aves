@@ -17,11 +17,12 @@ use super::super::report_types::{DiscussHarnessCostKind, DiscussUsageEvidenceSou
 use super::super::types::{DiscussConfigOption, DiscussConfigOptionValue};
 use super::super::types::{DiscussSubagentSurfaceState, DiscussUtilityPayload};
 use super::super::usage::{DiscussUsageEvidence, ModelUsage, UsageCaptureEvent, capture_standard_usage};
+use super::claude::{apply_policy, policy_capabilities};
 use super::files::{RenderedFile, write_rendered_files};
 use super::subagents::{SubagentObservation, SubagentTracker};
 use super::{
-    BILLING_CACHED_READ, BILLING_CACHED_WRITE, BILLING_INPUT, BILLING_OUTPUT, BILLING_THOUGHT, BILLING_TOTAL,
-    BillingCategorySemantics, ConfigSettings, ConnectionStrategy, DiscussAgentPlugin, ManagedConfig,
+    AgentPolicyEmission, BILLING_CACHED_READ, BILLING_CACHED_WRITE, BILLING_INPUT, BILLING_OUTPUT, BILLING_THOUGHT,
+    BILLING_TOTAL, BillingCategorySemantics, ConfigSettings, ConnectionStrategy, DiscussAgentPlugin, ManagedConfig,
     PluginCaptureState, PrimaryAgentSelection, markdown_metadata, render_skill_contents, render_skill_file,
     resolve_agent, resolve_skill,
 };
@@ -133,6 +134,51 @@ struct GrokConfigField {
 }
 
 impl DiscussAgentPlugin for GrokPlugin {
+    fn policy_capabilities(&self) -> super::super::policy::ProviderPolicyCapabilities {
+        let mut capabilities = policy_capabilities(GROK_PLUGIN_NAME, true, &[]);
+        if let Some(properties) = capabilities
+            .payload_schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+        {
+            properties.remove("tools");
+            properties.remove("permissionMode");
+            properties.insert(
+                "disallowedTools".into(),
+                serde_json::json!({"type":"array", "items":{"type":"string"}}),
+            );
+        }
+        capabilities
+    }
+
+    fn agent_target_path(&self, root: &Path, id: &AgentId) -> Option<PathBuf> {
+        Some(root.join(self.installed_agent_path(id)))
+    }
+
+    fn render_agent_with_policy(
+        &self,
+        library: AssetLibrary,
+        id: &AgentId,
+        settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<Vec<RenderedFile>, DiscussError> {
+        let mut files = self.render_agent(library, id, settings)?;
+        apply_grok_policy(&mut files[0], id, settings, policy)?;
+        Ok(files)
+    }
+
+    fn install_custom_agent_with_policy(
+        &self,
+        root: &Path,
+        agent: &CustomAgentDefinition,
+        role: Option<AgentRole>,
+        settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<(), DiscussError> {
+        let mut file = render_agent(&AgentSelectionView::from_custom(agent, role), settings)?;
+        apply_grok_policy(&mut file, &agent.id, settings, policy)?;
+        write_rendered_files(GROK_PLUGIN_NAME, root, &[file])
+    }
     fn managed_config(&self) -> Option<ManagedConfig> {
         Some(ManagedConfig::WorkspaceFile {
             plugin: GROK_PLUGIN_NAME,
@@ -378,6 +424,30 @@ impl DiscussAgentPlugin for GrokPlugin {
     fn extension_config_options(&self, metadata: &Map<String, Value>) -> Option<Vec<DiscussConfigOption>> {
         grok_session_config(metadata).and_then(grok_config_options)
     }
+}
+
+fn apply_grok_policy(
+    file: &mut RenderedFile,
+    id: &AgentId,
+    settings: Option<&ConfigSettings>,
+    policy: Option<&AgentPolicyEmission>,
+) -> Result<(), DiscussError> {
+    if let Some(policy) = policy {
+        for entry in &policy.entries {
+            let object = entry
+                .payload
+                .as_object()
+                .ok_or_else(|| DiscussError::Validation {
+                    message: format!("agent {id}: invalid policy key payload"),
+                })?;
+            if let Some(key) = object.keys().find(|key| key.as_str() != "disallowedTools") {
+                return Err(DiscussError::Validation {
+                    message: format!("agent {id}: invalid policy key {key}"),
+                });
+            }
+        }
+    }
+    apply_policy(file, id, settings, policy, true, true, &[])
 }
 
 fn validate_managed_config(document: &str) -> Result<(), DiscussError> {
@@ -649,6 +719,55 @@ fn grok_config_option(field: GrokConfigField, options: Vec<GrokFlattenedOption>)
 mod tests {
     use super::super::super::test_library;
     use super::*;
+
+    #[test]
+    fn native_policy_is_rendered() {
+        use super::super::super::policy::{PolicyEntry, PolicyLevel};
+        let library = test_library::library();
+        let agent = library.agents_for().next().unwrap();
+        let mut policy = AgentPolicyEmission {
+            agent_id: agent.id.to_string(),
+            entries: vec![PolicyEntry {
+                set_id: "s".into(),
+                set_name: "s".into(),
+                revision: 1,
+                level: PolicyLevel::AgentProject,
+                project_id: None,
+                payload: serde_json::json!({"disallowedTools":["Bash"]}),
+            }],
+        };
+        let file = PLUGIN
+            .render_agent_with_policy(library, &agent.id, None, Some(&policy))
+            .unwrap()
+            .remove(0);
+        assert!(file.contents.contains("disallowedTools:"));
+        assert!(!file.contents.contains("permissionMode:"));
+        let caps = PLUGIN.policy_capabilities();
+        assert!(caps.payload_schema["properties"].get("tools").is_none());
+        assert!(
+            caps.payload_schema["properties"]
+                .get("permissionMode")
+                .is_none()
+        );
+        policy.entries[0].payload = serde_json::json!({"tools":["Read"]});
+        assert!(
+            PLUGIN
+                .render_agent_with_policy(library, &agent.id, None, Some(&policy))
+                .is_err()
+        );
+        policy.entries[0].payload = serde_json::json!({"permissionMode":"plan"});
+        assert!(
+            PLUGIN
+                .render_agent_with_policy(library, &agent.id, None, Some(&policy))
+                .is_err()
+        );
+        assert!(
+            PLUGIN
+                .agent_target_path(Path::new("/project"), &agent.id)
+                .unwrap()
+                .starts_with("/project/.grok/agents")
+        );
+    }
 
     #[test]
     fn subagent_notifications_report_the_lifecycle() {

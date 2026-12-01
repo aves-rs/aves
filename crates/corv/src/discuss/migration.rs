@@ -56,4 +56,9 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         name: "session_mcp_isolation",
         sql: include_str!("../../migrations/0011_session_mcp_isolation.sql"),
     },
+    Migration {
+        version: 12,
+        name: "team_policy_state",
+        sql: include_str!("../../migrations/0012_team_policy_state.sql"),
+    },
 ];

@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::fs;
+use std::path::{Component, Path};
+
+use uuid::Uuid;
 
 use super::actor::{Actor, AgentVersionParseError, team_versions_match};
 use super::catalog_types::{AgentThemeColor, TeamCatalogEntry, TeamCatalogMember, TeamDefinitionKind};
@@ -12,6 +15,8 @@ use super::library::{
 };
 use super::messages::DiscussResponse;
 use super::plugins;
+use super::policy::{EmissionScope, PolicyEmissionState, PolicyLevel, PolicySnapshot};
+use super::policy_emission::{CreatedProjectFiles, EmissionMember, PolicyEmitter, PolicyPlan};
 use super::storage::{
     CustomInstallationKind, CustomInstallationRow, CustomTeamRow, DiscussTeamInstallationRow, delete_custom_team,
     delete_discuss_team_installation, list_custom_installations, list_custom_teams, list_discuss_team_installations,
@@ -21,6 +26,173 @@ use super::storage::{
 use super::types::{CustomMcpScope, DiscussMemberOverrides};
 
 impl Actor {
+    fn member_policy(
+        plugin: &dyn plugins::DiscussAgentPlugin,
+        snapshot: &PolicySnapshot,
+        id: &AgentId,
+    ) -> plugins::AgentPolicyEmission {
+        let capabilities = plugin.policy_capabilities();
+        let entries = snapshot
+            .members
+            .iter()
+            .find(|member| member.agent_id.as_str() == id.as_ref())
+            .map(|member| {
+                member
+                    .workspace_entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.level != PolicyLevel::Team
+                            && capabilities
+                                .levels
+                                .iter()
+                                .any(|level| level.level == entry.level && level.emittable)
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        plugins::AgentPolicyEmission {
+            agent_id: id.to_string(),
+            entries,
+        }
+    }
+    async fn policy_members(
+        &self,
+        leader: &AgentId,
+        followers: &[AgentId],
+        settings: &BTreeMap<AgentId, plugins::ConfigSettings>,
+    ) -> Result<BTreeMap<String, (EmissionMember, Option<plugins::ConfigSettings>)>, DiscussError> {
+        let mut members = BTreeMap::new();
+        for (id, role) in
+            std::iter::once((leader, AgentRole::Leader)).chain(followers.iter().map(|id| (id, AgentRole::Follower)))
+        {
+            let member = match self.resolve_agent(id).await? {
+                ResolvedAgent::Builtin(_) => EmissionMember::Library { agent_id: id.clone() },
+                ResolvedAgent::Custom(agent) => EmissionMember::Custom {
+                    agent: (*agent).clone(),
+                    role: Some(role),
+                },
+            };
+            members.insert(id.to_string(), (member, settings.get(id).cloned()));
+        }
+        Ok(members)
+    }
+
+    async fn preflight_team_policy(
+        &self,
+        conn: &turso::Connection,
+        plugin: &dyn plugins::DiscussAgentPlugin,
+        leader: &AgentId,
+        followers: &[AgentId],
+        settings: &BTreeMap<AgentId, plugins::ConfigSettings>,
+        snapshot: Option<&PolicySnapshot>,
+    ) -> Result<Option<PolicyPlan>, DiscussError> {
+        let Some(snapshot) = snapshot else { return Ok(None) };
+        let prior = super::storage::load_policy_emission_state(conn, leader.as_ref())
+            .await?
+            .unwrap_or_default();
+        let members = self.policy_members(leader, followers, settings).await?;
+        let others = Self::other_policy_states(conn, leader.as_ref()).await?;
+        let parent = self
+            .agents_workspace
+            .parent()
+            .ok_or_else(|| DiscussError::WorkspaceIo {
+                plugin: plugin.workspace_label().to_owned(),
+                path: self.agents_workspace.to_string_lossy().into_owned(),
+                message: "agents workspace has no parent".to_owned(),
+            })?;
+        let staging = parent
+            .join(".policy-preflight")
+            .join(Uuid::new_v4().to_string());
+        PolicyEmitter::preflight(
+            plugin,
+            self.library,
+            &self.agents_workspace,
+            &staging,
+            &members,
+            snapshot,
+            &prior,
+            &others,
+        )
+        .map(Some)
+    }
+
+    async fn other_policy_states(
+        conn: &turso::Connection,
+        leader: &str,
+    ) -> Result<Vec<PolicyEmissionState>, DiscussError> {
+        Ok(super::storage::load_all_policy_emission_states(conn)
+            .await?
+            .into_iter()
+            .filter_map(|(id, state)| (id != leader).then_some(state))
+            .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn emit_team_policy(
+        &self,
+        conn: &turso::Connection,
+        plugin: &dyn plugins::DiscussAgentPlugin,
+        leader: &AgentId,
+        followers: &[AgentId],
+        settings: &BTreeMap<AgentId, plugins::ConfigSettings>,
+        snapshot: Option<&PolicySnapshot>,
+        old_provider: Option<&str>,
+        created: &mut CreatedProjectFiles,
+        plan: Option<PolicyPlan>,
+    ) -> Result<(Option<PolicyEmissionState>, Vec<super::types::CleanupWarning>), DiscussError> {
+        let Some(snapshot) = snapshot else {
+            return Ok((None, Vec::new()));
+        };
+        let plan = plan.ok_or_else(|| DiscussError::Validation {
+            message: "policy preflight missing".to_owned(),
+        })?;
+        let prior = super::storage::load_policy_emission_state(conn, leader.as_ref())
+            .await?
+            .unwrap_or_default();
+        let members = self.policy_members(leader, followers, settings).await?;
+        let others = Self::other_policy_states(conn, leader.as_ref()).await?;
+        let mut warnings = old_provider
+            .filter(|provider| *provider != snapshot.provider.as_str())
+            .map(|provider| PolicyEmitter::withdraw_provider(plugins::for_agent(provider), &prior, provider, &others))
+            .unwrap_or_default();
+        let (state, emission_warnings) = PolicyEmitter::emit(
+            plugin,
+            self.library,
+            &self.agents_workspace,
+            &members,
+            snapshot,
+            &prior,
+            &others,
+            created,
+            plan,
+        )?;
+        self.restore_policy_instructions(plugin, &self.agents_workspace, &state)
+            .await?;
+        warnings.extend(emission_warnings);
+        Ok((Some(state), warnings))
+    }
+
+    async fn restore_policy_instructions(
+        &self,
+        plugin: &dyn plugins::DiscussAgentPlugin,
+        root: &Path,
+        state: &PolicyEmissionState,
+    ) -> Result<(), DiscussError> {
+        let mut restored = BTreeSet::new();
+        for target in &state.emitted {
+            let target_root = match &target.scope {
+                EmissionScope::Workspace => root,
+                EmissionScope::Project { root, .. } => root,
+            };
+            if restored.insert((target_root, &target.agent_id)) {
+                self.apply_asset_instructions(plugin, target_root, CustomInstallationKind::Agent, &target.agent_id)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn validate_custom_team_members(
         &self,
         leader: &AgentId,
@@ -80,6 +252,7 @@ impl Actor {
         display_name: String,
         followers: Vec<String>,
         skills: Vec<String>,
+        policy: Option<&PolicySnapshot>,
     ) -> Result<DiscussResponse, DiscussError> {
         let leader = AgentId::try_from(leader_id.clone())?;
         if self.library.teams_for().any(|team| team.leader == leader) {
@@ -118,7 +291,18 @@ impl Actor {
             updated_at_ms: chrono::Utc::now().timestamp_millis(),
         };
         let installation = load_discuss_team_installation(&conn, &leader_id).await?;
+        let mut plan = None;
+        if let Some(installation) = &installation {
+            let mut overrides = serde_json::from_str::<DiscussMemberOverrides>(&installation.member_overrides_json)?;
+            overrides.retain(|id, _| id == &leader_id || followers.contains(id));
+            let settings = plugins::member_settings_for_team(overrides)?;
+            let plugin = plugins::for_agent(&installation.provider_name);
+            plan = self
+                .preflight_team_policy(&conn, plugin, &team.leader, &team.followers, &settings, policy)
+                .await?;
+        }
         upsert_custom_team(&conn, &row).await?;
+        let mut warnings = Vec::new();
         if let Some(installation) = installation {
             let mut overrides = serde_json::from_str::<DiscussMemberOverrides>(&installation.member_overrides_json)?;
             overrides.retain(|id, _| id == &leader_id || followers.contains(id));
@@ -127,7 +311,7 @@ impl Actor {
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()?;
-            if let Err(error) = self
+            match self
                 .write_custom_team_installation(
                     &conn,
                     &team,
@@ -135,11 +319,16 @@ impl Actor {
                     overrides,
                     color,
                     Some(&installation),
+                    policy,
+                    plan,
                 )
                 .await
             {
-                upsert_custom_team(&conn, &old_row).await?;
-                return Err(error);
+                Ok(write_warnings) => warnings = write_warnings,
+                Err(error) => {
+                    upsert_custom_team(&conn, &old_row).await?;
+                    return Err(error);
+                }
             }
             let plugin = plugins::for_agent(&installation.provider_name);
             let installations = list_discuss_team_installations(&conn).await?;
@@ -159,7 +348,7 @@ impl Actor {
                 }
             }
         }
-        Ok(DiscussResponse::Success)
+        Ok(DiscussResponse::UpdateCustomTeam { warnings })
     }
 
     pub(super) async fn handle_delete_custom_team(&self, leader_id: String) -> Result<DiscussResponse, DiscussError> {
@@ -253,6 +442,7 @@ impl Actor {
         upsert_custom_installation(conn, kind, &row).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn write_custom_team_installation(
         &self,
         conn: &turso::Connection,
@@ -261,6 +451,8 @@ impl Actor {
         overrides: DiscussMemberOverrides,
         color: Option<AgentThemeColor>,
         existing: Option<&DiscussTeamInstallationRow>,
+        policy: Option<&PolicySnapshot>,
+        plan: Option<PolicyPlan>,
     ) -> Result<Vec<super::types::CleanupWarning>, DiscussError> {
         let members = std::iter::once(team.leader.to_string())
             .chain(team.followers.iter().map(ToString::to_string))
@@ -275,6 +467,12 @@ impl Actor {
         let installations = list_discuss_team_installations(conn).await?;
         let custom_teams = self.custom_team_compositions(conn).await?;
         let plugin = plugins::for_agent(provider_name);
+        let plan = if plan.is_some() {
+            plan
+        } else {
+            self.preflight_team_policy(conn, plugin, &team.leader, &team.followers, &settings, policy)
+                .await?
+        };
         let (retain_agents, retain_skills) = retained_team_assets(
             self.library,
             &custom_teams,
@@ -283,7 +481,21 @@ impl Actor {
             plugin.agent_scope_key(),
             plugin.skill_scope_key(),
         );
-        self.materialize_custom_team(plugin, &self.agents_workspace, team, &settings, false)
+        self.materialize_custom_team(plugin, &self.agents_workspace, team, &settings, false, policy)
+            .await?;
+        let mut created = CreatedProjectFiles::default();
+        let (state, mut warnings) = self
+            .emit_team_policy(
+                conn,
+                plugin,
+                &team.leader,
+                &team.followers,
+                &settings,
+                policy,
+                existing.map(|row| row.provider_name.as_str()),
+                &mut created,
+                plan,
+            )
             .await?;
         if let Err(error) = upsert_discuss_team_installation(
             conn,
@@ -315,7 +527,7 @@ impl Actor {
                     .and_then(plugins::member_settings_for_team);
                 let restored = match previous {
                     Ok(previous) => {
-                        self.materialize_custom_team(plugin, &self.agents_workspace, team, &previous, false)
+                        self.materialize_custom_team(plugin, &self.agents_workspace, team, &previous, false, None)
                             .await
                     }
                     Err(error) => Err(error),
@@ -332,7 +544,10 @@ impl Actor {
             }
             return Err(error);
         }
-        let mut warnings = Vec::new();
+        if let Some(state) = &state {
+            super::storage::save_and_sync_policy_emission_state(conn, team.leader.as_ref(), state).await?;
+        }
+        created.commit();
         if let Some(old) = existing {
             let old_plugin = plugins::for_agent(&old.provider_name);
             let (mut keep_agents, mut keep_skills) = retained_team_assets(
@@ -378,14 +593,37 @@ impl Actor {
         team: &CustomTeamDefinition,
         settings: &BTreeMap<AgentId, plugins::ConfigSettings>,
         custom_only: bool,
+        policy: Option<&PolicySnapshot>,
     ) -> Result<(), DiscussError> {
         let members = std::iter::once((&team.leader, AgentRole::Leader))
             .chain(team.followers.iter().map(|id| (id, AgentRole::Follower)));
         for (id, role) in members {
             let agent = self.resolve_agent(id).await?;
             if !custom_only || matches!(agent, ResolvedAgent::Custom(_)) {
-                self.materialize_member(plugin, root, &agent, Some(role), settings.get(id))
-                    .await?;
+                if let Some(snapshot) = policy {
+                    let emission = Self::member_policy(plugin, snapshot, id);
+                    match &agent {
+                        ResolvedAgent::Builtin(agent) => plugin.install_team_member_with_policy(
+                            self.library,
+                            root,
+                            &agent.id,
+                            settings.get(id),
+                            Some(&emission),
+                        )?,
+                        ResolvedAgent::Custom(agent) => plugin.install_custom_agent_with_policy(
+                            root,
+                            agent,
+                            Some(role),
+                            settings.get(id),
+                            Some(&emission),
+                        )?,
+                    }
+                    self.apply_asset_instructions(plugin, root, CustomInstallationKind::Agent, id.as_ref())
+                        .await?;
+                } else {
+                    self.materialize_member(plugin, root, &agent, Some(role), settings.get(id))
+                        .await?;
+                }
             }
         }
         for id in &team.skills {
@@ -439,6 +677,7 @@ impl Actor {
         session_config: Option<&SessionLaunchConfig>,
     ) -> Result<(), DiscussError> {
         let conn = self.persistence.acquire_connection().await?;
+        self.validate_policy_free_root(&conn, root).await?;
         let installation = load_discuss_team_installation(&conn, leader_id).await?;
         drop(conn);
         let overrides = installation
@@ -476,14 +715,70 @@ impl Actor {
             .find(|team| team.leader.as_ref() == leader_id)
         {
             return self
-                .install_builtin_team(plugins::for_agent(provider_name), root, team, &settings)
+                .install_builtin_team(plugins::for_agent(provider_name), root, team, &settings, None)
                 .await;
         }
         let ResolvedTeam::Custom(team) = resolved else {
             return Ok(());
         };
-        self.materialize_custom_team(plugins::for_agent(provider_name), root, &team, &settings, false)
+        self.materialize_custom_team(plugins::for_agent(provider_name), root, &team, &settings, false, None)
             .await
+    }
+
+    async fn validate_policy_free_root(&self, conn: &turso::Connection, root: &Path) -> Result<(), DiscussError> {
+        let resolve = |path: &Path| -> Result<_, DiscussError> {
+            let failure = |message: &str| DiscussError::WorkspaceIo {
+                plugin: "discuss".to_owned(),
+                path: path.to_string_lossy().into_owned(),
+                message: message.to_owned(),
+            };
+            if path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+            {
+                return Err(failure("parent traversal in launch root"));
+            }
+            let mut ancestor = path;
+            let mut suffix = Vec::new();
+            while !ancestor.exists() {
+                if fs::symlink_metadata(ancestor).is_ok() {
+                    return Err(failure("dangling launch root symlink"));
+                }
+                suffix.push(
+                    ancestor
+                        .file_name()
+                        .ok_or_else(|| failure("invalid launch root"))?
+                        .to_owned(),
+                );
+                ancestor = ancestor
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+            }
+            let mut resolved = fs::canonicalize(ancestor).map_err(|error| failure(&error.to_string()))?;
+            for part in suffix.iter().rev() {
+                resolved.push(part);
+            }
+            Ok(resolved)
+        };
+        let root = resolve(root)?;
+        if root == resolve(&self.agents_workspace)? {
+            return Err(DiscussError::Validation {
+                message: "launch root is the agents workspace".to_owned(),
+            });
+        }
+        for (_, state) in super::storage::load_all_policy_emission_states(conn).await? {
+            for target in state.emitted {
+                if let EmissionScope::Project { root: project_root, .. } = target.scope
+                    && root == resolve(&project_root)?
+                {
+                    return Err(DiscussError::Validation {
+                        message: "launch root is a policy project root".to_owned(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn materialize_member(
@@ -553,6 +848,7 @@ impl Actor {
     pub(super) async fn rewrite_installed_asset(
         &self,
         plugin: &dyn plugins::DiscussAgentPlugin,
+        provider: &str,
         root: &Path,
         kind: CustomInstallationKind,
         id: &str,
@@ -567,13 +863,48 @@ impl Actor {
                     None,
                     settings,
                 )
-                .await
+                .await?
             }
             CustomInstallationKind::Skill => {
                 self.materialize_skill(plugin, root, &self.resolve_skill(&SkillId::new(id)?).await?)
-                    .await
+                    .await?
             }
         }
+        if matches!(kind, CustomInstallationKind::Agent) {
+            let conn = self.persistence.acquire_connection().await?;
+            for installation in list_discuss_team_installations(&conn).await? {
+                let installed_plugin = plugins::for_agent(&installation.provider_name);
+                if installation.provider_name != provider
+                    && installed_plugin.agent_scope_key() != plugin.agent_scope_key()
+                {
+                    continue;
+                }
+                let Some(state) = super::storage::load_policy_emission_state(&conn, &installation.leader_id).await?
+                else {
+                    continue;
+                };
+                if !state
+                    .emitted
+                    .iter()
+                    .any(|target| target.agent_id == id && target.provider == installation.provider_name)
+                {
+                    continue;
+                }
+                let leader = AgentId::try_from(installation.leader_id.clone())?;
+                let team = self.resolve_team(&leader).await?;
+                let followers = match &team {
+                    ResolvedTeam::Builtin(team) => &team.followers,
+                    ResolvedTeam::Custom(team) => &team.followers,
+                };
+                let overrides = serde_json::from_str::<DiscussMemberOverrides>(&installation.member_overrides_json)?;
+                let settings = plugins::member_settings_for_team(overrides)?;
+                let members = self.policy_members(&leader, followers, &settings).await?;
+                PolicyEmitter::reproduce(installed_plugin, self.library, root, &members, &state)?;
+                self.restore_policy_instructions(installed_plugin, root, &state)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     async fn install_builtin_team(
@@ -582,8 +913,17 @@ impl Actor {
         root: &Path,
         team: &TeamDefinition,
         settings: &BTreeMap<AgentId, plugins::ConfigSettings>,
+        policy: Option<&PolicySnapshot>,
     ) -> Result<(), DiscussError> {
-        plugin.install_team_with_member_overrides(self.library, root, team, settings)?;
+        if let Some(snapshot) = policy {
+            let policies = std::iter::once(&team.leader)
+                .chain(&team.followers)
+                .map(|id| (id.clone(), Self::member_policy(plugin, snapshot, id)))
+                .collect();
+            plugin.install_team_with_member_overrides_with_policy(self.library, root, team, settings, &policies)?;
+        } else {
+            plugin.install_team_with_member_overrides(self.library, root, team, settings)?;
+        }
         for id in std::iter::once(&team.leader).chain(&team.followers) {
             self.apply_asset_instructions(plugin, root, CustomInstallationKind::Agent, id.as_ref())
                 .await?;
@@ -690,10 +1030,26 @@ impl Actor {
             };
             let plugin = plugins::for_agent(&installation.provider_name);
             if let Err(error) = self
-                .materialize_custom_team(plugin, &self.agents_workspace, team, &settings, matches)
+                .materialize_custom_team(plugin, &self.agents_workspace, team, &settings, matches, None)
                 .await
             {
                 tracing::warn!(?error, leader_id = %installation.leader_id, "custom Team refresh failed");
+                return;
+            }
+            let reproduced = async {
+                if let Some(state) = super::storage::load_policy_emission_state(conn, &installation.leader_id).await? {
+                    let members = self
+                        .policy_members(&team.leader, &team.followers, &settings)
+                        .await?;
+                    PolicyEmitter::reproduce(plugin, self.library, &self.agents_workspace, &members, &state)?;
+                    self.restore_policy_instructions(plugin, &self.agents_workspace, &state)
+                        .await?;
+                }
+                Ok::<(), DiscussError>(())
+            }
+            .await;
+            if let Err(error) = reproduced {
+                tracing::warn!(?error, leader_id = %installation.leader_id, "custom Team policy reproduction failed");
                 return;
             }
             if !matches {
@@ -780,10 +1136,26 @@ impl Actor {
             }
         };
         if let Err(error) = self
-            .install_builtin_team(plugin, &self.agents_workspace, definition, &member_settings)
+            .install_builtin_team(plugin, &self.agents_workspace, definition, &member_settings, None)
             .await
         {
             tracing::warn!(target: "application_acp", ?error, leader_id = %installation.leader_id, provider_name = %installation.provider_name, installed_version = %installation.installed_version, current_version = %definition.version, "Discuss Team version upgrade failed; retaining the persisted version");
+            return;
+        }
+        let reproduced = async {
+            if let Some(state) = super::storage::load_policy_emission_state(conn, &installation.leader_id).await? {
+                let members = self
+                    .policy_members(&definition.leader, &definition.followers, &member_settings)
+                    .await?;
+                PolicyEmitter::reproduce(plugin, self.library, &self.agents_workspace, &members, &state)?;
+                self.restore_policy_instructions(plugin, &self.agents_workspace, &state)
+                    .await?;
+            }
+            Ok::<(), DiscussError>(())
+        }
+        .await;
+        if let Err(error) = reproduced {
+            tracing::warn!(?error, leader_id = %installation.leader_id, "Team policy reproduction failed");
             return;
         }
         self.persist_team_upgrade(conn, installation, definition, &current_members)
@@ -1014,6 +1386,7 @@ impl Actor {
         provider_name: String,
         member_overrides: DiscussMemberOverrides,
         theme_color: Option<AgentThemeColor>,
+        policy: Option<&PolicySnapshot>,
     ) -> Result<DiscussResponse, DiscussError> {
         if !self.agents.contains_key(&provider_name) {
             return Err(DiscussError::WorkspaceInvalidAssetId {
@@ -1038,6 +1411,8 @@ impl Actor {
                         member_overrides,
                         theme_color,
                         existing.as_ref(),
+                        policy,
+                        None,
                     )
                     .await?;
                 return Ok(DiscussResponse::InstallTeam { warnings });
@@ -1065,7 +1440,24 @@ impl Actor {
         );
 
         let member_settings = plugins::member_settings_for_team(member_overrides.clone())?;
-        self.install_builtin_team(plugin, &self.agents_workspace, team, &member_settings)
+        let plan = self
+            .preflight_team_policy(&conn, plugin, &team.leader, &team.followers, &member_settings, policy)
+            .await?;
+        self.install_builtin_team(plugin, &self.agents_workspace, team, &member_settings, policy)
+            .await?;
+        let mut created = CreatedProjectFiles::default();
+        let (state, warnings) = self
+            .emit_team_policy(
+                &conn,
+                plugin,
+                &team.leader,
+                &team.followers,
+                &member_settings,
+                policy,
+                None,
+                &mut created,
+                plan,
+            )
             .await?;
 
         let persistence_result = async {
@@ -1084,7 +1476,13 @@ impl Actor {
         .await;
 
         match persistence_result {
-            Ok(()) => Ok(DiscussResponse::InstallTeam { warnings: Vec::new() }),
+            Ok(()) => {
+                if let Some(state) = &state {
+                    super::storage::save_and_sync_policy_emission_state(&conn, &leader_id, state).await?;
+                }
+                created.commit();
+                Ok(DiscussResponse::InstallTeam { warnings })
+            }
             Err(error) => match plugin.destroy_team(
                 self.library,
                 &self.agents_workspace,
@@ -1110,6 +1508,7 @@ impl Actor {
         provider_name: String,
         member_overrides: DiscussMemberOverrides,
         theme_color: Option<AgentThemeColor>,
+        policy: Option<&PolicySnapshot>,
     ) -> Result<DiscussResponse, DiscussError> {
         let conn = self.persistence.acquire_connection().await?;
         let Some(installation) = load_discuss_team_installation(&conn, &leader_id).await? else {
@@ -1138,6 +1537,8 @@ impl Actor {
                     member_overrides,
                     theme_color,
                     Some(&installation),
+                    policy,
+                    None,
                 )
                 .await?;
             return Ok(DiscussResponse::EditTeam { warnings });
@@ -1169,6 +1570,7 @@ impl Actor {
                     &member_overrides_json,
                     &members_json,
                     theme_color_json.as_deref(),
+                    policy,
                 )
                 .await;
         }
@@ -1190,6 +1592,7 @@ impl Actor {
             &member_overrides_json,
             &members_json,
             theme_color_json.as_deref(),
+            policy,
         )
         .await
     }
@@ -1206,6 +1609,7 @@ impl Actor {
         member_overrides_json: &str,
         members_json: &str,
         theme_color_json: Option<&str>,
+        policy: Option<&PolicySnapshot>,
     ) -> Result<DiscussResponse, DiscussError> {
         let member_settings = plugins::member_settings_for_team(member_overrides.clone())?;
         let previous_member_settings =
@@ -1213,7 +1617,24 @@ impl Actor {
                 .map_err(DiscussError::from)
                 .and_then(plugins::member_settings_for_team)?;
         let plugin = plugins::for_agent(&installation.provider_name);
-        self.install_builtin_team(plugin, &self.agents_workspace, team, &member_settings)
+        let plan = self
+            .preflight_team_policy(conn, plugin, &team.leader, &team.followers, &member_settings, policy)
+            .await?;
+        self.install_builtin_team(plugin, &self.agents_workspace, team, &member_settings, policy)
+            .await?;
+        let mut created = CreatedProjectFiles::default();
+        let (state, warnings) = self
+            .emit_team_policy(
+                conn,
+                plugin,
+                &team.leader,
+                &team.followers,
+                &member_settings,
+                policy,
+                None,
+                &mut created,
+                plan,
+            )
             .await?;
         let persistence_result = upsert_discuss_team_installation(
             conn,
@@ -1226,10 +1647,16 @@ impl Actor {
         )
         .await;
         match persistence_result {
-            Ok(()) => Ok(DiscussResponse::EditTeam { warnings: Vec::new() }),
+            Ok(()) => {
+                if let Some(state) = &state {
+                    super::storage::save_and_sync_policy_emission_state(conn, leader_id, state).await?;
+                }
+                created.commit();
+                Ok(DiscussResponse::EditTeam { warnings })
+            }
             Err(error) => {
                 match self
-                    .install_builtin_team(plugin, &self.agents_workspace, team, &previous_member_settings)
+                    .install_builtin_team(plugin, &self.agents_workspace, team, &previous_member_settings, None)
                     .await
                 {
                     Ok(()) => Err(error),
@@ -1257,6 +1684,7 @@ impl Actor {
         member_overrides_json: &str,
         members_json: &str,
         theme_color_json: Option<&str>,
+        policy: Option<&PolicySnapshot>,
     ) -> Result<DiscussResponse, DiscussError> {
         let destination_plugin = plugins::for_agent(provider_name);
         let all_installations = list_discuss_team_installations(conn).await?;
@@ -1270,7 +1698,37 @@ impl Actor {
             destination_plugin.skill_scope_key(),
         );
         let member_settings = plugins::member_settings_for_team(member_overrides.clone())?;
-        self.install_builtin_team(destination_plugin, &self.agents_workspace, team, &member_settings)
+        let plan = self
+            .preflight_team_policy(
+                conn,
+                destination_plugin,
+                &team.leader,
+                &team.followers,
+                &member_settings,
+                policy,
+            )
+            .await?;
+        self.install_builtin_team(
+            destination_plugin,
+            &self.agents_workspace,
+            team,
+            &member_settings,
+            policy,
+        )
+        .await?;
+        let mut created = CreatedProjectFiles::default();
+        let (state, mut warnings) = self
+            .emit_team_policy(
+                conn,
+                destination_plugin,
+                &team.leader,
+                &team.followers,
+                &member_settings,
+                policy,
+                Some(&installation.provider_name),
+                &mut created,
+                plan,
+            )
             .await?;
 
         let persistence_result = upsert_discuss_team_installation(
@@ -1302,6 +1760,11 @@ impl Actor {
             };
         }
 
+        if let Some(state) = &state {
+            super::storage::save_and_sync_policy_emission_state(conn, leader_id, state).await?;
+        }
+        created.commit();
+
         let old_plugin = plugins::for_agent(&installation.provider_name);
         let installations = list_discuss_team_installations(conn).await?;
         let (mut retain_agents, mut retain_skills) = retained_team_assets(
@@ -1319,16 +1782,18 @@ impl Actor {
         if old_plugin.skill_scope_key() == destination_plugin.skill_scope_key() {
             retain_skills.extend(team.skills.iter().cloned());
         }
-        let warnings = match old_plugin.destroy_team(
-            self.library,
-            &self.agents_workspace,
-            team,
-            &retain_agents,
-            &retain_skills,
-        ) {
-            Ok(()) => Vec::new(),
-            Err(error) => vec![cleanup_warning(&installation.provider_name, leader_id, &error)],
-        };
+        warnings.extend(
+            match old_plugin.destroy_team(
+                self.library,
+                &self.agents_workspace,
+                team,
+                &retain_agents,
+                &retain_skills,
+            ) {
+                Ok(()) => Vec::new(),
+                Err(error) => vec![cleanup_warning(&installation.provider_name, leader_id, &error)],
+            },
+        );
         Ok(DiscussResponse::EditTeam { warnings })
     }
 
@@ -1340,6 +1805,10 @@ impl Actor {
         let installations = list_discuss_team_installations(&conn).await?;
         let custom_teams = self.custom_team_compositions(&conn).await?;
         let plugin = plugins::for_agent(&installation.provider_name);
+        let state = super::storage::load_policy_emission_state(&conn, &leader_id)
+            .await?
+            .unwrap_or_default();
+        let others = Self::other_policy_states(&conn, &leader_id).await?;
         let custom_team = custom_teams
             .iter()
             .find(|team| team.leader.as_ref() == leader_id);
@@ -1404,8 +1873,13 @@ impl Actor {
                 Ok(()) => Err(error),
             };
         }
-        Ok(DiscussResponse::UninstallTeam {
-            warnings: warning.into_iter().collect(),
-        })
+        let mut warnings: Vec<_> = warning.into_iter().collect();
+        warnings.extend(PolicyEmitter::withdraw_provider(
+            plugin,
+            &state,
+            &installation.provider_name,
+            &others,
+        ));
+        Ok(DiscussResponse::UninstallTeam { warnings })
     }
 }

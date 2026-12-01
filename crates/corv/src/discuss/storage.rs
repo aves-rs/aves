@@ -7,6 +7,7 @@ use aves::utils::database::{DatabaseError, connect_database};
 
 use super::error::DiscussError;
 use super::launch_types::{LaunchLimitation, SessionLaunchConfig};
+use super::policy::PolicyEmissionState;
 use super::report_types::{
     DiscussCompletionKind, DiscussHarnessCostKind, DiscussModelUsageEntry, DiscussTurnRecord,
     DiscussUsageEvidenceSource,
@@ -46,6 +47,8 @@ pub const DISCUSS_TEAM_INSTALLATION_LIST_BY_PROVIDER_SQL: &str =
 pub const DISCUSS_TEAM_INSTALLATION_LOAD_SQL: &str = include_str!("queries/discuss_team_installation_load.sql");
 pub const DISCUSS_TEAM_INSTALLATION_DELETE_SQL: &str = include_str!("queries/discuss_team_installation_delete.sql");
 pub const DISCUSS_TEAM_INSTALLATION_UPSERT_SQL: &str = include_str!("queries/discuss_team_installation_upsert.sql");
+const POLICY_STATE_SAVE_SQL: &str = include_str!("queries/discuss_team_installation_policy_state_save.sql");
+const POLICY_STATE_LOAD_SQL: &str = include_str!("queries/discuss_team_installation_policy_state_load.sql");
 pub const DISCUSS_SUBAGENTS_UPSERT_SQL: &str = include_str!("queries/discuss_subagents_upsert.sql");
 pub const DISCUSS_SUBAGENTS_PRUNE_DONE_SQL: &str = include_str!("queries/discuss_subagents_prune_done.sql");
 pub const DISCUSS_SUBAGENTS_LOAD_SQL: &str = include_str!("queries/discuss_subagents_load.sql");
@@ -734,6 +737,98 @@ pub async fn load_discuss_team_installation(
         return Ok(None);
     };
     Ok(Some(decode_discuss_team_installation_row(&row)?))
+}
+
+/// Load the frozen emission state, if this installation has one.
+pub(super) async fn load_policy_emission_state(
+    conn: &Connection,
+    leader_id: &str,
+) -> Result<Option<PolicyEmissionState>, DiscussError> {
+    let mut rows = conn
+        .query(POLICY_STATE_LOAD_SQL, (leader_id.to_owned(),))
+        .await?;
+    let Some(row) = rows.next().await? else { return Ok(None) };
+    row_get_optional_string(&row, 0, "discuss_team_installation.policy_state_json")?
+        .map(|json| serde_json::from_str(&json))
+        .transpose()
+        .map_err(DiscussError::from)
+}
+
+/// Load each installation's persisted emission state.
+pub(super) async fn load_all_policy_emission_states(
+    conn: &Connection,
+) -> Result<Vec<(String, PolicyEmissionState)>, DiscussError> {
+    let mut states = Vec::new();
+    for installation in list_discuss_team_installations(conn).await? {
+        if let Some(state) = load_policy_emission_state(conn, &installation.leader_id).await? {
+            states.push((installation.leader_id, state));
+        }
+    }
+    Ok(states)
+}
+
+/// Store the complete frozen emission state on an existing installation.
+pub(super) async fn save_policy_emission_state(
+    conn: &Connection,
+    leader_id: &str,
+    state: &PolicyEmissionState,
+) -> Result<(), DiscussError> {
+    let json = serde_json::to_string(state)?;
+    if conn
+        .execute(POLICY_STATE_SAVE_SQL, (leader_id.to_owned(), json))
+        .await?
+        == 0
+    {
+        return Err(DiscussError::Persistence {
+            code: "db_query".to_owned(),
+            message: "team installation missing while saving policy state".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Keep other installations' records of shared targets aligned with a write.
+pub(super) async fn save_and_sync_policy_emission_state(
+    conn: &Connection,
+    leader_id: &str,
+    state: &PolicyEmissionState,
+) -> Result<(), DiscussError> {
+    let previous = load_policy_emission_state(conn, leader_id)
+        .await?
+        .unwrap_or_default();
+    let others = load_all_policy_emission_states(conn).await?;
+    save_policy_emission_state(conn, leader_id, state).await?;
+    for (other_id, mut other) in others {
+        if other_id == leader_id {
+            continue;
+        }
+        let mut changed = false;
+        other.emitted.retain_mut(|target| {
+            if let Some(current) = state
+                .emitted
+                .iter()
+                .find(|current| current.provider == target.provider && current.path == target.path)
+            {
+                if target.entries != current.entries {
+                    target.entries.clone_from(&current.entries);
+                    changed = true;
+                }
+            } else if previous
+                .emitted
+                .iter()
+                .any(|old| old.provider == target.provider && old.path == target.path)
+                && !target.path.exists()
+            {
+                changed = true;
+                return false;
+            }
+            true
+        });
+        if changed {
+            save_policy_emission_state(conn, &other_id, &other).await?;
+        }
+    }
+    Ok(())
 }
 
 fn decode_discuss_team_installation_row(row: &turso::Row) -> Result<DiscussTeamInstallationRow, DiscussError> {

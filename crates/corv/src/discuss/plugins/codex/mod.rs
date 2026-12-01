@@ -11,16 +11,14 @@ use serde_json::Value;
 
 use super::super::DiscussError;
 use super::super::launch_types::{
-    Effect, LaunchLimitation, LaunchLimitationReason, LaunchLimitationSubject, LaunchPermissionOutcome, Operation,
-    SessionLaunchConfig,
+    LaunchLimitation, LaunchLimitationReason, LaunchLimitationSubject, SessionLaunchConfig,
 };
 use super::super::library::{
     AgentId, AgentRole, AgentSelectionView, AssetLibrary, CustomAgentDefinition, SkillDefinition,
 };
-use super::super::types::DiscussConfigOption;
 use super::super::types::{DiscussSubagentSurfaceState, DiscussUtilityPayload};
 use super::files::{RenderedFile, write_rendered_files};
-use super::launch::{self, LaunchContext, LaunchPreparation, LaunchSelections};
+use super::launch::{self, LaunchContext, LaunchPreparation};
 use super::subagents::{SubagentObservation, tool_status_state};
 use super::{
     BILLING_CACHED_READ, BILLING_CACHED_WRITE, BILLING_INPUT, BILLING_OUTPUT, BILLING_THOUGHT, BILLING_TOTAL,
@@ -131,6 +129,22 @@ struct AgentToml<'a> {
 }
 
 impl DiscussAgentPlugin for CodexPlugin {
+    fn policy_capabilities(&self) -> super::super::policy::ProviderPolicyCapabilities {
+        use super::super::policy::{LevelSupport, PolicyLevel, ProviderPolicyCapabilities};
+        let reason = "Codex native roles require config.toml [agents.<name>] table and config_file layer edits; the standalone .codex/agents writer does not perform them";
+        ProviderPolicyCapabilities {
+            provider: CODEX_PLUGIN_NAME.to_owned(),
+            payload_schema: serde_json::json!({"type":"object", "properties":{}, "additionalProperties":false}),
+            levels: [PolicyLevel::Team, PolicyLevel::AgentGlobal, PolicyLevel::AgentProject]
+                .into_iter()
+                .map(|level| LevelSupport {
+                    level,
+                    emittable: false,
+                    reason: Some(reason.to_owned()),
+                })
+                .collect(),
+        }
+    }
     fn managed_config(&self) -> Option<ManagedConfig> {
         Some(ManagedConfig::LaunchEnv {
             env_name: "CODEX_CONFIG",
@@ -179,67 +193,6 @@ impl DiscussAgentPlugin for CodexPlugin {
             meta: None,
             limitations,
         })
-    }
-
-    fn launch_option_selections(
-        &self,
-        config: &SessionLaunchConfig,
-        options: &[DiscussConfigOption],
-    ) -> LaunchSelections {
-        let Some(rules) = launch::intersect_rules(&config.rule_sources) else {
-            return LaunchSelections::default();
-        };
-        let mode =
-            if rules.rules.iter().any(|rule| {
-                matches!(rule.operation, Operation::Write | Operation::Execute) && rule.effect == Effect::Allow
-            }) {
-                "agent"
-            } else {
-                "read-only"
-            };
-        let option = options
-            .iter()
-            .find(|option| option.id == "mode" && option.options.iter().any(|value| value.value == mode));
-        let mut selections = LaunchSelections::default();
-        if let Some(option) = option {
-            selections
-                .settings
-                .insert(option.id.clone(), mode.to_owned());
-        }
-        for rule in rules.rules {
-            let (actual, reason) = if option.is_none() {
-                (
-                    LaunchPermissionOutcome::Inherited,
-                    Some(LaunchLimitationReason::UnavailableAdvertisedOption),
-                )
-            } else {
-                let actual_effect = match rule.operation {
-                    Operation::Read => Effect::Allow,
-                    Operation::Execute => Effect::Ask,
-                    Operation::Write if mode == "agent" => Effect::Allow,
-                    Operation::Write => Effect::Deny,
-                };
-                let reason = if rule.operation == Operation::Read && rule.effect != Effect::Allow {
-                    Some(LaunchLimitationReason::UnsupportedNativeControl)
-                } else if rule.effect != actual_effect {
-                    Some(LaunchLimitationReason::ModeCoupling)
-                } else {
-                    None
-                };
-                (LaunchPermissionOutcome::Mode(mode.to_owned()), reason)
-            };
-            if let Some(reason) = reason {
-                selections.limitations.push(LaunchLimitation {
-                    subject: LaunchLimitationSubject::Permission {
-                        operation: rule.operation,
-                        requested: rule.effect,
-                        actual,
-                    },
-                    reason,
-                });
-            }
-        }
-        selections
     }
 
     fn agent_scope_key(&self) -> &'static str {
@@ -373,11 +326,25 @@ fn capture_write_error(path: &Path, error: IoError) -> DiscussError {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::launch_types::{Rule, RuleSet};
     use super::super::super::test_library;
-    use super::super::super::types::{DiscussConfigOptionValue, DiscussSessionId};
+    use super::super::super::types::{DiscussConfigOption, DiscussConfigOptionValue};
     use super::super::subagents::SubagentTracker;
     use super::*;
+
+    #[test]
+    fn policy_is_not_emittable() {
+        let caps = PLUGIN.policy_capabilities();
+        assert!(
+            caps.levels
+                .iter()
+                .all(|level| !level.emittable && level.reason.as_deref().unwrap().contains("config.toml"))
+        );
+        assert_eq!(caps.payload_schema["additionalProperties"], false);
+        let library = test_library::library();
+        let agent = library.agents_for().next().unwrap();
+        let rendered = PLUGIN.render_agent(library, &agent.id, None).unwrap();
+        assert!(!rendered[0].contents.contains("sandbox_mode"));
+    }
 
     #[test]
     fn collaboration_tool_calls_report_spawned_threads() {
@@ -415,30 +382,8 @@ mod tests {
             Some(("thread-a".to_string(), DiscussSubagentSurfaceState::Error))
         );
     }
-    use agent_client_protocol::v1::schema::{McpServer, McpServerStdio, NewSessionRequest};
+    use agent_client_protocol::v1::schema::{McpServer, McpServerStdio};
     use tempfile::tempdir;
-
-    fn config(read: Effect, write: Effect, execute: Effect) -> SessionLaunchConfig {
-        SessionLaunchConfig {
-            rule_sources: vec![RuleSet {
-                rules: vec![
-                    Rule {
-                        operation: Operation::Read,
-                        effect: read,
-                    },
-                    Rule {
-                        operation: Operation::Write,
-                        effect: write,
-                    },
-                    Rule {
-                        operation: Operation::Execute,
-                        effect: execute,
-                    },
-                ],
-            }],
-            ..Default::default()
-        }
-    }
 
     fn mode_option(values: &[&str]) -> DiscussConfigOption {
         DiscussConfigOption {
@@ -457,81 +402,6 @@ mod tests {
     }
 
     #[test]
-    fn selects_safe_modes_and_reports_all_effect_differences() {
-        let effects = [Effect::Allow, Effect::Ask, Effect::Deny];
-        let option = mode_option(&["read-only", "agent", "agent-full-access"]);
-        for read in effects {
-            for write in effects {
-                for execute in effects {
-                    let expected = if write == Effect::Allow || execute == Effect::Allow {
-                        "agent"
-                    } else {
-                        "read-only"
-                    };
-                    let result =
-                        PLUGIN.launch_option_selections(&config(read, write, execute), std::slice::from_ref(&option));
-                    assert_eq!(result.settings.get("mode").map(String::as_str), Some(expected));
-                    let mut limitations = Vec::new();
-                    for (operation, requested, actual) in [
-                        (Operation::Read, read, Effect::Allow),
-                        (
-                            Operation::Write,
-                            write,
-                            if expected == "agent" {
-                                Effect::Allow
-                            } else {
-                                Effect::Deny
-                            },
-                        ),
-                        (Operation::Execute, execute, Effect::Ask),
-                    ] {
-                        if requested != actual {
-                            limitations.push(LaunchLimitation {
-                                subject: LaunchLimitationSubject::Permission {
-                                    operation,
-                                    requested,
-                                    actual: LaunchPermissionOutcome::Mode(expected.into()),
-                                },
-                                reason: if operation == Operation::Read {
-                                    LaunchLimitationReason::UnsupportedNativeControl
-                                } else {
-                                    LaunchLimitationReason::ModeCoupling
-                                },
-                            });
-                        }
-                    }
-                    assert_eq!(result.limitations, limitations);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn missing_mode_or_value_preserves_inherited_mode() {
-        let config = config(Effect::Ask, Effect::Allow, Effect::Deny);
-        for options in [vec![], vec![mode_option(&["read-only", "agent-full-access"])]] {
-            let result = PLUGIN.launch_option_selections(&config, &options);
-            assert!(result.settings.is_empty());
-            assert_eq!(result.limitations.len(), 3);
-            for (limitation, (operation, requested)) in result.limitations.iter().zip([
-                (Operation::Read, Effect::Ask),
-                (Operation::Write, Effect::Allow),
-                (Operation::Execute, Effect::Deny),
-            ]) {
-                assert_eq!(
-                    limitation.subject,
-                    LaunchLimitationSubject::Permission {
-                        operation,
-                        requested,
-                        actual: LaunchPermissionOutcome::Inherited
-                    }
-                );
-                assert_eq!(limitation.reason, LaunchLimitationReason::UnavailableAdvertisedOption);
-            }
-        }
-    }
-
-    #[test]
     fn no_sources_preserves_mode_without_limitations() {
         let result =
             PLUGIN.launch_option_selections(&SessionLaunchConfig::default(), &[mode_option(&["agent", "read-only"])]);
@@ -540,39 +410,9 @@ mod tests {
     }
 
     #[test]
-    fn session_requests_keep_mcp_and_mode_separate() {
-        let option = mode_option(&["read-only", "agent"]);
-        let first = config(Effect::Allow, Effect::Deny, Effect::Deny);
-        let second = config(Effect::Allow, Effect::Allow, Effect::Ask);
-        let first_mode = PLUGIN.launch_option_selections(&first, std::slice::from_ref(&option));
-        let second_mode = PLUGIN.launch_option_selections(&second, &[option]);
-        assert_eq!(first_mode.settings.get("mode").map(String::as_str), Some("read-only"));
-        assert_eq!(second_mode.settings.get("mode").map(String::as_str), Some("agent"));
-
-        let request = |name| {
-            NewSessionRequest::new(PathBuf::from("workspace"))
-                .mcp_servers(vec![McpServer::Stdio(McpServerStdio::new(name, "server"))])
-        };
-        let first_request = serde_json::to_value(request("first")).expect("serialize first request");
-        let second_request = serde_json::to_value(request("second")).expect("serialize second request");
-        assert_eq!(first_request["mcpServers"][0]["name"], "first");
-        assert_eq!(second_request["mcpServers"][0]["name"], "second");
-        assert!(PLUGIN.materializes_session_config());
-        let root = tempdir().expect("temporary workspace");
-        assert!(
-            PLUGIN
-                .materialize_session_config(root.path(), &[], &first)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
-    }
-
-    #[test]
     fn preparation_only_reports_plugin_references() {
-        let root = Path::new("workspace");
-        let context = LaunchContext::new(root, DiscussSessionId::new());
-        let mut config = config(Effect::Ask, Effect::Allow, Effect::Deny);
+        let context = LaunchContext;
+        let mut config = SessionLaunchConfig::default();
         config.plugin_references = vec!["one".into(), "two".into()];
         let prepared = PLUGIN
             .launch_preparation(&context, &config)

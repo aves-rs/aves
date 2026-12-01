@@ -34,6 +34,7 @@ use super::messages::{
     ResolveSessionIdentityInput, SendUserTurnInput, SessionIdentityResolvedOutput, SetProviderManagedConfigInput,
     StartAgentInput, StartInspectorInput, SuccessOutput, TickAgentInput, UnassignMcpInput, UpdateCustomMcpInput,
 };
+use super::policy::PolicyResolutionPort;
 
 /// Empty lifecycle marker. Runtime state remains owned by the domain handle.
 pub struct DiscussDomain;
@@ -43,6 +44,7 @@ pub(super) struct DiscussKernelServices {
     pub(super) root_context: BusRpcContext,
     pub(super) boot: DiscussBootOptions,
     pub(super) directories: ServiceReader<BootDirectories>,
+    pub(super) policy_resolution: ServiceReader<dyn PolicyResolutionPort>,
     pub(super) bus_service: ServiceReader<dyn BusSudoService>,
     pub(super) auth_service: ServiceReader<dyn AuthSudoService>,
     pub(super) streaming_service: ServicePublisher<dyn DiscussStreamingService>,
@@ -186,6 +188,7 @@ where
                 root_context: facade.root_context().clone(),
                 boot,
                 directories: facade.reader(),
+                policy_resolution: facade.reader(),
                 bus_service: facade.reader(),
                 auth_service: facade.reader(),
                 streaming_service: facade.publisher(),

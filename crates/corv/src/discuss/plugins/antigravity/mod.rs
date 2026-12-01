@@ -15,10 +15,11 @@ use super::super::library::{
     AgentId, AgentRole, AgentSelectionView, AssetLibrary, CustomAgentDefinition, CustomSkillDefinition,
     SkillDefinition, SkillId, TeamDefinition,
 };
+use super::claude::{apply_policy, policy_capabilities};
 use super::files::{RenderedFile, write_rendered_files};
 use super::{
-    ConfigSettings, ConnectionStrategy, DiscussAgentPlugin, ManagedConfig, PrimaryAgentSelection, json_object,
-    markdown_metadata, render_skill_contents, render_skill_file, resolve_agent, resolve_skill,
+    AgentPolicyEmission, ConfigSettings, ConnectionStrategy, DiscussAgentPlugin, ManagedConfig, PrimaryAgentSelection,
+    json_object, markdown_metadata, render_skill_contents, render_skill_file, resolve_agent, resolve_skill,
 };
 
 pub(super) const ANTIGRAVITY_PLUGIN_NAME: &str = "antigravity-acp";
@@ -44,6 +45,54 @@ struct AgentFrontmatter<'a> {
 }
 
 impl DiscussAgentPlugin for AntigravityPlugin {
+    fn policy_capabilities(&self) -> super::super::policy::ProviderPolicyCapabilities {
+        policy_capabilities(ANTIGRAVITY_PLUGIN_NAME, false, &["off", "auto", "eager", "sandbox"])
+    }
+
+    fn agent_target_path(&self, root: &Path, id: &AgentId) -> Option<PathBuf> {
+        Some(root.join(agent_path(id)))
+    }
+
+    fn render_agent_with_policy(
+        &self,
+        library: AssetLibrary,
+        id: &AgentId,
+        settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<Vec<RenderedFile>, DiscussError> {
+        let mut files = self.render_agent(library, id, settings)?;
+        apply_policy(
+            &mut files[0],
+            id,
+            settings,
+            policy,
+            false,
+            false,
+            &["off", "auto", "eager", "sandbox"],
+        )?;
+        Ok(files)
+    }
+
+    fn install_custom_agent_with_policy(
+        &self,
+        root: &Path,
+        agent: &CustomAgentDefinition,
+        role: Option<AgentRole>,
+        settings: Option<&ConfigSettings>,
+        policy: Option<&AgentPolicyEmission>,
+    ) -> Result<(), DiscussError> {
+        let mut file = render_agent(&AgentSelectionView::from_custom(agent, role), settings)?;
+        apply_policy(
+            &mut file,
+            &agent.id,
+            settings,
+            policy,
+            false,
+            false,
+            &["off", "auto", "eager", "sandbox"],
+        )?;
+        write_rendered_files(ANTIGRAVITY_PLUGIN_NAME, root, &[file])
+    }
     fn configured_launch_server(
         &self,
         server: &McpServer,
@@ -304,11 +353,45 @@ fn capture_write_error(path: &Path, error: IoError) -> DiscussError {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::launch_types::{RuleSet, SessionCliTool};
+    use super::super::super::launch_types::SessionCliTool;
     use super::super::super::test_library;
     use super::*;
     use agent_client_protocol::v1::schema::{McpServerHttp, McpServerStdio};
     use tempfile::tempdir;
+
+    #[test]
+    fn native_policy_is_rendered() {
+        use super::super::super::policy::{PolicyEntry, PolicyLevel};
+        let library = test_library::library();
+        let agent = library.agents_for().next().unwrap();
+        let policy = AgentPolicyEmission {
+            agent_id: agent.id.to_string(),
+            entries: vec![PolicyEntry {
+                set_id: "s".into(),
+                set_name: "s".into(),
+                revision: 1,
+                level: PolicyLevel::AgentGlobal,
+                project_id: None,
+                payload: serde_json::json!({"tools":["read_file"],"commandExecutionPolicy":"sandbox"}),
+            }],
+        };
+        let file = PLUGIN
+            .render_agent_with_policy(library, &agent.id, None, Some(&policy))
+            .unwrap()
+            .remove(0);
+        assert!(file.contents.contains("tools:"));
+        assert!(file.contents.contains("commandExecutionPolicy: sandbox"));
+        assert!(
+            PLUGIN
+                .agent_target_path(Path::new("/project"), &agent.id)
+                .unwrap()
+                .starts_with("/project/.agents/agents")
+        );
+        assert_eq!(
+            PLUGIN.policy_capabilities().payload_schema["additionalProperties"],
+            false
+        );
+    }
 
     #[test]
     fn http_mcp_requires_per_session_process() {
@@ -360,7 +443,6 @@ mod tests {
     fn rules_and_plugin_references_pass_through_without_mcp() {
         let provider = McpServer::Stdio(McpServerStdio::new("provider", "agy"));
         let config = SessionLaunchConfig {
-            rule_sources: vec![RuleSet::default()],
             plugin_references: vec!["plugin".into()],
             ..Default::default()
         };

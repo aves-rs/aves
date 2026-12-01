@@ -22,6 +22,7 @@ where
     let DiscussKernelServices {
         boot,
         directories,
+        policy_resolution,
         streaming_service,
         identity_service,
         provider_config_service,
@@ -69,6 +70,7 @@ where
     )
     .await;
     actor.directories = Some(directories);
+    actor.policy_resolution = Some(policy_resolution);
     tokio::spawn(run_actor(actor));
 
     let _ = streaming_service.publish(streaming_service_impl);

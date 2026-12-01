@@ -42,7 +42,7 @@ Paths below are relative to `src/discuss/`. Discuss SQL migrations stay at crate
 | `boot.rs` | Boot boundaries: `DiscussBootOptions`, `DiscussConfigBridge`, `DiscussConfigSnapshot`, `DiscussMcpDomain`, `DiscussMcpService`. |
 | `config.rs` | Config preference selection: merged config preferences, config options/settings parsing from JSON. |
 | `supervisor.rs` | Provider supervisor state: `ProviderSupervisor`, `ProviderSupervisorResources`, `CallbackRouter`, `CallbackRouteRegistry`. |
-| `mcp.rs` | Tool collation, schemas, shared `ApplicationMcpService`, image presentation, native `discuss_mcp_domains` adapter, custom MCP descriptor and assignment CRUD, launch-time composition. |
+| `mcp.rs` | Tool collation, schemas, resource designation validation and dispatch, shared `ApplicationMcpService`, image presentation, native `discuss_mcp_domains` adapter, custom MCP descriptor and assignment CRUD, launch-time composition. |
 | `mcp_direct.rs` | Typed ACP/RMCP handlers: `McpAcpShim`, `McpAcpTransport`. |
 | `mcp_http.rs` | HTTP MCP serving (`run_mcp`), session manager, strict bearer middleware and admission tests. Poseidon supplies the factory to the bus through `TransportBindings::new`. |
 | `mcp_relay.rs` | Aves bus-owned loopback listeners: `McpHttpLease`. |
@@ -70,7 +70,7 @@ Paths below are relative to `src/discuss/`. Discuss SQL migrations stay at crate
 - **`PoseidonHarnessPlug.discuss_stream_tx`** is mandatory (via `PoseidonStartOptions.harness`). Discuss is constructed for every runtime.
 - **Privileged bus-only:** session control, inspector, provider-config lifecycle, URL imports, custom MCP mutations, identity resolution. **Public:** `StartServer` / `StopServer` / `GetServerStatus` / `StartProvider` / `StopProvider`, Provider/Team mutations, custom content CRUD, reads and reports.
 - **Provider runtimes:** Actor-owned `provider_supervisors` (memory only). Shared: `opencode`, `codex-acp`, `claude-acp`. Isolated: `grok-build` and custom.
-- **Worker tokens:** Chat and transient workers use delegated JWT (`sub = "agent"`, 30-day expiration). Flow AgentNode reuses Flow-issued token. No Job worker.
+- **Worker tokens:** Chat and transient workers use delegated JWT (`sub = discuss-session:<session id>`, 30-day expiration). Flow AgentNode reuses Flow-issued token. No Job worker.
 - **Discuss Jobs are retired.** Durable automation is Aves Flow.
 - **AgentNode ownership:** Discuss registers AgentNode during construction through the shared `NodeRegistrationSupply`. Start/tick/cancel are privileged requests on `DiscussAgentNodeLifecycleService`; the actor owns live completion receivers and clears them on stop. Tasks owns ScriptNode only; Discuss must not import Tasks.
 - **Provider launch policy.** Unsupported native permission controls or distinct unsupported plugin references do not by themselves refuse a launch: use the native best-effort outcome and typed `LaunchLimitation` facts. Provider-specific malformed/duplicate input validation, workspace IO, ACP transport, storage and typed CLI tooling failures remain errors.
@@ -89,6 +89,7 @@ Paths below are relative to `src/discuss/`. Discuss SQL migrations stay at crate
 ## Scope-local rules
 
 - **Operation placement.** A Discuss operation that performs an outbound fetch, launches an arbitrary process, controls a live session, or mutates actor-owned Provider configuration is `#[privileged]` and bus-only. Local workspace CRUD and reads stay public `#[operation]`s. Every new operation needs one or the other; the bus-context gate is the only safety boundary.
+- **Resource designation.** Resources are explicit: `McpResourceDesignation` names one route's list and read operations. Legacy `discuss_mcp_domains` and `run_mcp` stay tools-only. Do not infer resources from descriptors, and do not add subscriptions or list-change notifications. See [MCP-over-ACP Tooling](../../docs/concepts/mcp-over-acp-tooling.md#resource-seam).
 - **No test-only production wrappers.** Do not add a production helper that only tests call. `install_agent`, `upgrade_installed_agents` and `agent_versions_match` were removed for this reason; call the production path the test needs instead.
 - **ACP import path.** Import ACP schema types from `agent_client_protocol::v1::schema::…`. The crate-root `agent_client_protocol::schema::…` module is an unversioned alias — do not mix the two paths for the same type.
 - **Clippy.** `aves::domain!` expands into four sudo-service receivers, which trips `clippy::too_many_arguments`. `discuss/domain.rs` carries a module-level `#![allow(clippy::too_many_arguments)]` for that reason; do not add the lint to unrelated code.

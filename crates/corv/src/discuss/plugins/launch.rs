@@ -1,28 +1,14 @@
 //! Provider-neutral launch preparation contracts.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
 
 use agent_client_protocol::v1::schema::Meta;
 
 use super::super::error::DiscussError;
-use super::super::launch_types::{Effect, LaunchLimitation, Operation, Rule, RuleSet, SessionLaunchConfig};
-use super::super::types::DiscussSessionId;
+use super::super::launch_types::{LaunchLimitation, SessionLaunchConfig};
 use super::ConfigSettings;
 
-pub(crate) struct LaunchContext {
-    pub(crate) settings_root: PathBuf,
-}
-
-impl LaunchContext {
-    pub(crate) fn new(agents_workspace: &Path, session_id: DiscussSessionId) -> Self {
-        Self {
-            settings_root: agents_workspace
-                .join("sessions")
-                .join(session_id.to_string()),
-        }
-    }
-}
+pub(crate) struct LaunchContext;
 
 #[derive(Default)]
 pub(crate) struct LaunchPreparation {
@@ -34,33 +20,6 @@ pub(crate) struct LaunchPreparation {
 pub(crate) struct LaunchSelections {
     pub(crate) settings: ConfigSettings,
     pub(crate) limitations: Vec<LaunchLimitation>,
-}
-
-/// Intersect sources, treating an omitted operation as denied.
-pub(crate) fn intersect_rules(sources: &[RuleSet]) -> Option<RuleSet> {
-    if sources.is_empty() {
-        return None;
-    }
-    let rules = [Operation::Read, Operation::Write, Operation::Execute]
-        .into_iter()
-        .map(|operation| {
-            let effect = sources
-                .iter()
-                .map(|source| {
-                    source
-                        .rules
-                        .iter()
-                        .filter(|rule| rule.operation == operation)
-                        .map(|rule| rule.effect)
-                        .max()
-                        .unwrap_or(Effect::Deny)
-                })
-                .max()
-                .unwrap_or(Effect::Deny);
-            Rule { operation, effect }
-        })
-        .collect();
-    Some(RuleSet { rules })
 }
 
 /// Reject duplicate caller-supplied plugin references.
@@ -97,45 +56,10 @@ pub(crate) fn merge_metadata(first: Option<Meta>, second: Option<Meta>) -> Resul
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::launch_types::{LaunchLimitationReason, LaunchLimitationSubject, LaunchPermissionOutcome};
+    use super::super::super::launch_types::{LaunchLimitationReason, LaunchLimitationSubject};
     use super::super::{DEFAULT_PLUGIN, DiscussAgentPlugin};
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn intersection_handles_absence_empty_and_mixed_sources() {
-        assert_eq!(intersect_rules(&[]), None);
-        assert_eq!(
-            intersect_rules(&[RuleSet::default()])
-                .unwrap()
-                .rules
-                .iter()
-                .map(|r| r.effect)
-                .collect::<Vec<_>>(),
-            vec![Effect::Deny; 3]
-        );
-        let source = |effect| RuleSet {
-            rules: vec![
-                Rule {
-                    operation: Operation::Read,
-                    effect,
-                },
-                Rule {
-                    operation: Operation::Write,
-                    effect: Effect::Allow,
-                },
-            ],
-        };
-        assert_eq!(
-            intersect_rules(&[source(Effect::Allow), source(Effect::Ask)])
-                .unwrap()
-                .rules
-                .iter()
-                .map(|r| r.effect)
-                .collect::<Vec<_>>(),
-            vec![Effect::Ask, Effect::Allow, Effect::Deny]
-        );
-    }
 
     #[test]
     fn supplied_duplicates_are_rejected() {
@@ -164,16 +88,9 @@ mod tests {
     }
 
     #[test]
-    fn default_preparation_discloses_inherited_permissions_and_plugins() {
-        let root = Path::new("workspace");
-        let context = LaunchContext::new(root, DiscussSessionId::new());
+    fn default_preparation_discloses_unsupported_plugins() {
+        let context = LaunchContext;
         let config = SessionLaunchConfig {
-            rule_sources: vec![RuleSet {
-                rules: vec![Rule {
-                    operation: Operation::Read,
-                    effect: Effect::Allow,
-                }],
-            }],
             plugin_references: vec!["one".into(), "two".into()],
             ..Default::default()
         };
@@ -181,26 +98,8 @@ mod tests {
             .launch_preparation(&context, &config)
             .expect("preparation");
         assert!(prepared.meta.is_none());
-        assert_eq!(prepared.limitations.len(), 5);
-        for (limitation, (operation, requested)) in prepared.limitations[..3].iter().zip([
-            (Operation::Read, Effect::Allow),
-            (Operation::Write, Effect::Deny),
-            (Operation::Execute, Effect::Deny),
-        ]) {
-            assert_eq!(
-                limitation.subject,
-                LaunchLimitationSubject::Permission {
-                    operation,
-                    requested,
-                    actual: LaunchPermissionOutcome::Inherited
-                }
-            );
-            assert_eq!(
-                limitation.reason,
-                LaunchLimitationReason::InheritedUnverifiedConfiguration
-            );
-        }
-        for (index, limitation) in prepared.limitations[3..].iter().enumerate() {
+        assert_eq!(prepared.limitations.len(), 2);
+        for (index, limitation) in prepared.limitations.iter().enumerate() {
             assert_eq!(limitation.subject, LaunchLimitationSubject::PluginReference { index });
             assert_eq!(limitation.reason, LaunchLimitationReason::UnsupportedPluginReference);
         }

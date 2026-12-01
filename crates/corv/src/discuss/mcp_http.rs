@@ -34,7 +34,16 @@ pub async fn run_mcp<E: Error + Send + Sync + 'static>(
     error_details: fn(&E) -> Value,
     application_name: &'static str,
 ) -> Result<(), BusControlError> {
-    run_mcp_with_resources(listener, bus, shutdown, publications, &[], error_details, application_name).await
+    run_mcp_with_resources(
+        listener,
+        bus,
+        shutdown,
+        publications,
+        &[],
+        error_details,
+        application_name,
+    )
+    .await
 }
 
 /// Serve application MCP publications and designated resources over HTTP.
@@ -48,10 +57,11 @@ pub async fn run_mcp_with_resources<E: Error + Send + Sync + 'static>(
     application_name: &'static str,
 ) -> Result<(), BusControlError> {
     let publications = publications();
-    let domains = collate_mcp_specs_with_resources(&publications, designations).map_err(|error| BusControlError::Serve {
-        protocol: "MCP",
-        source: Box::new(error),
-    })?;
+    let domains =
+        collate_mcp_specs_with_resources(&publications, designations).map_err(|error| BusControlError::Serve {
+            protocol: "MCP",
+            source: Box::new(error),
+        })?;
     let cancellation = CancellationToken::new();
     let mut router = axum08::Router::new();
     for domain in domains {

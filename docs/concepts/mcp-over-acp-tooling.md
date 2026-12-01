@@ -1,7 +1,7 @@
 ---
 title: MCP-over-ACP Tooling
 type: concept
-updated: 2026-11-17
+updated: 2026-11-30
 references:
   - crates/corv/src/discuss/mcp.rs
   - crates/corv/src/discuss/mcp_http.rs
@@ -10,6 +10,8 @@ references:
   - crates/corv/src/discuss/mcp_relay.rs
   - crates/corv/src/discuss/actor.rs
   - crates/corv/src/discuss/session.rs
+  - crates/corv/src/discuss/session_launch.rs
+  - crates/corv/src/discuss/worker.rs
   - crates/corv/src/discuss/messages.rs
   - crates/aves/src/config/types.rs
   - crates/aves/src/bus/control.rs
@@ -21,80 +23,78 @@ references:
 
 # MCP-over-ACP Tooling
 
-Corv exposes eligible application bus operations as flat MCP tools to opted-in
-ACP agents. The preferred transport is native MCP-over-ACP; a loopback HTTP
-lease is the fallback. External MCP access is not permitted.
+Corv exposes eligible application bus operations as flat MCP tools to opted-in ACP agents. The preferred transport is native MCP-over-ACP; a loopback HTTP lease is the fallback. External MCP access is not permitted.
 
 ## Key points
 
-- One MCP tool per qualified bus op; non-privileged `#[operation]`s generate into both RPC and MCP (`mcp_eligible: true`). Privileged variants are omitted from generated descriptors.
+- One MCP tool per qualified bus op; non-privileged `#[operation]`s generate into both RPC and MCP (`mcp_eligible: true`). Privileged variants are omitted from generated descriptors. Designated resource operations are not tools (see [Resource seam](#resource-seam)).
 - Chat MCP policy is Provider-level `AcpProvider.application_mcp_enabled` (defaults false). Sharing a connection does not inherit descriptors or leases.
 - `ApplicationMcpService` collates descriptors and calls the generated dispatcher with a caller-supplied `BusRpcContext`.
 
 ## Transport selection
 
-`select_mcp_transport` in `crates/corv/src/discuss/actor.rs` runs on new and loaded/reconnected sessions:
+`select_mcp_transport` (`session.rs`) is called from `worker.rs` when a session prepares its transports, on new and loaded or reconnected sessions:
 
 ```text
 application_mcp_enabled=false  → None (no MCP server)
-native mcp_capabilities.acp → NativeAcp (McpServer::Acp via mcp_direct.rs)
-no native ACP + http cap  → Http (loopback lease via mcp_relay.rs)
-no supported transport    → None + SessionWarning broadcast
+native mcp_capabilities.acp    → NativeAcp (McpServer::Acp via mcp_direct.rs)
+no native ACP + http cap       → Http (loopback lease via mcp_relay.rs)
+no supported transport         → None + SessionWarning broadcast
 ```
 
 ### Native ACP (preferred)
 
-`McpAcpShim` in `crates/corv/src/discuss/mcp_direct.rs` is chat-worker-local
-even on a shared ACP transport (`_owner` is the session id). It
-installs dynamic handlers (`mcp/connect`, `mcp/message`, `mcp/disconnect`),
-supplies an `McpServer::Acp` descriptor, and is never persisted.
+`McpAcpShim` in `mcp_direct.rs` is chat-worker-local even on a shared ACP transport (`_owner` is the session id). It installs dynamic handlers (`mcp/connect`, `mcp/message`, `mcp/disconnect`), supplies an `McpServer::Acp` descriptor, and is never persisted.
+
 ### Loopback HTTP lease (fallback)
 
-`McpHttpLease` in `crates/corv/src/discuss/mcp_relay.rs` opens a bus-owned
-loopback listener (`127.0.0.1:0`, `BusSudoService::open_mcp`). The Discuss
-worker obtains a non-root delegated JWT (`sub = "agent"`, 30-day expiry)
-through `AuthSudoService` (`issue_worker_jwt`, `crates/corv/src/discuss/session.rs`)
-and adds it to each bus-provided `McpServer::Http` descriptor as an
-`Authorization: Bearer <JWT>` header.
-`run_mcp` in `crates/corv/src/discuss/mcp_http.rs` serves `/mcp/{domain}` via `require_http_mcp_bearer` middleware, validates exactly one well-formed compact JWT bearer header, and forwards the extracted token as `HttpMcpBearer` in request extensions; missing, malformed, duplicated, empty, or non-compact-JWT headers are rejected with UNAUTHORIZED before bus ingress.
+`McpHttpLease` in `mcp_relay.rs` opens a bus-owned loopback listener (`127.0.0.1:0`, `BusSudoService::open_mcp`). The worker's JWT is added to each bus-provided `McpServer::Http` descriptor as `Authorization: Bearer <JWT>`. `run_mcp` in `mcp_http.rs` serves `/mcp/{domain}` behind `require_http_mcp_bearer`, which accepts exactly one well-formed compact JWT header before bus ingress. Missing, malformed, duplicated, empty or non-compact headers are rejected with UNAUTHORIZED.
 
 - Loopback only; reconnect opens a fresh lease; close is bus `close_mcp`. Lease open failure keeps the ACP session alive without Discuss tools and emits a `SessionWarning`.
-- The worker JWT is never logged, persisted, or broadcast. Its JTI is revoked through `AuthSudoService` on every terminal path; 30-day expiry is the fallback.
+- Tokens are never logged, persisted or broadcast. The JTI is revoked through `AuthSudoService` on terminal paths; 30-day expiry is the fallback.
 
-### Unsupported transport
+### Worker identity
 
-When policy enables MCP but the agent advertises neither native ACP
-nor HTTP MCP capability, the session continues without Corv tools and a
-`DiscussBroadcast::SessionWarning` is published once per session.
+- Chat and transient workers: `issue_worker_jwt` (`session.rs`) issues `sub = discuss-session:<session id>`, `cap = AllBus`, 30-day expiry. Flow AgentNode reuses the Flow-issued node token instead (`session_worker_auth`, `session_launch.rs`).
+- Transport bearers: HTTP requests carry the bearer that passed the header shape check; ACP requests use the session worker JWT. Both then pass the same bus admission.
+
+When policy enables MCP but neither native ACP nor HTTP MCP is advertised, the session continues without Corv tools and one `SessionWarning` is published.
 
 ## Shared MCP core
 
-Corv owns the shared MCP core in `crates/corv/src/discuss/mcp.rs` and HTTP serving in `crates/corv/src/discuss/mcp_http.rs`. RPC serving remains in Aves `utils/transport.rs`, with no MCP implementation or Corv import. The embedding application composes both factories through `TransportBindings::new`; the bus retains generic listener lifecycle ownership.
+Corv owns the shared MCP core in `mcp.rs` and HTTP serving in `mcp_http.rs`. RPC serving remains in Aves `utils/transport.rs`, which has no MCP code. The embedding application composes both factories through `TransportBindings::new`.
 
 ```text
-  Aves descriptors (mcp_eligible + schemas)
-  → collate_mcp_spec() → McpSpec → ApplicationMcpService
+Aves descriptors (mcp_eligible + schemas)
+  → collate_mcp_specs_with_resources() → McpSpec → ApplicationMcpService
   → generated aves::domain! dispatcher → domain actor
 ```
 
-Both transports reach the same `ApplicationMcpService` with a worker-local `BusRpcContext`; the tool registry is identical and both paths converge on the same pre-route bus admission boundary.
+Both transports reach the same `ApplicationMcpService` with a worker-local `BusRpcContext`; the tool registry is identical and both converge on the same pre-route bus admission boundary.
+
+## Resource seam
+
+The embedding application designates resource operations per route with `McpResourceDesignation { route_slug, list_operation, read_operation }`, passed to `discuss_mcp_domains_with_resources` and `run_mcp_with_resources`. The legacy `discuss_mcp_domains` and `run_mcp` stay tools-only.
+
+- **Validation.** Collation rejects a route designated twice (`DuplicateResourceDesignation`), a missing route, and list or read operations that are not `mcp_eligible` on that route (`MissingResourceOperation`).
+- **Exclusion.** Designated list and read operations are removed from the tool registry.
+- **Dispatch.** `resources/list` and `resources/read` use the same descriptors and context as tools. Absent contents map to `resource_not_found` (-32002).
+- **Capability.** `resources` is advertised only on designated routes. `subscribe` and `list_changed` are never advertised.
+- **Transports.** Native ACP and loopback HTTP both serve through `ApplicationMcpService`. Corv holds no provider-specific or application corpus logic.
 
 ## Image presentation seam
 
-`McpToolSpec.image_response` flag is set by `is_image_output_schema()` when the output schema has `image` in `required` plus `image`/`content`/`data` properties. `to_tool()` omits `output_schema` for image tools. `image_tool_result()` maps `image` → `ContentBlock::image(base64, "image/png")` (raw base64, no data-URI prefix), `content` → `ContentBlock::text`, `data` → `result.structured_content` (null omitted). No `readOnlyHint` is added. Covers both native ACP (`mcp_direct.rs`) and HTTP fallback (`mcp_relay.rs`).
+`is_image_output_schema()` sets `McpToolSpec.image_response`; `to_tool()` then omits `output_schema`. `image_tool_result()` maps `image` → PNG content (raw base64), `content` → text and `data` → `structured_content`. No `readOnlyHint` is added (native ACP and HTTP).
 
 ## Known pitfalls
 
-- **Do not add an external MCP endpoint.** Loopback admission is deliberate.
-- **Do not persist lease material.** Reconnect opens a fresh loopback listener.
-- **Do not bypass the shared `ApplicationMcpService`.** Both transports must dispatch through it; no parallel tool registry.
-- **Sharing a connection ≠ sharing MCP.** Chat uses Provider `application_mcp_enabled`. Descriptors/leases stay per-worker.
-- **Do not write “Discuss omitted from `mcp_publications()`."** Eligibility is per-operation.
-- **Do not add `readOnlyHint` to image tools.** The user explicitly declined that article recommendation.
+- **Do not add an external MCP endpoint or persist lease material.** Loopback admission is deliberate; reconnect opens a fresh listener.
+- **Do not bypass `ApplicationMcpService`.** Both transports dispatch through it; there is no parallel tool registry.
+- **Sharing a connection is not sharing MCP.** Descriptors and leases stay per worker.
+- **Do not add `readOnlyHint` to image tools.** The user explicitly declined that recommendation.
 
 ## Related
 
 - [Discuss Domain Architecture](../architecture/corv/discuss-domain.md) — worker-token lifecycle and typed errors
 - [Bus JWT Admission](bus-jwt-admission.md) and [Aves Auth Domain Architecture](../architecture/aves/auth-domain.md) — worker JWT admission, issuance and JTI revocation
 - [Discuss Custom MCP](discuss-custom-mcp.md) — user-supplied MCP servers composed into a session
-- `crates/aves/AGENTS.md`

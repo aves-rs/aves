@@ -255,7 +255,6 @@ impl Actor {
         .await?;
         let prepared = self
             .prepare_session_launch(
-                discuss_session_id,
                 key,
                 agent_spec.server(),
                 setup,
@@ -635,7 +634,6 @@ impl Actor {
 
     async fn prepare_session_launch(
         &self,
-        discuss_session_id: DiscussSessionId,
         key: &str,
         server: &McpServer,
         setup: Option<DiscussSessionSetup>,
@@ -679,7 +677,7 @@ impl Actor {
             None => None,
         };
         let mut prepared = if let Some((config, _)) = launch_inputs {
-            plugin.launch_preparation(&LaunchContext::new(&self.agents_workspace, discuss_session_id), config)?
+            plugin.launch_preparation(&LaunchContext, config)?
         } else {
             Default::default()
         };

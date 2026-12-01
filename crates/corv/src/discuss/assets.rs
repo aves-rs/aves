@@ -283,7 +283,7 @@ impl Actor {
         )
         .await?;
         if let Some(settings) = settings {
-            self.rewrite_installed_asset(plugin, &self.agents_workspace, kind, id, settings.as_ref())
+            self.rewrite_installed_asset(plugin, provider, &self.agents_workspace, kind, id, settings.as_ref())
                 .await?;
         }
         Ok(DiscussResponse::Success)
@@ -1047,7 +1047,7 @@ impl Actor {
         {
             plugin.destroy_custom_skill(&self.agents_workspace, skill)?;
         }
-        self.rewrite_installed_asset(plugin, &self.agents_workspace, kind, id, settings)
+        self.rewrite_installed_asset(plugin, provider, &self.agents_workspace, kind, id, settings)
             .await
     }
 

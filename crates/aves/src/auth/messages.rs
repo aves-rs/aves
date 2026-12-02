@@ -77,7 +77,10 @@ pub enum AuthRequestPayload {
     CreateInvitation { ttl_seconds: u64 },
 
     #[privileged(reason = "pairing first contact is internal Auth authority")]
-    FirstContact { invitation: PairingInvitation },
+    FirstContact {
+        invitation: PairingInvitation,
+        wait_for_confirmation: bool,
+    },
 
     #[privileged(reason = "Peer permission grants are security authority")]
     SetPeerRelationship {
@@ -116,5 +119,14 @@ pub enum AuthResponse {
     PeerGrants {
         effective: PeerGrants,
         relationships: std::collections::BTreeMap<RelationshipKey, PeerGrants>,
+    },
+}
+/// Local Auth events. These do not grant trust or carry invitation secrets.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub enum AuthBroadcast {
+    /// An authenticated first contact redeemed this invitation and awaits confirmation.
+    PairingCandidateAdded {
+        invitation: [u8; 32],
+        peer: super::MachineIssuerId,
     },
 }

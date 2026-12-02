@@ -15,9 +15,11 @@ pub(crate) use jwt::issuer_from_jwt;
 pub(crate) use pairing::AUTH_ALPN;
 pub(crate) use pairing::PairingCoordinator;
 
+pub use domain::AuthBroadcastProjection;
 pub use domain::{AuthBootOptions, AuthSudoService};
 pub use handle::ConstructionResult;
 pub use jwt::Jwt;
+pub use messages::AuthBroadcast;
 pub use pairing::{AuthFirstContactHandler, PairingInvitation, PairingOwner};
 pub use peer::{PeerEndpoint, PeerRecord, PeerTrustState};
 pub use types::{

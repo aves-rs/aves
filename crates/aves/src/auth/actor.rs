@@ -242,9 +242,14 @@ impl Actor {
 
     #[cfg(not(test))]
     async fn issue_or_verify_inner(&mut self, payload: AuthRequestPayload) -> Result<ActorResponse, AvesAuthError> {
-        if let AuthRequestPayload::FirstContact { invitation } = payload {
+        if let AuthRequestPayload::FirstContact {
+            invitation,
+            wait_for_confirmation,
+        } = payload
+        {
             return Ok(ActorResponse::FirstContacted {
-                peer: PairingCoordinator::outbound_first_contact(&self.pairing, &invitation).await?,
+                peer: PairingCoordinator::outbound_first_contact(&self.pairing, &invitation, wait_for_confirmation)
+                    .await?,
             });
         }
         self.issue_or_verify_sync(payload)

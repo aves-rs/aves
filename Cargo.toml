@@ -70,12 +70,14 @@ keyring = { version = "=4.2.0", features = ["v1"] }
 keyring-core = { version = "=1.1.0" }
 lettre = { version = "=0.11.24", default-features = false, features = [
   "tokio1",
-  "tokio1-native-tls",
+  "tokio1-rustls-tls",
+  "rustls",
+  "ring",
+  "webpki-roots",
   "smtp-transport",
   "builder",
 ] }
 mail-parser = { version = "=1.0.2" }
-native-tls = { version = "=0.2.18" }
 num-integer = { version = "=0.1.47" }
 oxc = { version = "=0.160.0", features = [
   "codegen",
@@ -98,6 +100,7 @@ rspc = { version = "=0.4.1", features = [
   "typescript",
 ] } # when this goes up, seee specta and specta-typescript
 rspc-axum = { version = "=0.3.0" }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rust_decimal = { version = "=1.43.0" }
 schemars = { version = "=1.2.3" }
 semver = { version = "=1.0.28" }
@@ -119,7 +122,7 @@ teloxide-core = { version = "=0.13.0", default-features = false, features = [
 tempfile = { version = "=3.27.0" }
 thiserror = { version = "=2.0.21" }
 tokio = { version = "=1.54.1", features = ["full"] }
-tokio-native-tls = { version = "=0.3.1" }
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["ring"] }
 tokio-stream = { version = "=0.1.19" }
 tokio-util = { version = "=0.7.20" }
 toml = { version = "=1.2.3" }
@@ -134,6 +137,7 @@ url = { version = "=2.5.9" }
 uuid = { version = "=1.29.3", features = ["serde", "v4"] }
 wasmtime = { version = "=51.0.0" }
 wasmtime-wasi = { version = "=51.0.0", features = ["p1"] }
+webpki-roots = { version = "=1.0.12" }
 yaml_serde = { version = "=0.10.7" }
 zbus-secret-service-keyring-store = { version = "=1.0.1" }
 zeroize = { version = "=1.9.2", features = ["derive"] }

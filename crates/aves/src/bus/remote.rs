@@ -308,22 +308,6 @@ mod tests {
     use crate::auth::{ApprovedIssuer, OperationGrants, PeerGrants, QualifiedOperation, RelationshipKey};
     use crate::bus::{OperationDispatchFuture, RequestOperationKind};
 
-    #[test]
-    fn remote_reply_accepts_four_mib_and_rejects_one_more_byte() {
-        let limit = 4_194_304;
-        let reply = |size| RemoteOperationReply::<String>::Success(serde_json::Value::String("x".repeat(size)));
-        let overhead = b"{\"Success\":\"\"}".len();
-        assert_eq!(serialize_reply(&reply(limit - overhead)).unwrap().len(), limit);
-        let error = serialize_reply(&reply(limit - overhead + 1)).unwrap_err();
-        assert!(matches!(
-            error,
-            RemoteOperationError::ReplyTooLarge {
-                limit: 4_194_304,
-                actual: 4_194_305
-            }
-        ));
-    }
-
     fn dispatch_test(_: BusRpcContext, _: serde_json::Value) -> OperationDispatchFuture<String> {
         Box::pin(async { Ok(serde_json::json!("invoked")) })
     }

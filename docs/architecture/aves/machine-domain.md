@@ -30,7 +30,7 @@ The runtime prepares `IrohSubstrate` with Auth's machine key and supplies `Machi
 
 Flow and Coordination hold late-bound `ServiceReader`s: construction order between these consumers and Machine is not a dependency. At `StartRuntime`, Flow records whether the service is published and can run without peer sync. Its current default workspace still requires `MachinePeerServices` as a construction input, even without the Machine domain. Coordination resolves the reader at `StartServer` and panics if the service is absent. Config must be constructed before Machine registers its section.
 
-The Bus handler is in `bus/remote.rs`: its request and response handler limits are 1 MiB, while serialized operations and replies are limited to 512 KiB. Machine's `call_remote_operation_with` refreshes the peer audience and obtains a peer JWT before calling the Bus transport; there is no runtime `call_remote_operation` helper. See [Iroh Peer Runtime](iroh-peer-runtime.md) for trust and lifecycle details.
+The Bus transport in `bus/remote.rs` caps serialized requests and replies at 4 MiB. Machine's `call_remote_operation_with` refreshes the peer audience and obtains a peer JWT before calling the Bus transport; there is no runtime `call_remote_operation` helper. See [Iroh Peer Runtime](iroh-peer-runtime.md) for trust and lifecycle details.
 
 ## Inventory
 

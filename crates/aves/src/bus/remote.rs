@@ -22,9 +22,7 @@ use super::operations::{DomainPublication, RequestOperationDescriptor};
 /// ALPN negotiated by generated public Bus operations.
 pub(crate) const BUS_ALPN: &[u8] = b"aves_app/bus";
 
-const MAX_OPERATION_BYTES: usize = 512 * 1024;
-const MAX_REQUEST_SIZE: usize = 1024 * 1024;
-const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
+const MAX_OPERATION_BYTES: usize = 6 * 1024 * 1024;
 
 type RequestFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Box<dyn StdError + Send + Sync>>> + Send>>;
 type RequestHandler = dyn Fn(iroh::PublicKey, Vec<u8>) -> RequestFuture + Send + Sync;
@@ -56,13 +54,13 @@ impl ProtocolHandler for IrohProtocolHandler {
                 Err(source) => return Err(AcceptError::from_err(source)),
             };
             let request = recv
-                .read_to_end(MAX_REQUEST_SIZE)
+                .read_to_end(MAX_OPERATION_BYTES)
                 .await
                 .map_err(AcceptError::from_err)?;
             let response = (self.request_handler)(remote_node_id, request)
                 .await
                 .map_err(AcceptError::from_boxed)?;
-            if response.len() > MAX_RESPONSE_SIZE {
+            if response.len() > MAX_OPERATION_BYTES {
                 return Err(AcceptError::from_err(IoError::new(
                     ErrorKind::InvalidData,
                     "iroh Bus response exceeds the configured limit",
@@ -309,6 +307,22 @@ mod tests {
     use super::*;
     use crate::auth::{ApprovedIssuer, OperationGrants, PeerGrants, QualifiedOperation, RelationshipKey};
     use crate::bus::{OperationDispatchFuture, RequestOperationKind};
+
+    #[test]
+    fn remote_reply_accepts_four_mib_and_rejects_one_more_byte() {
+        let limit = 4_194_304;
+        let reply = |size| RemoteOperationReply::<String>::Success(serde_json::Value::String("x".repeat(size)));
+        let overhead = b"{\"Success\":\"\"}".len();
+        assert_eq!(serialize_reply(&reply(limit - overhead)).unwrap().len(), limit);
+        let error = serialize_reply(&reply(limit - overhead + 1)).unwrap_err();
+        assert!(matches!(
+            error,
+            RemoteOperationError::ReplyTooLarge {
+                limit: 4_194_304,
+                actual: 4_194_305
+            }
+        ));
+    }
 
     fn dispatch_test(_: BusRpcContext, _: serde_json::Value) -> OperationDispatchFuture<String> {
         Box::pin(async { Ok(serde_json::json!("invoked")) })

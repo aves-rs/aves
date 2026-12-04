@@ -30,6 +30,11 @@ pub struct PairingInvitation {
 }
 
 impl PairingInvitation {
+    /// Correlates local events with this invitation without exposing its secret.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        Sha256::digest(self.secret).into()
+    }
+
     pub(crate) fn secret(&self) -> &[u8; INVITATION_SECRET_BYTES] {
         &self.secret
     }
@@ -139,6 +144,8 @@ struct FirstContactMetadata {
     endpoint: EndpointAddr,
     audience: uuid::Uuid,
     refresh: bool,
+    #[serde(default)]
+    wait_for_confirmation: bool,
 }
 
 /// The authenticated identity and endpoint observed during first contact.
@@ -335,6 +342,7 @@ impl PairingCoordinator {
             endpoint: self.local_endpoint()?,
             audience: self.local_audience(),
             refresh: true,
+            wait_for_confirmation: !metadata.refresh && metadata.wait_for_confirmation,
         })
     }
 
@@ -433,6 +441,7 @@ impl PairingCoordinator {
     fn first_contact_metadata(
         &self,
         invitation: &PairingInvitation,
+        wait_for_confirmation: bool,
     ) -> Result<(Endpoint, FirstContactMetadata), AvesAuthError> {
         Ok((
             self.endpoint
@@ -446,6 +455,7 @@ impl PairingCoordinator {
                 endpoint: self.local_endpoint()?,
                 audience: self.local_audience(),
                 refresh: false,
+                wait_for_confirmation,
             },
         ))
     }
@@ -469,11 +479,12 @@ impl PairingCoordinator {
     pub async fn outbound_first_contact(
         owner: &PairingOwner,
         invitation: &PairingInvitation,
+        wait_for_confirmation: bool,
     ) -> Result<MachineIssuerId, AvesAuthError> {
         let (endpoint, local) = owner
             .lock()
             .expect("Auth pairing coordinator lock poisoned")
-            .first_contact_metadata(invitation)?;
+            .first_contact_metadata(invitation, wait_for_confirmation)?;
         let connection = endpoint
             .connect(invitation.machine_id.public_key(), AUTH_ALPN)
             .await
@@ -486,7 +497,19 @@ impl PairingCoordinator {
                 cause: "pairing invitation target does not match authenticated remote identity".to_owned(),
             });
         }
-        let remote = Self::outbound_exchange(connection, &local, AvesAuthError::Internal).await?;
+        let remote = tokio::time::timeout(
+            std::time::Duration::from_secs(130),
+            Self::outbound_exchange(connection, &local, AvesAuthError::Internal),
+        )
+        .await
+        .map_err(|_| AvesAuthError::PairingRejected {
+            cause: "desktop confirmation timed out; scan a fresh invitation".to_owned(),
+        })??;
+        if wait_for_confirmation && !remote.wait_for_confirmation {
+            return Err(AvesAuthError::PairingRejected {
+                cause: "the desktop does not support waiting for confirmation".to_owned(),
+            });
+        }
         owner
             .lock()
             .expect("Auth pairing coordinator lock poisoned")
@@ -584,6 +607,7 @@ impl PairingCoordinator {
                     endpoint: coordinator.local_endpoint()?,
                     audience: coordinator.local_audience(),
                     refresh: true,
+                    wait_for_confirmation: false,
                 },
             )
         };
@@ -691,11 +715,20 @@ pub type PairingOwner = Arc<Mutex<PairingCoordinator>>;
 #[derive(Clone)]
 pub struct AuthFirstContactHandler {
     pairing: PairingOwner,
+    broadcast: Option<Arc<dyn Fn(super::AuthBroadcast) + Send + Sync>>,
 }
 
 impl AuthFirstContactHandler {
     pub fn new(pairing: PairingOwner) -> Self {
-        Self { pairing }
+        Self {
+            pairing,
+            broadcast: None,
+        }
+    }
+
+    pub(super) fn with_broadcasts(mut self, broadcast: impl Fn(super::AuthBroadcast) + Send + Sync + 'static) -> Self {
+        self.broadcast = Some(Arc::new(broadcast));
+        self
     }
 }
 
@@ -714,17 +747,57 @@ impl ProtocolHandler for AuthFirstContactHandler {
             .await
             .map_err(AcceptError::from_err)?;
         let metadata: FirstContactMetadata = serde_json::from_slice(&payload).map_err(AcceptError::from_err)?;
-        let response = self
-            .pairing
-            .lock()
-            .expect("Auth pairing coordinator lock poisoned")
-            .receive_first_contact(remote_id, metadata)
-            .map_err(AcceptError::from_err)?;
+        let invitation = if metadata.refresh {
+            None
+        } else {
+            metadata
+                .secret
+                .as_ref()
+                .map(|secret| Sha256::digest(secret).into())
+        };
+        let (response, registry) = {
+            let mut pairing = self
+                .pairing
+                .lock()
+                .expect("Auth pairing coordinator lock poisoned");
+            let response = pairing
+                .receive_first_contact(remote_id, metadata)
+                .map_err(AcceptError::from_err)?;
+            (response, pairing.admission_registry.clone())
+        };
+        // Notify even if the reply fails: Auth already consumed the code and recorded the candidate.
+        if let (Some(invitation), Some(broadcast)) = (invitation, &self.broadcast) {
+            broadcast(super::AuthBroadcast::PairingCandidateAdded {
+                invitation,
+                peer: remote_id.into(),
+            });
+        }
+        if response.wait_for_confirmation {
+            let peer = MachineIssuerId::from(remote_id);
+            let wait = async {
+                let mut changes = registry.subscribe_generation();
+                while registry.effective_grants(&peer) != Some(PeerGrants::full()) {
+                    changes.changed().await?;
+                }
+                Ok::<(), tokio::sync::watch::error::RecvError>(())
+            };
+            tokio::select! {
+                result = tokio::time::timeout(std::time::Duration::from_secs(120), wait) => {
+                    result.map_err(AcceptError::from_err)?.map_err(AcceptError::from_err)?;
+                }
+                _ = connection.closed() => return Ok(()),
+            }
+        }
         let response = serde_json::to_vec(&response).map_err(AcceptError::from_err)?;
         send.write_all(&response)
             .await
             .map_err(AcceptError::from_err)?;
         send.finish().map_err(AcceptError::from_err)?;
+        // Finishing only queues the reply. Keep the connection alive until delivery.
+        tokio::time::timeout(std::time::Duration::from_secs(5), send.stopped())
+            .await
+            .map_err(AcceptError::from_err)?
+            .map_err(AcceptError::from_err)?;
         Ok(())
     }
 }
@@ -835,6 +908,7 @@ mod tests {
                     endpoint: EndpointAddr::new(remote.public_key()),
                     audience: uuid::Uuid::new_v4(),
                     refresh: false,
+                    wait_for_confirmation: false,
                 },
             )
             .expect_err("an authenticated identity mismatch must be rejected");

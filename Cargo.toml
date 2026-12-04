@@ -24,10 +24,10 @@ aves-corv = { path = "crates/corv" }
 aves-kea = { path = "crates/kea" }
 
 [workspace.dependencies]
-agent-client-protocol = { version = "=5.5.1" }
+agent-client-protocol = { version = "=5.6.1" }
 android-native-keyring-store = { version = "=2.0.0" }
 apple-native-keyring-store = { version = "=1.0.3", features = ["protected"] }
-arc-malachitebft-app-channel = { version = "=0.8.2" }
+arc-malachitebft-app-channel = { version = "=0.8.2" } # > 0.9.0 brings in super old js-sys dependency vai an old wasm-bindgen dependency
 arc-malachitebft-codec = { version = "=0.8.2" }
 arc-malachitebft-config = { version = "=0.8.2" }
 arc-malachitebft-core-consensus = { version = "=0.8.2" }
@@ -55,12 +55,12 @@ bytes = { version = "=1.12.2", default-features = false }
 cbc = { version = "=0.2.1" }
 chacha20poly1305 = { version = "=0.11.0" }
 chrono = { version = "=0.4.45", features = ["serde"] }
-croner = { version = "=5.0.0" }
+croner = { version = "=5.0.1" }
 ed25519-dalek = { version = "=3.0.0" }
 futures-util = { version = "=0.3.34" }
 gethostname = { version = "=1.1.0" }
 getrandom = { version = "=0.4.3" }
-hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
 iroh = { version = "=1.4.1" }
 iroh-blobs = { version = "=0.103.1", default-features = false, features = ["fs-store"] } # required by iroh-docs
 iroh-docs = { version = "=0.101.0", default-features = false, features = ["fs-store"] }
@@ -70,14 +70,16 @@ keyring = { version = "=4.2.0", features = ["v1"] }
 keyring-core = { version = "=1.1.0" }
 lettre = { version = "=0.11.24", default-features = false, features = [
   "tokio1",
-  "tokio1-native-tls",
+  "tokio1-rustls-tls",
+  "rustls",
+  "ring",
+  "webpki-roots",
   "smtp-transport",
   "builder",
 ] }
-mail-parser = { version = "=1.0.2" }
-native-tls = { version = "=0.2.18" }
+mail-parser = { version = "=1.0.3" }
 num-integer = { version = "=0.1.47" }
-oxc = { version = "=0.160.0", features = [
+oxc = { version = "=0.161.0", features = [
   "codegen",
   "semantic",
   "transformer",
@@ -88,7 +90,7 @@ quota-core = { git = "https://github.com/cortexkit/insula", tag = "v0.4.5" }
 quote = { version = "=1.0.47" }
 ractor = { version = "=0.15.10", features = ["async-trait"] } # exact version required by malachite
 rand = { version = "=0.10.4" }
-rmcp = { version = "=3.11.0", features = [
+rmcp = { version = "=3.12.0", features = [
   "macros",
   "server",
   "transport-io",
@@ -98,13 +100,14 @@ rspc = { version = "=0.4.1", features = [
   "typescript",
 ] } # when this goes up, seee specta and specta-typescript
 rspc-axum = { version = "=0.3.0" }
+rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
 rust_decimal = { version = "=1.43.0" }
 schemars = { version = "=1.2.3" }
 semver = { version = "=1.0.28" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde-big-array = { version = "=0.5.1" }
 serde_json = { version = "=1.0.154" }
-sha2 = { version = "=0.11.1" }
+sha2 = { version = "=0.11.3" }
 slack-morphism = { version = "=2.34.0", default-features = false, features = [
   "hyper",
 ] }
@@ -119,21 +122,22 @@ teloxide-core = { version = "=0.13.0", default-features = false, features = [
 tempfile = { version = "=3.27.0" }
 thiserror = { version = "=2.0.21" }
 tokio = { version = "=1.54.1", features = ["full"] }
-tokio-native-tls = { version = "=0.3.1" }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 tokio-stream = { version = "=0.1.19" }
 tokio-util = { version = "=0.7.20" }
 toml = { version = "=1.2.3" }
 tower = { version = "=0.5.3" }
 tracing = { version = "=0.1.44" }
-turbovault-core = { version = "=4.1.0" }
-turbovault-parser = { version = "=4.1.0" }
-turbovault-tools = { version = "=4.1.0" }
-turbovault-vault = { version = "=4.1.0" }
+turbovault-core = { version = "=4.2.0" }
+turbovault-parser = { version = "=4.2.0" }
+turbovault-tools = { version = "=4.2.0" }
+turbovault-vault = { version = "=4.2.0" }
 turso = { version = "=0.8.4", default-features = false }
 url = { version = "=2.5.9" }
 uuid = { version = "=1.29.3", features = ["serde", "v4"] }
 wasmtime = { version = "=51.0.0" }
 wasmtime-wasi = { version = "=51.0.0", features = ["p1"] }
+webpki-roots = { version = "=1.0.12" }
 yaml_serde = { version = "=0.10.7" }
 zbus-secret-service-keyring-store = { version = "=1.0.1" }
 zeroize = { version = "=1.9.2", features = ["derive"] }

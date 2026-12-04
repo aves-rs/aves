@@ -5,9 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use agent_client_protocol::v1::schema::McpServer;
+use agent_client_protocol::v1::schema::{McpServer, ToolCall, ToolCallUpdate};
 use serde::Serialize;
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::super::error::DiscussError;
 use super::super::launch_types::{SessionCliLogin, SessionLaunchConfig};
@@ -15,11 +16,14 @@ use super::super::library::{
     AgentId, AgentRole, AgentSelectionView, AssetLibrary, CustomAgentDefinition, CustomSkillDefinition,
     SkillDefinition, SkillId, TeamDefinition,
 };
+use super::super::types::DiscussUtilityPayload;
 use super::claude::{apply_policy, policy_capabilities};
 use super::files::{RenderedFile, write_rendered_files};
+use super::subagents::SubagentObservation;
 use super::{
-    AgentPolicyEmission, ConfigSettings, ConnectionStrategy, DiscussAgentPlugin, ManagedConfig, PrimaryAgentSelection,
-    json_object, markdown_metadata, render_skill_contents, render_skill_file, resolve_agent, resolve_skill,
+    AgentPolicyEmission, ConfigSettings, ConnectionStrategy, DiscussAgentPlugin, ManagedConfig, PluginCaptureState,
+    PrimaryAgentSelection, json_object, markdown_metadata, render_skill_contents, render_skill_file, resolve_agent,
+    resolve_skill,
 };
 
 pub(super) const ANTIGRAVITY_PLUGIN_NAME: &str = "antigravity-acp";
@@ -45,6 +49,63 @@ struct AgentFrontmatter<'a> {
 }
 
 impl DiscussAgentPlugin for AntigravityPlugin {
+    fn capture_tool_call(&self, call: &ToolCall, state: &mut PluginCaptureState) -> Option<DiscussUtilityPayload> {
+        self.capture_tool_call_update(&call.clone().into(), state)
+    }
+
+    fn capture_tool_call_update(
+        &self,
+        update: &ToolCallUpdate,
+        state: &mut PluginCaptureState,
+    ) -> Option<DiscussUtilityPayload> {
+        // `agy acp` forwards a child's steps on the parent stream as `<child conversation>:<call>`.
+        if let Some((child, _)) = update.tool_call_id.0.split_once(':')
+            && Uuid::parse_str(child).is_ok()
+        {
+            let tracker = state.subagents();
+            if tracker.reports_lifecycle() {
+                return None;
+            }
+            let capture = tracker
+                .capture_for_child(child)
+                .unwrap_or_else(|| child.to_string());
+            tracker.observe(SubagentObservation {
+                capture_id: &capture,
+                child_session_id: Some(child),
+                agent_name: None,
+                description: None,
+                state: None,
+            });
+            return tracker.next();
+        }
+        if update.fields.title.as_deref() != Some("Run invoke_subagent") {
+            return None;
+        }
+        let args = update.fields.raw_input.as_ref()?;
+        let kind = args.get("TypeName")?.as_str()?;
+        let tracker = state.subagents();
+        if tracker.reports_lifecycle() {
+            return None;
+        }
+        tracker.observe(SubagentObservation {
+            capture_id: &update.tool_call_id.0,
+            child_session_id: None,
+            agent_name: args
+                .get("Role")
+                .and_then(Value::as_str)
+                .filter(|role| !role.is_empty())
+                .or(Some(kind)),
+            description: args.get("Prompt").and_then(Value::as_str),
+            // The tool only reports dispatch, not the child's lifecycle.
+            state: None,
+        });
+        tracker.next()
+    }
+
+    fn supports_child_session_load(&self) -> bool {
+        true
+    }
+
     fn policy_capabilities(&self) -> super::super::policy::ProviderPolicyCapabilities {
         policy_capabilities(ANTIGRAVITY_PLUGIN_NAME, false, &["off", "auto", "eager", "sandbox"])
     }
@@ -358,6 +419,66 @@ mod tests {
     use super::*;
     use agent_client_protocol::v1::schema::{McpServerHttp, McpServerStdio};
     use tempfile::tempdir;
+
+    #[test]
+    fn invoke_subagent_identifies_the_delegation_without_claiming_child_completion() {
+        use super::super::super::types::DiscussSubagentSurfaceState;
+
+        let call = |status| -> ToolCall {
+            serde_json::from_value(serde_json::json!({
+                "toolCallId": "call-1", "title": "Run invoke_subagent", "kind": "other", "status": status,
+                "rawInput": { "Role": "Workspace Reader", "TypeName": "research", "Prompt": "Read Cargo.toml" }
+            }))
+            .unwrap()
+        };
+        let mut state = PluginCaptureState::for_plugin(&PLUGIN);
+        let Some(DiscussUtilityPayload::Subagent { subagent }) =
+            PLUGIN.capture_tool_call(&call("in_progress"), &mut state)
+        else {
+            panic!("expected a subagent record");
+        };
+        assert_eq!(subagent.capture_id, "call-1");
+        assert_eq!(subagent.agent_name, "Workspace Reader");
+        assert_eq!(subagent.child_session_id, None);
+        assert_eq!(subagent.surface_state, DiscussSubagentSurfaceState::Loading);
+        assert!(
+            PLUGIN
+                .capture_tool_call(&call("completed"), &mut state)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn forwarded_child_step_binds_the_child_session_to_its_delegation() {
+        let call = |id: &str, title: &str| -> ToolCall {
+            serde_json::from_value(serde_json::json!({
+                "toolCallId": id, "title": title, "kind": "other", "status": "in_progress",
+                "rawInput": { "Role": "Reader", "TypeName": "research", "Prompt": "Read Cargo.toml" }
+            }))
+            .unwrap()
+        };
+        let first = "9914883d-9fc4-4def-b22d-5c4fd1a532af";
+        let second = "62655262-532b-455d-902e-dd0b48a5e528";
+        let step = |child: &str| call(&[child, ":call-9"].concat(), "echo probe");
+        let mut state = PluginCaptureState::for_plugin(&PLUGIN);
+        PLUGIN.capture_tool_call(&call("call-1", "Run invoke_subagent"), &mut state);
+        let Some(DiscussUtilityPayload::Subagent { subagent }) = PLUGIN.capture_tool_call(&step(first), &mut state)
+        else {
+            panic!("expected the delegation to gain its child session");
+        };
+        assert_eq!(subagent.capture_id, "call-1");
+        assert_eq!(subagent.child_session_id.as_deref(), Some(first));
+        assert!(PLUGIN.capture_tool_call(&step(first), &mut state).is_none());
+
+        PLUGIN.capture_tool_call(&call("call-2", "Run invoke_subagent"), &mut state);
+        PLUGIN.capture_tool_call(&call("call-3", "Run invoke_subagent"), &mut state);
+        let Some(DiscussUtilityPayload::Subagent { subagent }) = PLUGIN.capture_tool_call(&step(second), &mut state)
+        else {
+            panic!("expected an ambiguous child to be tracked on its own");
+        };
+        assert_eq!(subagent.capture_id, second);
+        assert_eq!(subagent.child_session_id.as_deref(), Some(second));
+    }
 
     #[test]
     fn native_policy_is_rendered() {

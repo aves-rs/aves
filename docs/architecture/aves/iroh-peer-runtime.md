@@ -37,7 +37,7 @@ Outbound remote calls use `machine::call_remote_operation_with`, which refreshes
 
 ## Bus and native protocols
 
-`bus/remote.rs` owns the Bus ALPN and `IrohProtocolHandler`. Its JSON request contains `qualified_operation`, `input` and `jwt`; generated public operation descriptors select dispatch, without privileged operations. The handler caps requests and responses at 1 MiB; the operation layer caps serialized requests and replies at 512 KiB. The client verifies the remote endpoint identity and uses a native bidirectional stream.
+`bus/remote.rs` owns the Bus ALPN and `IrohProtocolHandler`. Its JSON request contains `qualified_operation`, `input` and `jwt`; generated public operation descriptors select dispatch, without privileged operations. The client and handler cap each serialized request and reply at 4 MiB, including its protocol envelope. The client verifies the remote endpoint identity and uses a native bidirectional stream.
 
 `MachinePeerServices` exposes the shared blob store and replaceable native docs, endpoint and gossip handles. Higher-level applications can use this public carrier to join the peer network. The blob-serving handler itself has no admission check; Machine's content fetch separately restricts its chosen remote issuer to those admitted by Auth. See [Machine Domain](machine-domain.md) for content and encryption limits.
 

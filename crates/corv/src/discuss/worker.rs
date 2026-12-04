@@ -1499,6 +1499,17 @@ async fn attach_inspector(
         return Ok(Vec::new());
     }
     ensure_agents_workspace_dir(agents_workspace).await;
+    let mut child = WorkerSession::attach(
+        session.connection().clone(),
+        NewSessionResponse::new(child_session_id.clone()),
+        CallbackRouteTarget::Chat {
+            discuss_session_id: viewer_session_id,
+        },
+        callback_router.clone(),
+        callback_routes.clone(),
+        Some(callback_tx.clone()),
+        Some(session.session_id().clone()),
+    )?;
     let load_response = session
         .connection()
         .send_request(load_session_request(
@@ -1511,17 +1522,6 @@ async fn attach_inspector(
     let child_options = agent_plugin
         .initial_config_options(load_response.config_options.clone(), None)
         .unwrap_or_default();
-    let child_response = NewSessionResponse::new(child_session_id.clone()).config_options(load_response.config_options);
-    let mut child = WorkerSession::attach(
-        session.connection().clone(),
-        child_response,
-        CallbackRouteTarget::Chat {
-            discuss_session_id: viewer_session_id,
-        },
-        callback_router.clone(),
-        callback_routes.clone(),
-        Some(callback_tx.clone()),
-    )?;
     let stream_tx = stream_tx.clone();
     let join_handle = spawn(async move {
         let mut buffer = AssistantTurnBuffer::default();

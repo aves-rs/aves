@@ -6,6 +6,7 @@ use uuid::Uuid;
 use crate::bus::{BusRpcContext, EventBus};
 use crate::runtime::{ConstructionFacade, DomainCallbacks, DomainDescriptorFactory, DomainFuture, ServicePublisher};
 
+use super::AuthBroadcast;
 use super::handle::{self, ConstructionResult};
 use super::messages::{
     AuthPrivilegedCreateInvitation, AuthPrivilegedFirstContact, AuthPrivilegedIssueJwt, AuthPrivilegedIssuePeerJwt,
@@ -18,6 +19,9 @@ use super::messages::{
     RevokePeerInput, SetPeerRelationshipInput, SuccessOutput, VerifiedOutput, VerifyJwtInput,
 };
 use super::types::{AvesAuthError, PeerGrants};
+
+/// Opts an application's root broadcast into local Auth events without changing other runtimes.
+pub struct AuthBroadcastProjection<Root>(pub fn(AuthBroadcast) -> Root);
 
 /// Empty lifecycle marker for the built-in Auth domain.
 pub struct AuthDomain;
@@ -92,7 +96,22 @@ where
             let channels = facade.bus_mut().register::<AuthDomain, AuthRequest, Root>();
             let publisher = facade.publisher::<dyn AuthSudoService>();
 
-            let published = construct_auth_domain(&options, publisher).map(|(construction, sudo_requests)| {
+            let project = facade
+                .input::<AuthBroadcastProjection<Root>>()
+                .map(|projection| projection.0);
+            let published = construct_auth_domain(&options, publisher).map(|(mut construction, sudo_requests)| {
+                if let Some(project) = project {
+                    // The bus sender is Send but not Sync; serialize access from Iroh handlers.
+                    let outbound = std::sync::Mutex::new(channels.broadcasts_tx.clone());
+                    construction.first_contact_handler =
+                        construction
+                            .first_contact_handler
+                            .with_broadcasts(move |event| {
+                                if let Ok(outbound) = outbound.lock() {
+                                    let _ = outbound.send(project(event));
+                                }
+                            });
+                }
                 let handler = __Auth_generated_routing::AuthGeneratedHandler::new(
                     channels.requests_rx,
                     construction.actor_sender.clone(),

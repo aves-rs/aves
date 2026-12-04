@@ -732,6 +732,7 @@ pub(super) async fn publish_mcp_status(
 
 struct SessionMessageRouter {
     session_id: SessionId,
+    inspector_parent: Option<SessionId>,
     route_target: CallbackRouteTarget,
     callback_router: Option<Arc<Mutex<CallbackRouter>>>,
     update_tx: mpsc::UnboundedSender<SessionMessage>,
@@ -746,10 +747,22 @@ impl SessionMessageRouter {
     ) -> Self {
         Self {
             session_id,
+            inspector_parent: None,
             route_target,
             callback_router,
             update_tx,
         }
+    }
+
+    fn owns_route(&self, session_id: &SessionId) -> bool {
+        *session_id == self.session_id
+            && self.callback_router.as_ref().is_none_or(|router| {
+                router
+                    .try_lock()
+                    .ok()
+                    .and_then(|router| router.session_target(session_id).cloned())
+                    .is_some_and(|target| target == self.route_target)
+            })
     }
 }
 
@@ -759,6 +772,27 @@ impl HandleDispatchFrom<Agent> for SessionMessageRouter {
         message: Dispatch,
         _cx: RawConnectionTo<Agent>,
     ) -> Result<Handled<Dispatch>, AcpError> {
+        if let Dispatch::Notification(notification) = &message
+            && let Some((parent, child)) =
+                plugins::child_transcript_target(notification.method(), notification.params())
+        {
+            let child_id = SessionId::from(child.to_owned());
+            let parent_id = SessionId::from(parent.to_owned());
+            if self.inspector_parent.as_ref() == Some(&parent_id) && self.owns_route(&child_id) {
+                if let Some(update) = plugins::child_transcript_update(notification.params(), child) {
+                    let notification = UntypedMessage::new(
+                        "session/update",
+                        serde_json::json!({"sessionId": child, "update": update}),
+                    )?;
+                    self.update_tx
+                        .send(SessionMessage::Message(Dispatch::Notification(notification)))
+                        .map_err(|_| AcpError::internal_error())?;
+                }
+                return Ok(Handled::Yes);
+            }
+            // Let the inspector handle it regardless of handler registration order.
+            return Ok(Handled::No { message, retry: false });
+        }
         let session_id: Option<SessionId> = match &message {
             // RPC callbacks keep their responder in the callback router, never in transcript data.
             Dispatch::Request(request, _)
@@ -780,16 +814,9 @@ impl HandleDispatchFrom<Agent> for SessionMessageRouter {
                 .transpose()?,
             Dispatch::Response(_, _) => None,
         };
-        let route_matches = session_id.as_ref().is_some_and(|session_id| {
-            *session_id == self.session_id
-                && self.callback_router.as_ref().is_none_or(|router| {
-                    router
-                        .try_lock()
-                        .ok()
-                        .and_then(|router| router.session_target(session_id).cloned())
-                        .is_some_and(|target| target == self.route_target)
-                })
-        });
+        let route_matches = session_id
+            .as_ref()
+            .is_some_and(|session_id| self.owns_route(session_id));
         if route_matches {
             self.update_tx
                 .send(SessionMessage::Message(message.into_protocol::<V1>()?))
@@ -824,15 +851,18 @@ impl WorkerSession {
         callback_router: Arc<Mutex<CallbackRouter>>,
         callback_routes: Option<Arc<Mutex<CallbackRouteRegistry>>>,
         callback_tx: Option<mpsc::Sender<CallbackEvent>>,
+        inspector_parent: Option<SessionId>,
     ) -> Result<Self, AcpError> {
         let NewSessionResponse { session_id, modes, .. } = response;
         let (update_tx, update_rx) = mpsc::unbounded_channel();
-        let handler_registration = connection.add_dynamic_handler(SessionMessageRouter::new(
+        let mut router = SessionMessageRouter::new(
             session_id.clone(),
             route_target.clone(),
             Some(callback_router.clone()),
             update_tx.clone(),
-        ))?;
+        );
+        router.inspector_parent = inspector_parent;
+        let handler_registration = connection.add_dynamic_handler(router)?;
         if let (Some(routes), Some(callback_tx)) = (&callback_routes, callback_tx) {
             let registered = routes
                 .try_lock()
@@ -1153,6 +1183,7 @@ pub(super) async fn open_configured_session(
                 callback_router,
                 callback_routes,
                 callback_tx,
+                None,
             )?;
             let response = connection
                 .send_request(
@@ -1216,6 +1247,7 @@ pub(super) async fn open_configured_session(
                 callback_router,
                 callback_routes,
                 callback_tx,
+                None,
             )?;
             (session, initial_config_options, initial_config_metadata)
         };

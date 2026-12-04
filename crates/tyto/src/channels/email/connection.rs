@@ -2,11 +2,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_imap::{Client, Session};
-use native_tls::TlsConnector as NativeTlsConnector;
+use rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
-use tokio_native_tls::{TlsConnector, TlsStream};
+use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::messages::ListenerType;
 use crate::types::{EmailConfig, MessagingConfig, MessagingCredentials, MessagingError, MessagingSubscriptionError};
@@ -75,11 +75,17 @@ pub(super) async fn connect(config: &EmailConfig) -> Result<ImapSession, Messagi
         .await
         .map_err(|_| email_timeout("tcp_connect", deadline))?
         .map_err(|error| email_connection(format!("IMAP TCP connect failed: {error}")))?;
-    let connector = TlsConnector::from(
-        NativeTlsConnector::new().map_err(|error| email_connection(format!("TLS connector build failed: {error}")))?,
-    );
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls_config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| email_connection(format!("TLS connector build failed: {error}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(tls_config));
+    let server_name = ServerName::try_from(server.to_owned())
+        .map_err(|error| email_connection(format!("IMAP TLS handshake failed: {error}")))?;
 
-    let tls = timeout(deadline, connector.connect(server, tcp))
+    let tls = timeout(deadline, connector.connect(server_name, tcp))
         .await
         .map_err(|_| email_timeout("tls_handshake", deadline))?
         .map_err(|error| email_connection(format!("IMAP TLS handshake failed: {error}")))?;

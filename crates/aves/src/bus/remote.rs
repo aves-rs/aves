@@ -22,9 +22,7 @@ use super::operations::{DomainPublication, RequestOperationDescriptor};
 /// ALPN negotiated by generated public Bus operations.
 pub(crate) const BUS_ALPN: &[u8] = b"aves_app/bus";
 
-const MAX_OPERATION_BYTES: usize = 512 * 1024;
-const MAX_REQUEST_SIZE: usize = 1024 * 1024;
-const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
+const MAX_OPERATION_BYTES: usize = 6 * 1024 * 1024;
 
 type RequestFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Box<dyn StdError + Send + Sync>>> + Send>>;
 type RequestHandler = dyn Fn(iroh::PublicKey, Vec<u8>) -> RequestFuture + Send + Sync;
@@ -56,13 +54,13 @@ impl ProtocolHandler for IrohProtocolHandler {
                 Err(source) => return Err(AcceptError::from_err(source)),
             };
             let request = recv
-                .read_to_end(MAX_REQUEST_SIZE)
+                .read_to_end(MAX_OPERATION_BYTES)
                 .await
                 .map_err(AcceptError::from_err)?;
             let response = (self.request_handler)(remote_node_id, request)
                 .await
                 .map_err(AcceptError::from_boxed)?;
-            if response.len() > MAX_RESPONSE_SIZE {
+            if response.len() > MAX_OPERATION_BYTES {
                 return Err(AcceptError::from_err(IoError::new(
                     ErrorKind::InvalidData,
                     "iroh Bus response exceeds the configured limit",

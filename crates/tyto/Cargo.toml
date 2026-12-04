@@ -1,6 +1,6 @@
 [package]
 name = "aves-tyto"
-version = "0.34.0"
+version = "0.35.0"
 repository = "https://github.com/aves-rs/aves"
 description = "Specialized messaging domain for the Aves async application runtime"
 authors = { workspace = true }
@@ -24,15 +24,15 @@ crate-type = ["cdylib", "rlib"]
 
 [dev-dependencies]
 # internal
-aves = { path = "../aves", version = "=0.34.0", features = ["test-support"] }
+aves = { path = "../aves", version = "=0.35.0", features = ["test-support"] }
 
 # external
 tempfile = { workspace = true }
 
 [dependencies]
 # internal
-aves = { path = "../aves", version = "=0.34.0" }
-aves-kea = { path = "../kea", version = "=0.34.0" }  # needed for "save to" functionality
+aves = { path = "../aves", version = "=0.35.0" }
+aves-kea = { path = "../kea", version = "=0.35.0" }  # needed for "save to" functionality
 
 # external
 async-imap = { workspace = true }
@@ -40,8 +40,8 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 lettre = { workspace = true }
 mail-parser = { workspace = true }
-native-tls = { workspace = true }
 rspc = { workspace = true }
+rustls = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -50,10 +50,11 @@ specta = { workspace = true }
 teloxide-core = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-native-tls = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
 turso = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
+webpki-roots = { workspace = true }
 zeroize = { workspace = true }

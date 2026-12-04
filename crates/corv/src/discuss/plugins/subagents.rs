@@ -58,6 +58,24 @@ impl SubagentTracker {
         self.known.contains_key(capture_id)
     }
 
+    /// The subagent a child session belongs to: the one already bound to it, else the only one
+    /// still without a child session. Several unbound subagents are ambiguous and match nothing.
+    pub(super) fn capture_for_child(&self, child: &str) -> Option<String> {
+        let bound = self
+            .known
+            .values()
+            .find(|record| record.child_session_id.as_deref() == Some(child));
+        if let Some(record) = bound {
+            return Some(record.capture_id.clone());
+        }
+        let mut unbound = self
+            .known
+            .values()
+            .filter(|record| record.child_session_id.is_none());
+        let record = unbound.next()?;
+        unbound.next().is_none().then(|| record.capture_id.clone())
+    }
+
     /// Merge an observation; queue the updated record when anything visible changed.
     fn merge(&mut self, observation: SubagentObservation<'_>, reopen: bool) {
         if observation.capture_id.is_empty() {

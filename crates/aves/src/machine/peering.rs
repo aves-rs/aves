@@ -6,7 +6,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -158,6 +158,39 @@ pub struct PeerPipe {
 }
 
 impl MachinePeerServices {
+    /// Dials one admitted peer on the gossip transport. The endpoint hook delivers
+    /// the resulting pipe to the existing consumer; the caller owns retry policy.
+    pub async fn redial(&self, peer: &MachineIssuerId) -> Result<(), PeerPipeError> {
+        let controller = self
+            .connectivity
+            .0
+            .controller
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or(PeerPipeError::Cancelled)?;
+        if !self.connectivity.is_enabled()
+            || !controller
+                .registry
+                .allows_protocol(peer, NativeProtocol::Gossip)
+        {
+            return Err(PeerPipeError::Cancelled);
+        }
+        let (endpoint, gossip) = self.transport().await;
+        let gossip = gossip.ok_or(PeerPipeError::Cancelled)?;
+        let connection = endpoint
+            .connect(peer.public_key(), iroh_gossip::net::GOSSIP_ALPN)
+            .await
+            .map_err(|error| PeerPipeError::Stream(Box::new(error)))?;
+        let watcher = track_connection(&controller.registry, &connection, NativeProtocol::Gossip)
+            .ok_or(PeerPipeError::Cancelled)?;
+        if let Err(error) = gossip.handle_connection(connection.clone()).await {
+            connection.close(1u32.into(), b"gossip unavailable");
+            watcher.abort();
+            return Err(PeerPipeError::Stream(Box::new(error)));
+        }
+        Ok(())
+    }
+
     /// Registers the consumer of peer pipes, replacing the previous consumer.
     pub fn register_pipe_consumer(&self, consumer: impl Fn(PeerPipe) + Send + Sync + 'static) {
         let connections = &self.connectivity.0.gossip_connections;
@@ -259,6 +292,7 @@ type PipeConsumer = Arc<dyn Fn(PeerPipe) + Send + Sync>;
 /// Observes Gossip handshakes without extending the lifetime of their connections.
 struct GossipConnections {
     peers: StdMutex<HashMap<iroh::PublicKey, HashMap<usize, WeakConnectionHandle>>>,
+    handshake_sequence: AtomicUsize,
     changes: watch::Sender<()>,
     ready: watch::Sender<Vec<MachineIssuerId>>,
     consumer: StdMutex<Option<PipeConsumer>>,
@@ -277,6 +311,7 @@ impl Default for GossipConnections {
     fn default() -> Self {
         Self {
             peers: StdMutex::new(HashMap::new()),
+            handshake_sequence: AtomicUsize::new(0),
             changes: watch::channel(()).0,
             ready: watch::channel(Vec::new()).0,
             consumer: StdMutex::new(None),
@@ -294,7 +329,7 @@ impl EndpointHooks for GossipConnectionHook {
             return AfterHandshakeOutcome::Accept;
         }
         let peer = connection.remote_id();
-        let id = connection.stable_id();
+        let id = self.0.handshake_sequence.fetch_add(1, Ordering::Relaxed);
         let weak = connection.weak_handle();
         let closed = weak.closed();
         self.0
@@ -440,9 +475,15 @@ async fn run_peer_pipes(connections: Arc<GossipConnections>, registry: AuthAdmis
                 cancel.send_replace(true);
             }
             if local.as_bytes() > peer.as_bytes() {
-                if state.active.is_none()
-                    && state.opening.is_none()
-                    && let Some((id, weak)) = entries.iter().find(|(id, _)| !state.failed.contains(*id))
+                if state.opening.is_none()
+                    && let Some((id, weak)) = entries
+                        .iter()
+                        .filter(|(id, _)| !state.failed.contains(*id))
+                        .max_by_key(|(id, _)| **id)
+                    && state
+                        .active
+                        .as_ref()
+                        .is_none_or(|(active, _, _)| id > active)
                 {
                     let id = *id;
                     state.opening = Some((

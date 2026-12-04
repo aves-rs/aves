@@ -45,6 +45,42 @@ const TOOL_LIMIT: usize = 64;
 /// OpenCode's subagent lifecycle notification, enabled by `opencode/child-session-updates`.
 const CHILD_UPDATE_METHOD: &str = "opencode/session/child_update";
 
+/// Returns the parent and child of a direct child transcript update, not a lifecycle event.
+pub(in crate::discuss) fn child_transcript_target<'a>(method: &str, params: &'a Value) -> Option<(&'a str, &'a str)> {
+    if method.trim_start_matches('_') != CHILD_UPDATE_METHOD || params.get("type")?.as_str()? != "update" {
+        return None;
+    }
+    let parent = params.get("rootSessionId")?.as_str()?;
+    let child = params.get("childSessionId")?.as_str()?;
+    (params.get("parentSessionId")?.as_str()? == parent && child != parent).then_some((parent, child))
+}
+
+/// Restores tool identities shared with the child's directly replayed history.
+pub(in crate::discuss) fn child_transcript_update(params: &Value, child: &str) -> Option<Value> {
+    let mut update = params.get("update")?.as_object()?.clone();
+    if matches!(
+        update.get("sessionUpdate").and_then(Value::as_str),
+        Some("tool_call" | "tool_call_update")
+    ) {
+        if let Some(id) = update.get_mut("toolCallId")
+            && let Some(raw) = id
+                .as_str()
+                .and_then(|id| id.strip_prefix(child)?.strip_prefix(':'))
+        {
+            *id = Value::String(raw.to_owned());
+        }
+        if let Some(child_title) = params.get("title").and_then(Value::as_str)
+            && let Some(title) = update.get_mut("title")
+            && let Some(raw) = title
+                .as_str()
+                .and_then(|title| title.strip_prefix(child_title)?.strip_prefix(": "))
+        {
+            *title = Value::String(raw.to_owned());
+        }
+    }
+    Some(Value::Object(update))
+}
+
 pub static PLUGIN: OpenCodePlugin = OpenCodePlugin;
 
 /// OpenCode Discuss integration.
@@ -1564,6 +1600,35 @@ mod tests {
             };
             assert_eq!(subagent.child_session_id.as_deref(), Some("child"));
             assert_eq!(subagent.agent_name, "Scout");
+        }
+    }
+
+    #[test]
+    fn child_tool_updates_keep_the_identity_used_by_replayed_history() {
+        let params = serde_json::json!({
+            "rootSessionId": "parent", "parentSessionId": "parent", "childSessionId": "child",
+            "type": "update", "title": "Review",
+            "update": {"sessionUpdate": "tool_call_update", "toolCallId": "child:read", "title": "Review: Read", "status": "completed"}
+        });
+        assert_eq!(
+            child_transcript_target(CHILD_UPDATE_METHOD, &params),
+            Some(("parent", "child"))
+        );
+        assert_eq!(
+            child_transcript_update(&params, "child"),
+            Some(serde_json::json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "read", "title": "Read", "status": "completed"
+            }))
+        );
+    }
+
+    #[test]
+    fn lifecycle_and_nested_updates_do_not_route_to_the_child_transcript() {
+        for (parent, kind) in [("root", "status"), ("intermediate", "update")] {
+            let params = serde_json::json!({
+                "rootSessionId": "root", "parentSessionId": parent, "childSessionId": "child", "type": kind,
+            });
+            assert_eq!(child_transcript_target(CHILD_UPDATE_METHOD, &params), None);
         }
     }
 

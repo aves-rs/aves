@@ -10,6 +10,8 @@ mod files;
 mod grok;
 mod launch;
 mod opencode;
+pub(super) use opencode::child_transcript_target;
+pub(super) use opencode::child_transcript_update;
 mod subagents;
 
 use std::{

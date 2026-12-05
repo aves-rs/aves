@@ -8,6 +8,7 @@ mod claude;
 mod codex;
 mod files;
 mod grok;
+pub(super) use grok::{ASK_USER_QUESTION, question_form, question_reply};
 mod launch;
 mod opencode;
 pub(super) use opencode::child_transcript_target;
@@ -71,7 +72,9 @@ impl BillingCategorySemantics {
     }
 }
 
-use antigravity::{ANTIGRAVITY_PLUGIN_NAME, PLUGIN as ANTIGRAVITY_AGENT_PLUGIN};
+use antigravity::{
+    ANTIGRAVITY_PLUGIN_NAME, AntigravityCaptureState, PLUGIN as ANTIGRAVITY_AGENT_PLUGIN, PendingAntigravityChildLookup,
+};
 use claude::{CLAUDE_PLUGIN_NAME, PLUGIN as CLAUDE_AGENT_PLUGIN};
 use codex::{CODEX_PLUGIN_NAME, PLUGIN as CODEX_AGENT_PLUGIN};
 use grok::{GROK_PLUGIN_NAME, PLUGIN as GROK_AGENT_PLUGIN};
@@ -187,10 +190,11 @@ fn json_object(plugin: &str, document: &str) -> Result<Value, DiscussError> {
     Ok(value)
 }
 
-/// Mutable, worker-local capture state. Every provider tracks subagents; OpenCode also keeps its
-/// tool-call correlation state.
+/// Mutable, worker-local capture state. Every provider tracks subagents; OpenCode and Antigravity
+/// keep provider-specific correlation state alongside the tracker.
 pub enum PluginCaptureState {
     OpenCode(OpenCodeCaptureState),
+    Antigravity(AntigravityCaptureState),
     /// Subagents a provider reports through standard updates, tool calls or extension notifications.
     Subagents(SubagentTracker),
 }
@@ -199,14 +203,25 @@ impl PluginCaptureState {
     pub fn for_plugin(plugin: &dyn DiscussAgentPlugin) -> Self {
         if plugin.agent_scope_key() == "plugin.opencode" {
             Self::OpenCode(OpenCodeCaptureState::default())
+        } else if plugin.workspace_label() == ANTIGRAVITY_PLUGIN_NAME {
+            Self::Antigravity(AntigravityCaptureState::default())
         } else {
             Self::Subagents(SubagentTracker::default())
         }
     }
 
+    /// Associates the live parent ACP session id so provider-local capture can resolve child sessions.
+    pub(crate) fn with_acp_session_id(mut self, session_id: String) -> Self {
+        if let Self::Antigravity(state) = &mut self {
+            state.set_acp_session_id(session_id);
+        }
+        self
+    }
+
     fn subagents(&mut self) -> &mut SubagentTracker {
         match self {
             Self::OpenCode(state) => state.subagent_tracker(),
+            Self::Antigravity(state) => state.subagent_tracker(),
             Self::Subagents(tracker) => tracker,
         }
     }
@@ -221,6 +236,14 @@ impl PluginCaptureState {
     /// A subagent change observed by the last capture beyond the one it returned.
     pub(crate) fn next_subagent(&mut self) -> Option<DiscussUtilityPayload> {
         self.subagents().next()
+    }
+
+    /// Returns a deferred Antigravity child-session lookup if the immediate transcript read missed.
+    pub(crate) fn take_pending_child_lookup(&mut self) -> Option<PendingAntigravityChildLookup> {
+        match self {
+            Self::Antigravity(state) => state.take_pending_lookup(),
+            Self::OpenCode(_) | Self::Subagents(_) => None,
+        }
     }
 }
 
@@ -516,6 +539,11 @@ pub trait DiscussAgentPlugin: Sync {
 
     /// Whether this Provider can load a child ACP session by id.
     fn supports_child_session_load(&self) -> bool {
+        false
+    }
+
+    /// Whether child transcripts arrive unsolicited on the root connection.
+    fn streams_child_sessions(&self) -> bool {
         false
     }
 

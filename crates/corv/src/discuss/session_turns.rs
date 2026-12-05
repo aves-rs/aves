@@ -416,7 +416,7 @@ impl Actor {
             return Err(DiscussError::ProviderNotRunning { provider_name });
         }
         let plugin = plugins::for_agent(&provider_name);
-        if !plugin.supports_child_session_load() {
+        if !plugin.supports_child_session_load() && !plugin.streams_child_sessions() {
             return Err(DiscussError::InspectorUnavailable { provider_name });
         }
         let viewer_session_id = DiscussSessionId::new();

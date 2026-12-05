@@ -5,8 +5,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use agent_client_protocol::v1::schema::{
+    CreateElicitationRequest, CreateElicitationResponse, SessionId, ToolCall, ToolCallUpdate,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 use super::super::error::DiscussError;
 use super::super::library::{
@@ -28,6 +32,100 @@ use super::{
 };
 
 pub const GROK_PLUGIN_NAME: &str = "grok-build";
+
+pub(in crate::discuss) const ASK_USER_QUESTION: &str = "_x.ai/ask_user_question";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GrokQuestionRequest {
+    session_id: SessionId,
+    questions: Vec<GrokQuestion>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GrokQuestion {
+    question: String,
+    multi_select: Option<bool>,
+    #[serde(default)]
+    options: Vec<GrokQuestionOption>,
+}
+
+#[derive(Deserialize)]
+struct GrokQuestionOption {
+    label: String,
+    description: Option<String>,
+}
+
+/// Normalize Grok's reverse request into the existing session form.
+pub(in crate::discuss) fn question_form(params: &Value) -> Option<CreateElicitationRequest> {
+    let request: GrokQuestionRequest = serde_json::from_value(params.clone()).ok()?;
+    if request.questions.is_empty() {
+        return None;
+    }
+    let mut properties = Map::new();
+    let mut required = Vec::new();
+    for question in request.questions {
+        let title = question.question;
+        if title.trim().is_empty() || properties.contains_key(&title) {
+            return None;
+        }
+        let mut options = Vec::new();
+        let mut labels = BTreeSet::new();
+        for option in question.options {
+            if option.label.trim().is_empty() || !labels.insert(option.label.clone()) {
+                return None;
+            }
+            let mut choice = json!({"const": option.label, "title": option.label});
+            if let Some(description) = option.description {
+                choice["description"] = Value::String(description);
+            }
+            options.push(choice);
+        }
+        let field = match (options.is_empty(), question.multi_select.unwrap_or_default()) {
+            (true, _) => json!({"type": "string", "title": title, "minLength": 1}),
+            (false, false) => json!({"type": "string", "title": title, "oneOf": options}),
+            (false, true) => json!({"type": "array", "title": title, "minItems": 1,
+                "items": {"type": "string", "anyOf": options}}),
+        };
+        required.push(title.clone());
+        properties.insert(title, field);
+    }
+    serde_json::from_value(json!({
+        "sessionId": request.session_id, "mode": "form", "message": "Questions from the agent",
+        "requestedSchema": {"type": "object", "properties": properties, "required": required}
+    }))
+    .ok()
+}
+
+/// Grok expects a string per question, including comma-separated multiple selections.
+pub(in crate::discuss) fn question_reply(response: CreateElicitationResponse) -> serde_json::Result<Value> {
+    let response = serde_json::to_value(response)?;
+    if response.get("action").and_then(Value::as_str) == Some("accept")
+        && let Some(content) = response.get("content").and_then(Value::as_object)
+    {
+        let answers = content
+            .iter()
+            .map(|(question, value)| {
+                let answer = if let Some(text) = value.as_str() {
+                    Some(text.to_owned())
+                } else {
+                    value
+                        .as_array()?
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                        .map(|items| items.join(", "))
+                }?;
+                Some((question.clone(), answer))
+            })
+            .collect::<Option<BTreeMap<_, _>>>();
+        if let Some(answers) = answers {
+            return Ok(json!({"outcome": "accepted", "answers": answers, "partial_answers": {}}));
+        }
+    }
+    Ok(json!({"outcome": "cancelled"}))
+}
 
 /// Grok's subagent lifecycle on the parent session: `subagent_spawned` (with `subagent_type`,
 /// `description`, `child_session_id`), `subagent_progress` while running, and `subagent_finished`
@@ -81,13 +179,80 @@ fn capture_subagent_notification(params: &Value, tracker: &mut SubagentTracker) 
     else {
         return;
     };
-    tracker.observe(SubagentObservation {
+    tracker.observe_reported(SubagentObservation {
         capture_id,
         child_session_id: update.child_session_id.as_deref(),
         agent_name: update.subagent_type.as_deref(),
         description: update.description.as_deref(),
         state: Some(state),
     });
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum GrokTaskToolOutput<'a> {
+    Text {
+        text: &'a str,
+    },
+    TaskOutput {
+        #[serde(rename = "Result", borrow)]
+        result: GrokTaskResult<'a>,
+    },
+    SubagentCompleted {
+        subagent_id: &'a str,
+        subagent_type: Option<&'a str>,
+    },
+}
+
+#[derive(Deserialize)]
+struct GrokTaskResult<'a> {
+    task_id: &'a str,
+    command: &'a str,
+    status: &'a str,
+}
+
+/// A Grok task UUID identifies a subagent, but does not prove an ACP child session exists.
+fn grok_task_observation(output: &Value) -> Option<SubagentObservation<'_>> {
+    let (id, agent_name, description, state) = match GrokTaskToolOutput::deserialize(output).ok()? {
+        GrokTaskToolOutput::Text { text } => {
+            let mut lines = text.lines();
+            if lines.next()? != "Subagent started in background." {
+                return None;
+            }
+            let id = lines.next()?.strip_prefix("subagent_id: ")?;
+            let description = lines
+                .next()
+                .and_then(|line| line.strip_prefix("description: "));
+            (id, None, description, Some(DiscussSubagentSurfaceState::Live))
+        }
+        GrokTaskToolOutput::TaskOutput { result } => {
+            let (role, description) = result.command.strip_prefix("[subagent:")?.split_once(']')?;
+            let state = match result.status {
+                "completed" => Some(DiscussSubagentSurfaceState::Done),
+                "failed" | "cancelled" => Some(DiscussSubagentSurfaceState::Error),
+                "running" => Some(DiscussSubagentSurfaceState::Live),
+                _ => None,
+            };
+            (result.task_id, Some(role), Some(description.trim()), state)
+        }
+        GrokTaskToolOutput::SubagentCompleted {
+            subagent_id,
+            subagent_type,
+        } => (
+            subagent_id,
+            subagent_type,
+            None,
+            Some(DiscussSubagentSurfaceState::Done),
+        ),
+    };
+    Uuid::parse_str(id).ok()?;
+    Some(SubagentObservation {
+        capture_id: id,
+        child_session_id: None,
+        agent_name,
+        description,
+        state,
+    })
 }
 
 const AGENTS_DIRECTORY: &str = ".grok/agents";
@@ -134,6 +299,10 @@ struct GrokConfigField {
 }
 
 impl DiscussAgentPlugin for GrokPlugin {
+    fn supports_child_session_load(&self) -> bool {
+        true
+    }
+
     fn policy_capabilities(&self) -> super::super::policy::ProviderPolicyCapabilities {
         let mut capabilities = policy_capabilities(GROK_PLUGIN_NAME, true, &[]);
         if let Some(properties) = capabilities
@@ -206,7 +375,10 @@ impl DiscussAgentPlugin for GrokPlugin {
 
     fn capture_usage_evidence(&self, event: &UsageCaptureEvent<'_>) -> Option<DiscussUsageEvidence> {
         if let UsageCaptureEvent::Notification { method, params } = event
-            && *method == "x.ai/session/prompt_complete"
+            && matches!(
+                *method,
+                "_x.ai/session/prompt_complete" | "x.ai/session/prompt_complete"
+            )
         {
             let complete: GrokPromptComplete = serde_json::from_value((*params).clone()).ok()?;
             let Some(usage) = complete.usage.as_ref() else {
@@ -250,11 +422,29 @@ impl DiscussAgentPlugin for GrokPlugin {
         ConnectionStrategy::Isolated
     }
 
-    // Grok Build announces subagents through its ungated `x.ai/session_notification` extension
-    // (xai-org/grok-build `extensions/notification.rs`), not through ACP `session/update`.
-    // No child-session load guarantee is verified, so child sessions are not loaded.
     fn agent_scope_key(&self) -> &'static str {
         "plugin.grok-build"
+    }
+
+    fn capture_tool_call(&self, call: &ToolCall, state: &mut PluginCaptureState) -> Option<DiscussUtilityPayload> {
+        self.capture_tool_call_update(&call.clone().into(), state)
+    }
+
+    fn capture_tool_call_update(
+        &self,
+        update: &ToolCallUpdate,
+        state: &mut PluginCaptureState,
+    ) -> Option<DiscussUtilityPayload> {
+        let tracker = state.subagents();
+        if let Some(observation) = update
+            .fields
+            .raw_output
+            .as_ref()
+            .and_then(grok_task_observation)
+        {
+            tracker.observe(observation);
+        }
+        tracker.next()
     }
 
     fn capture_extension_notification(
@@ -266,7 +456,10 @@ impl DiscussAgentPlugin for GrokPlugin {
         let PluginCaptureState::Subagents(tracker) = state else {
             return None;
         };
-        if method.trim_start_matches('_') == "x.ai/session_notification" || method == "x.ai/session/update" {
+        if matches!(
+            method.trim_start_matches('_'),
+            "x.ai/session_notification" | "x.ai/session/update"
+        ) {
             capture_subagent_notification(params, tracker);
         }
         tracker.next()
@@ -721,6 +914,134 @@ mod tests {
     use super::*;
 
     #[test]
+    fn foreground_subagent_completion_is_captured_without_a_background_spawn() {
+        let update: ToolCallUpdate = serde_json::from_value(json!({
+            "toolCallId": "foreground-call",
+            "status": "completed",
+            "rawInput": {"variant": "Task", "run_in_background": false},
+            "rawOutput": {
+                "type": "SubagentCompleted",
+                "output": "Subagent probe reached you.",
+                "subagent_id": "01a2431a-cb6e-7873-9a81-3a4982989d7d",
+                "subagent_type": "general-purpose",
+                "resume_from_hint": "01a2431a-cb6e-7873-9a81-3a4982989d7d"
+            }
+        }))
+        .unwrap();
+        let mut state = PluginCaptureState::for_plugin(&PLUGIN);
+        let Some(DiscussUtilityPayload::Subagent { subagent }) = PLUGIN.capture_tool_call_update(&update, &mut state)
+        else {
+            panic!("expected a foreground subagent record");
+        };
+        assert_eq!(subagent.capture_id, "01a2431a-cb6e-7873-9a81-3a4982989d7d");
+        assert_eq!(subagent.agent_name, "general-purpose");
+        assert_eq!(subagent.surface_state, DiscussSubagentSurfaceState::Done);
+        assert_eq!(subagent.child_session_id, None);
+    }
+
+    #[test]
+    fn tool_outputs_track_one_subagent_across_spawn_and_result() {
+        const ID: &str = "01a242f3-2fbb-7132-84a1-369f098f1019";
+        let update = |call_id, output: Value| -> ToolCallUpdate {
+            serde_json::from_value(json!({"toolCallId": call_id, "status": "completed", "rawOutput": output})).unwrap()
+        };
+        let mut state = PluginCaptureState::for_plugin(&PLUGIN);
+        let spawn = update(
+            "spawn",
+            json!({"type": "Text", "text": format!(
+                "Subagent started in background.\nsubagent_id: {ID}\ndescription: ACP subagent probe"
+            )}),
+        );
+        assert!(
+            PLUGIN
+                .capture_extension_notification(
+                    "_x.ai/session/update",
+                    &json!({"update": {"sessionUpdate": "subagent_spawned", "subagent_id": "earlier-child"}}),
+                    &mut state,
+                )
+                .is_some()
+        );
+        let Some(DiscussUtilityPayload::Subagent { subagent }) = PLUGIN.capture_tool_call_update(&spawn, &mut state)
+        else {
+            panic!("expected the spawned subagent");
+        };
+        assert_eq!(subagent.capture_id, ID);
+        assert_eq!(subagent.surface_state, DiscussSubagentSurfaceState::Live);
+        assert_eq!(subagent.child_session_id, None);
+
+        let output = |command| {
+            json!({"type": "TaskOutput", "Result": {
+                "task_id": ID, "command": command, "status": "completed"
+            }})
+        };
+        let shell = update("shell", output("sleep 1"));
+        assert!(
+            PLUGIN
+                .capture_tool_call_update(&shell, &mut state)
+                .is_none()
+        );
+        let result = update("result", output("[subagent:general-purpose] ACP subagent probe"));
+        let Some(DiscussUtilityPayload::Subagent { subagent }) = PLUGIN.capture_tool_call_update(&result, &mut state)
+        else {
+            panic!("expected the completed subagent");
+        };
+        assert_eq!(subagent.capture_id, ID);
+        assert_eq!(subagent.agent_name, "general-purpose");
+        assert_eq!(subagent.surface_state, DiscussSubagentSurfaceState::Done);
+        assert!(
+            PLUGIN
+                .capture_tool_call_update(&result, &mut state)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn grok_questions_use_the_shared_form_and_reply_in_grok_format() {
+        use super::super::super::elicitation::{DiscussElicitationClassification, classify_elicitation_schema};
+
+        let params = json!({
+            "sessionId": "grok-session", "toolCallId": "call-ask",
+            "questions": [
+                {"question": "Which store?", "multiSelect": null,
+                 "options": [{"label": "SQLite", "description": "Local file"}]},
+                {"question": "Which channels?", "multiSelect": true,
+                 "options": [{"label": "Email"}, {"label": "Slack"}]}
+            ]
+        });
+        let form = question_form(&params).expect("Grok request decodes");
+        assert!(matches!(
+            classify_elicitation_schema(&form),
+            DiscussElicitationClassification::RestrictedForm { .. }
+        ));
+        let answer = serde_json::from_value(json!({"action": "accept",
+            "content": {"Which store?": "SQLite", "Which channels?": ["Email", "Slack"]}}))
+        .unwrap();
+        assert_eq!(
+            question_reply(answer).unwrap(),
+            json!({"outcome": "accepted", "partial_answers": {},
+            "answers": {"Which store?": "SQLite", "Which channels?": "Email, Slack"}})
+        );
+        let cancel = serde_json::from_value(json!({"action": "cancel"})).unwrap();
+        assert_eq!(question_reply(cancel).unwrap(), json!({"outcome": "cancelled"}));
+    }
+
+    #[test]
+    fn grok_prompt_completion_maps_to_turn_usage() {
+        let params = serde_json::json!({"modelId": "grok", "usage": {"inputTokens": 42}});
+        for method in ["_x.ai/session/prompt_complete", "x.ai/session/prompt_complete"] {
+            let evidence = PLUGIN
+                .capture_usage_evidence(&UsageCaptureEvent::Notification {
+                    method,
+                    params: &params,
+                })
+                .expect("prompt completion carries turn usage");
+            assert!(matches!(evidence.source, DiscussUsageEvidenceSource::Complete));
+            assert!(evidence.turn_correlatable);
+            assert_eq!(evidence.models.len(), 1);
+        }
+    }
+
+    #[test]
     fn native_policy_is_rendered() {
         use super::super::super::policy::{PolicyEntry, PolicyLevel};
         let library = test_library::library();
@@ -783,7 +1104,7 @@ mod tests {
         let spawned = serde_json::json!({"sessionUpdate": "subagent_spawned", "subagent_id": "c1",
             "child_session_id": "c1", "subagent_type": "explore", "description": "Find auth"});
         assert_eq!(
-            capture("_x.ai/session_notification", spawned),
+            capture("_x.ai/session/update", spawned),
             Some(("explore".to_string(), DiscussSubagentSurfaceState::Live))
         );
         let failed = serde_json::json!({"sessionUpdate": "subagent_finished", "subagent_id": "c1", "status": "failed"});

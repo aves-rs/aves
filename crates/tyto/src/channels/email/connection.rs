@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_imap::{Client, Session};
-use rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName};
+use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -76,7 +76,7 @@ pub(super) async fn connect(config: &EmailConfig) -> Result<ImapSession, Messagi
         .map_err(|_| email_timeout("tcp_connect", deadline))?
         .map_err(|error| email_connection(format!("IMAP TCP connect failed: {error}")))?;
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls_config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let tls_config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|error| email_connection(format!("TLS connector build failed: {error}")))?
         .with_root_certificates(roots)

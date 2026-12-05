@@ -68,7 +68,7 @@ iroh-gossip = { version = "=0.101.0" } # required by iroh-docs
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 keyring = { version = "=4.2.0", features = ["v1"] }
 keyring-core = { version = "=1.1.0" }
-lettre = { version = "=0.11.24", default-features = false, features = [
+lettre = { version = "=0.11.25", default-features = false, features = [
   "tokio1",
   "tokio1-rustls-tls",
   "rustls",
@@ -77,7 +77,7 @@ lettre = { version = "=0.11.24", default-features = false, features = [
   "smtp-transport",
   "builder",
 ] }
-mail-parser = { version = "=1.0.3" }
+mail-parser = { version = "=1.0.4" }
 num-integer = { version = "=0.1.47" }
 oxc = { version = "=0.161.0", features = [
   "codegen",
@@ -86,11 +86,11 @@ oxc = { version = "=0.161.0", features = [
 ] }
 pkcs8 = { version = "=0.11.0", features = ["alloc"] }
 proc-macro2 = { version = "=1.0.107" }
-quota-core = { git = "https://github.com/cortexkit/insula", tag = "v0.4.5" }
+quota-core = { git = "https://github.com/cortexkit/insula", tag = "v0.5.0" }
 quote = { version = "=1.0.47" }
 ractor = { version = "=0.15.10", features = ["async-trait"] } # exact version required by malachite
 rand = { version = "=0.10.4" }
-rmcp = { version = "=3.12.0", features = [
+rmcp = { version = "=3.12.1", features = [
   "macros",
   "server",
   "transport-io",
@@ -100,7 +100,7 @@ rspc = { version = "=0.4.1", features = [
   "typescript",
 ] } # when this goes up, seee specta and specta-typescript
 rspc-axum = { version = "=0.3.0" }
-rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rust_decimal = { version = "=1.43.0" }
 schemars = { version = "=1.2.3" }
 semver = { version = "=1.0.28" }
@@ -135,8 +135,8 @@ turbovault-vault = { version = "=4.2.0" }
 turso = { version = "=0.8.4", default-features = false }
 url = { version = "=2.5.9" }
 uuid = { version = "=1.29.3", features = ["serde", "v4"] }
-wasmtime = { version = "=51.0.0" }
-wasmtime-wasi = { version = "=51.0.0", features = ["p1"] }
+wasmtime = { version = "=51.0.1" }
+wasmtime-wasi = { version = "=51.0.1", features = ["p1"] }
 webpki-roots = { version = "=1.0.12" }
 yaml_serde = { version = "=0.10.7" }
 zbus-secret-service-keyring-store = { version = "=1.0.1" }

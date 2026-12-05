@@ -9,7 +9,8 @@ use agent_client_protocol::v1::schema::{
     AgentCapabilities, CreateElicitationRequest, CreateElicitationResponse, RequestPermissionRequest,
     RequestPermissionResponse, SessionId,
 };
-use agent_client_protocol::{Agent, Responder};
+use agent_client_protocol::{Agent, Error as AcpError, Responder};
+use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
@@ -70,10 +71,30 @@ pub(super) enum CallbackEvent {
     Elicitation {
         request: CreateElicitationRequest,
         acp_session_id: SessionId,
-        responder: Responder<CreateElicitationResponse>,
+        responder: ElicitationResponder,
         target: CallbackRouteTarget,
     },
     ElicitationComplete,
+}
+
+/// Return the form outcome using the wire format of the original reverse request.
+pub(super) enum ElicitationResponder {
+    Standard(Responder<CreateElicitationResponse>),
+    Extension(
+        Responder<Value>,
+        fn(CreateElicitationResponse) -> serde_json::Result<Value>,
+    ),
+}
+
+impl ElicitationResponder {
+    pub(super) fn respond(self, response: CreateElicitationResponse) -> Result<(), AcpError> {
+        match self {
+            Self::Standard(responder) => responder.respond(response),
+            Self::Extension(responder, encode) => {
+                responder.respond(encode(response).map_err(AcpError::into_internal_error)?)
+            }
+        }
+    }
 }
 
 /// Provider-owned elicitation identity used for completion notifications.

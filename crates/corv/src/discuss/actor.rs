@@ -587,9 +587,11 @@ impl Actor {
                 | DiscussRequestPayload::InstallTeamAndStartSession { .. }
         );
         let result: Result<DiscussResponse, DiscussError> = match payload {
-            DiscussRequestPayload::ResolveSessionIdentity { issuer, subject } => {
-                resolve_identity(&self.persistence, issuer, subject).await
-            }
+            DiscussRequestPayload::ResolveSessionIdentity {
+                issuer,
+                subject,
+                allow_provider_label,
+            } => resolve_identity(&self.persistence, issuer, subject, allow_provider_label).await,
             DiscussRequestPayload::GetTokenUsageReport {
                 from_ms,
                 to_ms,

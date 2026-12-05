@@ -1,11 +1,14 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{Error as IoError, ErrorKind},
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    env,
+    fs::{self, File},
+    io::{Error as IoError, ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
 };
 
-use agent_client_protocol::v1::schema::{McpServer, ToolCall, ToolCallUpdate};
+use agent_client_protocol::v1::schema::{McpServer, ToolCall, ToolCallStatus, ToolCallUpdate};
+use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
@@ -16,10 +19,10 @@ use super::super::library::{
     AgentId, AgentRole, AgentSelectionView, AssetLibrary, CustomAgentDefinition, CustomSkillDefinition,
     SkillDefinition, SkillId, TeamDefinition,
 };
-use super::super::types::DiscussUtilityPayload;
+use super::super::types::{DiscussSubagentRecord, DiscussUtilityPayload};
 use super::claude::{apply_policy, policy_capabilities};
 use super::files::{RenderedFile, write_rendered_files};
-use super::subagents::SubagentObservation;
+use super::subagents::{SubagentObservation, SubagentTracker};
 use super::{
     AgentPolicyEmission, ConfigSettings, ConnectionStrategy, DiscussAgentPlugin, ManagedConfig, PluginCaptureState,
     PrimaryAgentSelection, json_object, markdown_metadata, render_skill_contents, render_skill_file, resolve_agent,
@@ -34,11 +37,89 @@ const AGENTS_DIRECTORY: &str = ".agents/agents";
 const SKILLS_DIRECTORY: &str = ".agents/skills";
 /// `agy acp` flag naming the session's main agent.
 const AGENT_FLAG: &str = "--agent";
+/// Tail window read from `agy`'s parent `transcript.jsonl` when resolving a child session id.
+const TRANSCRIPT_TAIL_BYTES: u64 = 512 * 1024;
 
 pub(super) static PLUGIN: AntigravityPlugin = AntigravityPlugin;
 
 /// Google Antigravity (`agy acp`) Discuss integration.
 pub(super) struct AntigravityPlugin;
+
+/// Worker-local capture state for Antigravity, pairing subagent tracking with the parent ACP session id.
+#[derive(Default)]
+pub struct AntigravityCaptureState {
+    acp_session_id: Option<String>,
+    brain_dir: Option<PathBuf>,
+    pending_lookups: VecDeque<PendingAntigravityChildLookup>,
+    tracker: SubagentTracker,
+}
+
+impl AntigravityCaptureState {
+    pub(super) fn set_acp_session_id(&mut self, session_id: String) {
+        self.acp_session_id = Some(session_id);
+    }
+
+    pub(super) fn subagent_tracker(&mut self) -> &mut SubagentTracker {
+        &mut self.tracker
+    }
+
+    pub(super) fn take_pending_lookup(&mut self) -> Option<PendingAntigravityChildLookup> {
+        self.pending_lookups.pop_front()
+    }
+
+    fn transcript_path(&self) -> Option<(&str, PathBuf)> {
+        let session_id = self.acp_session_id.as_deref()?;
+        Uuid::parse_str(session_id).ok()?;
+        let brain_dir = self.brain_dir.clone().or_else(default_brain_dir)?;
+        Some((
+            session_id,
+            brain_dir
+                .join(session_id)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl"),
+        ))
+    }
+
+    fn bound_children(&self) -> BTreeSet<String> {
+        // Collect already-bound child ids by checking known records via the lookup helper.
+        // We only need uniqueness across concurrent delegations.
+        self.pending_lookups
+            .iter()
+            .flat_map(|lookup| lookup.excluded_children.iter().cloned())
+            .collect()
+    }
+}
+
+/// Deferred lookup for an `invoke_subagent` call whose result had not yet flushed to `transcript.jsonl`.
+#[derive(Clone, Debug)]
+pub(crate) struct PendingAntigravityChildLookup {
+    transcript_path: PathBuf,
+    parent_session_id: String,
+    record: DiscussSubagentRecord,
+    type_name: String,
+    role: Option<String>,
+    prompt: Option<String>,
+    excluded_children: BTreeSet<String>,
+}
+
+impl PendingAntigravityChildLookup {
+    /// Reads the parent `transcript.jsonl` once and yields an updated subagent payload if the child id appeared.
+    pub(crate) fn resolve(&self) -> Option<DiscussUtilityPayload> {
+        let child = lookup_child_session_in_transcript(
+            &self.transcript_path,
+            &self.parent_session_id,
+            self.role.as_deref(),
+            &self.type_name,
+            self.prompt.as_deref(),
+            &self.excluded_children,
+        )?;
+        let mut subagent = self.record.clone();
+        subagent.child_session_id = Some(child);
+        subagent.last_updated_at = Utc::now().timestamp_millis();
+        Some(DiscussUtilityPayload::Subagent { subagent })
+    }
+}
 
 #[derive(Serialize)]
 struct AgentFrontmatter<'a> {
@@ -83,23 +164,66 @@ impl DiscussAgentPlugin for AntigravityPlugin {
         }
         let args = update.fields.raw_input.as_ref()?;
         let kind = args.get("TypeName")?.as_str()?;
+        let role = args
+            .get("Role")
+            .and_then(Value::as_str)
+            .filter(|role| !role.is_empty());
+        let prompt = args.get("Prompt").and_then(Value::as_str);
+        let capture_id = update.tool_call_id.0.as_ref();
+        let completed = update.fields.status == Some(ToolCallStatus::Completed);
+
+        let (resolved_child, deferred_target) = if completed
+            && let PluginCaptureState::Antigravity(antigravity) = state
+            && !antigravity.tracker.reports_lifecycle()
+            && antigravity
+                .tracker
+                .get(capture_id)
+                .is_none_or(|record| record.child_session_id.is_none())
+            && let Some((parent_id, transcript_path)) = antigravity.transcript_path()
+        {
+            let excluded = antigravity.bound_children();
+            let found = lookup_child_session_in_transcript(&transcript_path, parent_id, role, kind, prompt, &excluded)
+                .filter(|child| !antigravity.tracker.has_child(child));
+            if found.is_some() {
+                (found, None)
+            } else {
+                (None, Some((parent_id.to_owned(), transcript_path, excluded)))
+            }
+        } else {
+            (None, None)
+        };
+
         let tracker = state.subagents();
         if tracker.reports_lifecycle() {
             return None;
         }
         tracker.observe(SubagentObservation {
-            capture_id: &update.tool_call_id.0,
-            child_session_id: None,
-            agent_name: args
-                .get("Role")
-                .and_then(Value::as_str)
-                .filter(|role| !role.is_empty())
-                .or(Some(kind)),
-            description: args.get("Prompt").and_then(Value::as_str),
+            capture_id,
+            child_session_id: resolved_child.as_deref(),
+            agent_name: role.or(Some(kind)),
+            description: prompt,
             // The tool only reports dispatch, not the child's lifecycle.
             state: None,
         });
-        tracker.next()
+        let next = tracker.next();
+        if let Some((parent_session_id, transcript_path, excluded_children)) = deferred_target
+            && let PluginCaptureState::Antigravity(antigravity) = state
+            && let Some(record) = antigravity.tracker.get(capture_id).cloned()
+            && record.child_session_id.is_none()
+        {
+            antigravity
+                .pending_lookups
+                .push_back(PendingAntigravityChildLookup {
+                    transcript_path,
+                    parent_session_id,
+                    record,
+                    type_name: kind.to_owned(),
+                    role: role.map(str::to_owned),
+                    prompt: prompt.map(str::to_owned),
+                    excluded_children,
+                });
+        }
+        next
     }
 
     fn supports_child_session_load(&self) -> bool {
@@ -404,6 +528,151 @@ fn remove_file(root: &Path, relative_path: &Path) -> Result<(), DiscussError> {
     }
 }
 
+fn default_brain_dir() -> Option<PathBuf> {
+    Some(
+        env::home_dir()?
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("brain"),
+    )
+}
+
+fn read_transcript_tail(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let offset = len.saturating_sub(TRANSCRIPT_TAIL_BYTES);
+    if offset > 0 {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    if offset > 0 {
+        // Drop the leading partial line when starting mid-file.
+        text.split_once('\n').map(|(_, rest)| rest.to_owned())
+    } else {
+        Some(text.into_owned())
+    }
+}
+
+fn unquote_arg(value: &Value) -> Option<Cow<'_, str>> {
+    let raw = value.as_str()?;
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        serde_json::from_str::<String>(raw)
+            .ok()
+            .map(Cow::Owned)
+            .or(Some(Cow::Borrowed(raw)))
+    } else {
+        Some(Cow::Borrowed(raw))
+    }
+}
+
+fn matches_invoke_subagent(call: &Value, role: Option<&str>, type_name: &str, prompt: Option<&str>) -> bool {
+    if call.get("name").and_then(Value::as_str) != Some("invoke_subagent") {
+        return false;
+    }
+    let Some(args) = call.get("args") else {
+        return false;
+    };
+    if args.get("TypeName").and_then(unquote_arg).as_deref() != Some(type_name) {
+        return false;
+    }
+    if let Some(expected_role) = role
+        && args.get("Role").and_then(unquote_arg).as_deref() != Some(expected_role)
+    {
+        return false;
+    }
+    if let Some(expected_prompt) = prompt
+        && args.get("Prompt").and_then(unquote_arg).as_deref() != Some(expected_prompt)
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_child_uuid(content: &str, parent_session_id: &str, excluded: &BTreeSet<String>) -> Option<String> {
+    let valid_child = |candidate: &str| {
+        candidate != parent_session_id && !excluded.contains(candidate) && Uuid::parse_str(candidate).is_ok()
+    };
+    let scan_uuids = |haystack: &str| -> Option<String> {
+        let bytes = haystack.as_bytes();
+        if bytes.len() < 36 {
+            return None;
+        }
+        for start in 0..=bytes.len() - 36 {
+            if bytes[start + 8] == b'-'
+                && bytes[start + 13] == b'-'
+                && bytes[start + 18] == b'-'
+                && bytes[start + 23] == b'-'
+                && let Some(slice) = haystack.get(start..start + 36)
+                && valid_child(slice)
+            {
+                return Some(slice.to_owned());
+            }
+        }
+        None
+    };
+    for marker in ["conversationId", "conversation_id"] {
+        if let Some(pos) = content.find(marker)
+            && let Some(uuid) = scan_uuids(&content[pos + marker.len()..])
+        {
+            return Some(uuid);
+        }
+    }
+    scan_uuids(content)
+}
+
+fn lookup_child_session_in_transcript(
+    path: &Path,
+    parent_session_id: &str,
+    role: Option<&str>,
+    type_name: &str,
+    prompt: Option<&str>,
+    excluded: &BTreeSet<String>,
+) -> Option<String> {
+    let text = read_transcript_tail(path)?;
+    let entries: Vec<Value> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    for (idx, entry) in entries.iter().enumerate().rev() {
+        if entry.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let Some(tool_calls) = entry.get("tool_calls").and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(call_pos) = tool_calls
+            .iter()
+            .position(|call| matches_invoke_subagent(call, role, type_name, prompt))
+        else {
+            continue;
+        };
+        let results: Vec<&str> = entries[idx + 1..]
+            .iter()
+            .take_while(|step| step.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE"))
+            .filter(|step| {
+                !matches!(
+                    step.get("type").and_then(Value::as_str),
+                    Some("SYSTEM_MESSAGE" | "USER_INPUT")
+                )
+            })
+            .filter_map(|step| step.get("content").and_then(Value::as_str))
+            .collect();
+        if let Some(content) = results.get(call_pos)
+            && let Some(child) = extract_child_uuid(content, parent_session_id, excluded)
+        {
+            return Some(child);
+        }
+        for content in results {
+            if let Some(child) = extract_child_uuid(content, parent_session_id, excluded) {
+                return Some(child);
+            }
+        }
+    }
+    None
+}
+
 fn capture_write_error(path: &Path, error: IoError) -> DiscussError {
     DiscussError::WorkspaceIo {
         plugin: ANTIGRAVITY_PLUGIN_NAME.to_string(),
@@ -446,6 +715,171 @@ mod tests {
                 .capture_tool_call(&call("completed"), &mut state)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn invoke_subagent_resolves_child_session_from_transcript_jsonl() {
+        let brain = tempdir().expect("temporary brain dir");
+        let parent = "667fd69f-b70c-4628-998c-37858f0a9b73";
+        let child_a = "45ec5281-4abc-4d44-b485-70b4a2a25d52";
+        let child_b = "9d371c27-541f-4f4d-b155-077da6246ec1";
+        let transcript = brain
+            .path()
+            .join(parent)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let write_lines = |lines: &[serde_json::Value]| {
+            let body = lines
+                .iter()
+                .map(|line| serde_json::to_string(line).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            fs::write(&transcript, body).unwrap();
+        };
+
+        let planner_step = serde_json::json!({
+            "step_index": 10,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [
+                {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Role": "\"ACP Delegate Test\"",
+                        "TypeName": "\"research\"",
+                        "Prompt": "\"Read Cargo.toml\""
+                    }
+                },
+                {
+                    "name": "invoke_subagent",
+                    "args": {
+                        "Role": "\"Second Worker\"",
+                        "TypeName": "\"research\"",
+                        "Prompt": "\"Check Makefile\""
+                    }
+                }
+            ]
+        });
+        let result_a = serde_json::json!({
+            "step_index": 11,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!("Subagent launched.\n{{\"conversationId\":\"{child_a}\"}}")
+        });
+        let result_b = serde_json::json!({
+            "step_index": 12,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "DONE",
+            "content": format!("Subagent launched.\n{{\"conversationId\":\"{child_b}\"}}")
+        });
+        write_lines(&[planner_step.clone(), result_a.clone(), result_b.clone()]);
+
+        let make_call = |id: &str, role: &str, prompt: &str, status: &str| -> ToolCall {
+            serde_json::from_value(serde_json::json!({
+                "toolCallId": id, "title": "Run invoke_subagent", "kind": "other", "status": status,
+                "rawInput": { "Role": role, "TypeName": "research", "Prompt": prompt }
+            }))
+            .unwrap()
+        };
+
+        let mut state = PluginCaptureState::Antigravity(AntigravityCaptureState {
+            acp_session_id: Some(parent.to_owned()),
+            brain_dir: Some(brain.path().to_path_buf()),
+            ..Default::default()
+        });
+
+        let first_started = PLUGIN.capture_tool_call(
+            &make_call("call-a", "ACP Delegate Test", "Read Cargo.toml", "in_progress"),
+            &mut state,
+        );
+        assert!(matches!(
+            first_started,
+            Some(DiscussUtilityPayload::Subagent { ref subagent }) if subagent.child_session_id.is_none()
+        ));
+
+        let Some(DiscussUtilityPayload::Subagent { subagent: resolved_a }) = PLUGIN.capture_tool_call(
+            &make_call("call-a", "ACP Delegate Test", "Read Cargo.toml", "completed"),
+            &mut state,
+        ) else {
+            panic!("expected call-a to resolve child_session_id from transcript.jsonl");
+        };
+        assert_eq!(resolved_a.capture_id, "call-a");
+        assert_eq!(resolved_a.child_session_id.as_deref(), Some(child_a));
+        assert!(state.take_pending_child_lookup().is_none());
+
+        let Some(DiscussUtilityPayload::Subagent { subagent: resolved_b }) = PLUGIN.capture_tool_call(
+            &make_call("call-b", "Second Worker", "Check Makefile", "completed"),
+            &mut state,
+        ) else {
+            panic!("expected call-b to resolve its own child_session_id");
+        };
+        assert_eq!(resolved_b.capture_id, "call-b");
+        assert_eq!(resolved_b.child_session_id.as_deref(), Some(child_b));
+    }
+
+    #[test]
+    fn invoke_subagent_queues_deferred_lookup_when_transcript_flushes_late() {
+        let brain = tempdir().expect("temporary brain dir");
+        let parent = "667fd69f-b70c-4628-998c-37858f0a9b73";
+        let child = "45ec5281-4abc-4d44-b485-70b4a2a25d52";
+        let transcript = brain
+            .path()
+            .join(parent)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+
+        let call: ToolCall = serde_json::from_value(serde_json::json!({
+            "toolCallId": "call-late", "title": "Run invoke_subagent", "kind": "other", "status": "completed",
+            "rawInput": { "Role": "Late Reader", "TypeName": "research", "Prompt": "Read README" }
+        }))
+        .unwrap();
+
+        let mut state = PluginCaptureState::Antigravity(AntigravityCaptureState {
+            acp_session_id: Some(parent.to_owned()),
+            brain_dir: Some(brain.path().to_path_buf()),
+            ..Default::default()
+        });
+
+        let Some(DiscussUtilityPayload::Subagent { subagent }) = PLUGIN.capture_tool_call(&call, &mut state) else {
+            panic!("expected initial subagent record");
+        };
+        assert_eq!(subagent.child_session_id, None);
+        let lookup = state
+            .take_pending_child_lookup()
+            .expect("expected deferred lookup when transcript has not flushed yet");
+        assert!(lookup.resolve().is_none());
+
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let body = [
+            serde_json::json!({
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{
+                    "name": "invoke_subagent",
+                    "args": { "Role": "\"Late Reader\"", "TypeName": "\"research\"", "Prompt": "\"Read README\"" }
+                }]
+            }),
+            serde_json::json!({
+                "type": "GENERIC",
+                "content": format!("conversationId: {child}")
+            }),
+        ]
+        .iter()
+        .map(|line| serde_json::to_string(line).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        fs::write(&transcript, body).unwrap();
+
+        let Some(DiscussUtilityPayload::Subagent { subagent }) = lookup.resolve() else {
+            panic!("expected deferred lookup to resolve after flush");
+        };
+        assert_eq!(subagent.capture_id, "call-late");
+        assert_eq!(subagent.child_session_id.as_deref(), Some(child));
     }
 
     #[test]

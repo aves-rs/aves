@@ -6893,6 +6893,53 @@ async fn session_name_agent_name_uniqueness_is_enforced() {
 }
 
 #[tokio::test]
+async fn legacy_provider_only_identity_resolves_only_when_provider_label_is_allowed() {
+    use super::super::identity::{Binding, persist_binding, resolve};
+
+    let (bus_requester, _mock) = MockBus::new(8);
+    let (broadcast_tx, _) = mpsc::channel(1);
+    let (actor, _temp_dir) = make_migrated_actor(bus_requester, broadcast_tx).await;
+    let session_id = DiscussSessionId::new();
+    let issuer: aves::auth::MachineIssuerId = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        .parse()
+        .unwrap();
+    let payload = URL_SAFE_NO_PAD.encode(json!({ "iss": issuer.to_string() }).to_string());
+    let token = Jwt::from_opaque(format!("header.{payload}.signature"));
+    let subject = "provider-only-session";
+    persist_session_anchor_inner(
+        &actor.persistence,
+        &session_id.to_string(),
+        SessionAnchorMetadata::default(),
+    )
+    .await
+    .unwrap();
+    for provider in [None, Some("codex-acp")] {
+        persist_binding(
+            &actor.persistence,
+            Binding {
+                token: &token,
+                subject,
+                session_id,
+                provider,
+                agent: None,
+                node_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(matches!(
+        resolve(&actor.persistence, issuer.clone(), subject.to_owned(), false).await,
+        Err(DiscussError::SessionIdentityUnassigned)
+    ));
+    assert!(
+        matches!(resolve(&actor.persistence, issuer, subject.to_owned(), true).await,
+        Ok(DiscussResponse::SessionIdentityResolved { discuss_session_id, agent_name, .. })
+            if discuss_session_id == session_id && agent_name == "codex-acp")
+    );
+}
+
+#[tokio::test]
 async fn remove_session_cascades_identity_binding() {
     let (bus_requester, _mock) = MockBus::new(8);
     let (broadcast_tx, _) = mpsc::channel(1);
@@ -6925,7 +6972,7 @@ async fn remove_session_cascades_identity_binding() {
     .await
     .expect("binding");
     assert!(
-        super::super::identity::resolve(&actor.persistence, issuer.clone(), subject.to_owned())
+        super::super::identity::resolve(&actor.persistence, issuer.clone(), subject.to_owned(), false)
             .await
             .is_ok()
     );
@@ -6934,7 +6981,7 @@ async fn remove_session_cascades_identity_binding() {
         .await
         .expect("remove session");
     assert!(matches!(
-        super::super::identity::resolve(&actor.persistence, issuer, subject.to_owned()).await,
+        super::super::identity::resolve(&actor.persistence, issuer, subject.to_owned(), false).await,
         Err(DiscussError::SessionIdentityUnknown)
     ));
 }

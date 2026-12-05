@@ -46,6 +46,10 @@ struct AgentFrontmatter<'a> {
 }
 
 impl DiscussAgentPlugin for ClaudePlugin {
+    fn streams_child_sessions(&self) -> bool {
+        true
+    }
+
     fn policy_capabilities(&self) -> ProviderPolicyCapabilities {
         policy_capabilities(CLAUDE_PLUGIN_NAME, true, &["default", "acceptEdits", "plan", "dontAsk"])
     }

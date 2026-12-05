@@ -57,7 +57,12 @@ pub enum EnsureAttachedSessionOutcome {
 pub enum DiscussRequestPayload {
     /// Resolve a verified bus identity to its configured session identity.
     #[privileged(reason = "maps verified bus identities to sessions for application attribution")]
-    ResolveSessionIdentity { issuer: MachineIssuerId, subject: String },
+    ResolveSessionIdentity {
+        issuer: MachineIssuerId,
+        subject: String,
+        #[serde(default)]
+        allow_provider_label: bool,
+    },
     /// Starts an agent node execution.
     #[privileged(reason = "AgentNode lifecycle is admitted only from Aves Flow")]
     StartAgent {

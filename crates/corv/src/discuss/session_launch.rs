@@ -551,7 +551,7 @@ impl Actor {
                 token: &worker_auth.token,
                 subject: &subject,
                 session_id: discuss_session_id,
-                provider: assigned_agent_name.map(|_| key),
+                provider: Some(key),
                 agent: assigned_agent_name,
                 node_id: None,
             },

@@ -17,6 +17,8 @@ use aves::utils::buffers::DEFAULT_BUFFER_SIZE;
 
 use super::boot::{DiscussMcpDomain, DiscussMcpService};
 
+pub(super) const MCP_MESSAGE_METHOD: &str = "mcp/message";
+
 pub struct McpAcpTransport {
     inbound: mpsc::Receiver<RxJsonRpcMessage<RoleServer>>,
     outbound: mpsc::Sender<TxJsonRpcMessage<RoleServer>>,
@@ -230,7 +232,7 @@ impl HandleDispatchFrom<Agent> for McpAcpDynamicHandler {
         _connection: ConnectionTo<Agent>,
     ) -> Result<Handled<Dispatch>, agent_client_protocol::Error> {
         match message {
-            Dispatch::Request(request, responder) if request.method() == "mcp/message" => {
+            Dispatch::Request(request, responder) if request.method() == MCP_MESSAGE_METHOD => {
                 let message = match serde_json::from_value::<MessageMcpRequest>(request.params().clone()) {
                     Ok(message) => message,
                     Err(error) => {
@@ -253,7 +255,7 @@ impl HandleDispatchFrom<Agent> for McpAcpDynamicHandler {
                 self.message(message, responder)?;
                 Ok(Handled::Yes)
             }
-            Dispatch::Notification(notification) if notification.method() == "mcp/message" => {
+            Dispatch::Notification(notification) if notification.method() == MCP_MESSAGE_METHOD => {
                 let message = match serde_json::from_value::<MessageMcpNotification>(notification.params().clone()) {
                     Ok(message) => message,
                     Err(_) => return Ok(Handled::Yes),

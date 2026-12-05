@@ -1,11 +1,11 @@
 //! ACP session execution for interactive chats.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fmt::Debug,
     future::Future,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as SyncMutex},
     time::Duration,
 };
 
@@ -31,7 +31,7 @@ use serde_json::{Map, Value, from_value, to_value};
 use tokio::{
     fs::create_dir_all,
     select,
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, broadcast, mpsc, oneshot},
     task::{JoinHandle, spawn},
     time::timeout,
 };
@@ -51,6 +51,7 @@ use super::database::should_persist_assistant_turn;
 use super::error::DiscussError;
 use super::launch_types::{LaunchLimitation, SessionLaunchConfig};
 use super::library::{AgentSelectionView, ResolvedAgent};
+use super::mcp_direct::MCP_MESSAGE_METHOD;
 use super::messages::DiscussResponse;
 use super::plugins::PrimaryAgentSelection;
 use super::plugins::{self, ConfigSettings};
@@ -58,12 +59,13 @@ use super::pricing::PriceIndex;
 use super::storage::DiscussPersistence;
 use super::supervisor::{
     CallbackEvent, CallbackRouteRegistry, CallbackRouteTarget, CallbackRouter, ElicitationCorrelationId,
-    SharedMcpRegistrations,
+    ElicitationResponder, SharedMcpRegistrations,
 };
 use super::types::{
-    DiscussAuthAccount, DiscussAuthState, DiscussConfigOption, DiscussMcpStatus, DiscussSessionId, DiscussStreamEvent,
-    DiscussTerminalAuthMethod, ElicitationRequestId, PendingElicitation, PendingPermission, PermissionRequestId,
-    ProviderSessionInfo, WorkerCommand, auth_status_from_response,
+    AcpAgentMessagePayload, AcpDispatchPayload, DiscussAuthAccount, DiscussAuthState, DiscussConfigOption,
+    DiscussMcpStatus, DiscussSessionId, DiscussStreamEvent, DiscussTerminalAuthMethod, ElicitationRequestId,
+    PendingElicitation, PendingPermission, PermissionRequestId, ProviderSessionInfo, WorkerCommand,
+    auth_status_from_response,
 };
 use super::worker::{run_connected_session, run_isolated};
 
@@ -397,7 +399,7 @@ impl SessionCallbackRouter {
         let event = CallbackEvent::Elicitation {
             request,
             acp_session_id: session_id,
-            responder: responder.cast::<CreateElicitationResponse>(),
+            responder: ElicitationResponder::Standard(responder.cast()),
             target: target.clone(),
         };
         if let Err(event) = self.forward(target, event).await {
@@ -473,6 +475,26 @@ impl HandleDispatchFrom<Agent> for SessionCallbackRouter {
                         }
                     }
                     Err(_) => responder.respond_with_internal_error("invalid permission request")?,
+                }
+                Ok(Handled::Yes)
+            }
+            Dispatch::Request(request, responder) if request.method() == plugins::ASK_USER_QUESTION => {
+                let responder = ElicitationResponder::Extension(responder, plugins::question_reply);
+                if let Some(form) = plugins::question_form(request.params())
+                    && let Some(session_id) = explicit_elicitation_session_id(&form)
+                    && let Some(target) = self.target_for_session(&session_id).await
+                {
+                    let event = CallbackEvent::Elicitation {
+                        request: form,
+                        acp_session_id: session_id,
+                        responder,
+                        target: target.clone(),
+                    };
+                    if let Err(event) = self.forward(target, event).await {
+                        Self::fail_closed(*event).await?;
+                    }
+                } else {
+                    responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel))?;
                 }
                 Ok(Handled::Yes)
             }
@@ -730,12 +752,103 @@ pub(super) async fn publish_mcp_status(
     Ok(())
 }
 
+const CHILD_TRANSCRIPT_UPDATES: usize = 256;
+const CHILD_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+const CHILD_TRANSCRIPT_SESSIONS: usize = 64;
+const CHILD_UPDATE_BYTES: usize = 256 * 1024;
+
+type ChildUpdate = (SessionId, Arc<str>);
+
+struct ChildTranscripts {
+    children: VecDeque<SessionId>,
+    updates: VecDeque<ChildUpdate>,
+    bytes: usize,
+    live: broadcast::Sender<ChildUpdate>,
+}
+
+impl Default for ChildTranscripts {
+    fn default() -> Self {
+        Self {
+            children: VecDeque::new(),
+            updates: VecDeque::new(),
+            bytes: 0,
+            live: broadcast::channel(CHILD_TRANSCRIPT_UPDATES).0,
+        }
+    }
+}
+
+impl ChildTranscripts {
+    fn announce(&mut self, child: SessionId) {
+        if self.children.contains(&child) {
+            return;
+        }
+        if self.children.len() == CHILD_TRANSCRIPT_SESSIONS {
+            self.children.pop_front();
+        }
+        self.children.push_back(child);
+    }
+
+    fn push(&mut self, child: SessionId, params: &Value) {
+        let Ok(params) = serde_json::to_string(params) else {
+            return;
+        };
+        if params.len() > CHILD_UPDATE_BYTES {
+            return;
+        }
+        while self.updates.len() >= CHILD_TRANSCRIPT_UPDATES || self.bytes + params.len() > CHILD_TRANSCRIPT_BYTES {
+            if let Some((_, removed)) = self.updates.pop_front() {
+                self.bytes -= removed.len();
+            }
+        }
+        self.bytes += params.len();
+        let update = (child, Arc::from(params));
+        self.updates.push_back(update.clone());
+        let _ = self.live.send(update);
+    }
+
+    /// Announcements stay on the parent stream; only updates for its announced children are claimed.
+    fn route(&mut self, source: &SessionId, is_parent: bool, params: &Value) -> bool {
+        if is_parent {
+            if params
+                .pointer("/update/sessionUpdate")
+                .and_then(Value::as_str)
+                == Some("subagent_update")
+                && let Some(child) = params.pointer("/update/sessionId").and_then(Value::as_str)
+                && !child.is_empty()
+                && child != source.0.as_ref()
+            {
+                self.announce(SessionId::from(child.to_owned()));
+            }
+            return false;
+        }
+        if !self.children.contains(source) {
+            return false;
+        }
+        self.push(source.clone(), params);
+        true
+    }
+
+    fn subscribe(&self, child: &SessionId) -> Option<(Vec<Arc<str>>, broadcast::Receiver<ChildUpdate>)> {
+        if !self.children.contains(child) {
+            return None;
+        }
+        let history = self
+            .updates
+            .iter()
+            .filter(|(id, _)| id == child)
+            .map(|(_, params)| params.clone())
+            .collect();
+        Some((history, self.live.subscribe()))
+    }
+}
+
 struct SessionMessageRouter {
     session_id: SessionId,
     inspector_parent: Option<SessionId>,
     route_target: CallbackRouteTarget,
     callback_router: Option<Arc<Mutex<CallbackRouter>>>,
     update_tx: mpsc::UnboundedSender<SessionMessage>,
+    child_transcripts: Option<Arc<SyncMutex<ChildTranscripts>>>,
 }
 
 impl SessionMessageRouter {
@@ -751,6 +864,7 @@ impl SessionMessageRouter {
             route_target,
             callback_router,
             update_tx,
+            child_transcripts: None,
         }
     }
 
@@ -772,6 +886,12 @@ impl HandleDispatchFrom<Agent> for SessionMessageRouter {
         message: Dispatch,
         _cx: RawConnectionTo<Agent>,
     ) -> Result<Handled<Dispatch>, AcpError> {
+        // MCP envelopes can name a session, but belong to the shim, not the transcript.
+        if matches!(&message, Dispatch::Request(request, _) if request.method() == MCP_MESSAGE_METHOD)
+            || matches!(&message, Dispatch::Notification(notification) if notification.method() == MCP_MESSAGE_METHOD)
+        {
+            return Ok(Handled::No { message, retry: false });
+        }
         if let Dispatch::Notification(notification) = &message
             && let Some((parent, child)) =
                 plugins::child_transcript_target(notification.method(), notification.params())
@@ -796,7 +916,10 @@ impl HandleDispatchFrom<Agent> for SessionMessageRouter {
         let session_id: Option<SessionId> = match &message {
             // RPC callbacks keep their responder in the callback router, never in transcript data.
             Dispatch::Request(request, _)
-                if matches!(request.method(), REQUEST_PERMISSION_METHOD | "elicitation/create") =>
+                if matches!(
+                    request.method(),
+                    REQUEST_PERMISSION_METHOD | "elicitation/create" | plugins::ASK_USER_QUESTION
+                ) =>
             {
                 None
             }
@@ -817,6 +940,14 @@ impl HandleDispatchFrom<Agent> for SessionMessageRouter {
         let route_matches = session_id
             .as_ref()
             .is_some_and(|session_id| self.owns_route(session_id));
+        if let (Some(transcripts), Some(source), Dispatch::Notification(notification)) =
+            (&self.child_transcripts, &session_id, &message)
+            && notification.method() == "session/update"
+            && let Ok(mut transcripts) = transcripts.lock()
+            && transcripts.route(source, route_matches, notification.params())
+        {
+            return Ok(Handled::Yes);
+        }
         if route_matches {
             self.update_tx
                 .send(SessionMessage::Message(message.into_protocol::<V1>()?))
@@ -831,6 +962,38 @@ impl HandleDispatchFrom<Agent> for SessionMessageRouter {
     }
 }
 
+/// Present direct handoffs as conversation in the inspector, not as nested delegation tools.
+fn child_transcript_updates(params: Value, parent: &SessionId, child: &SessionId) -> Vec<Value> {
+    let Some(update) = params.get("update") else {
+        return vec![params];
+    };
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("session_message") {
+        return vec![params];
+    }
+    let parent = parent.to_string();
+    let child = child.to_string();
+    let kind = match (
+        update.get("senderSessionId").and_then(Value::as_str),
+        update.get("recipientSessionId").and_then(Value::as_str),
+    ) {
+        (Some(sender), Some(recipient)) if sender == parent && recipient == child => "user_message_chunk",
+        (Some(sender), Some(recipient)) if sender == child && recipient == parent => "agent_message_chunk",
+        _ => return vec![params],
+    };
+    update
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|content| serde_json::json!({"sessionId": child, "update": {"sessionUpdate": kind, "content": content}}))
+        .collect()
+}
+
+pub(super) enum SessionAttachment {
+    Root { streams_children: bool },
+    Inspector { parent: SessionId },
+}
+
 pub struct WorkerSession {
     session_id: SessionId,
     pub(super) modes: Option<DiscussSessionModes>,
@@ -841,17 +1004,18 @@ pub struct WorkerSession {
     _handler_registration: DynamicHandlerGuard<Agent>,
     callback_router: Arc<Mutex<CallbackRouter>>,
     callback_routes: Option<Arc<Mutex<CallbackRouteRegistry>>>,
+    child_transcripts: Option<Arc<SyncMutex<ChildTranscripts>>>,
 }
 
 impl WorkerSession {
-    pub fn attach(
+    pub(super) fn attach(
         connection: ConnectionTo<Agent>,
         response: NewSessionResponse,
         route_target: CallbackRouteTarget,
         callback_router: Arc<Mutex<CallbackRouter>>,
         callback_routes: Option<Arc<Mutex<CallbackRouteRegistry>>>,
         callback_tx: Option<mpsc::Sender<CallbackEvent>>,
-        inspector_parent: Option<SessionId>,
+        attachment: SessionAttachment,
     ) -> Result<Self, AcpError> {
         let NewSessionResponse { session_id, modes, .. } = response;
         let (update_tx, update_rx) = mpsc::unbounded_channel();
@@ -861,7 +1025,16 @@ impl WorkerSession {
             Some(callback_router.clone()),
             update_tx.clone(),
         );
-        router.inspector_parent = inspector_parent;
+        let child_transcripts = match attachment {
+            SessionAttachment::Root { streams_children } => {
+                streams_children.then(|| Arc::new(SyncMutex::new(ChildTranscripts::default())))
+            }
+            SessionAttachment::Inspector { parent } => {
+                router.inspector_parent = Some(parent);
+                None
+            }
+        };
+        router.child_transcripts = child_transcripts.clone();
         let handler_registration = connection.add_dynamic_handler(router)?;
         if let (Some(routes), Some(callback_tx)) = (&callback_routes, callback_tx) {
             let registered = routes
@@ -889,11 +1062,79 @@ impl WorkerSession {
             _handler_registration: handler_registration,
             callback_router,
             callback_routes,
+            child_transcripts,
         })
     }
 
     pub fn session_id(&self) -> &SessionId {
         &self.session_id
+    }
+
+    /// Replay a native child on the existing read-only inspector stream, then follow live updates.
+    pub(super) fn follow_child_transcript(
+        &self,
+        child: SessionId,
+        viewer: DiscussSessionId,
+        stream: mpsc::Sender<DiscussStreamEvent>,
+    ) -> Result<JoinHandle<()>, DiscussError> {
+        let (history, mut live) = self
+            .child_transcripts
+            .as_ref()
+            .and_then(|transcripts| transcripts.lock().ok()?.subscribe(&child))
+            .ok_or(DiscussError::ProviderSessionNotFound)?;
+        let parent = self.session_id.clone();
+        Ok(spawn(async move {
+            let mut history = history.into_iter();
+            loop {
+                let params = if let Some(params) = history.next() {
+                    params
+                } else {
+                    match live.recv().await {
+                        Ok((id, params)) if id == child => params,
+                        Ok(_) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        Err(error @ broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = stream
+                                .send(DiscussStreamEvent::SessionFailed {
+                                    discuss_session_id: viewer,
+                                    error: channel_send_error("follow_child_transcript", error.to_string()),
+                                    terminal_auth_methods: Vec::new(),
+                                })
+                                .await;
+                            break;
+                        }
+                    }
+                };
+                let Ok(params) = serde_json::from_str::<Value>(&params) else {
+                    continue;
+                };
+                // Parent subagent updates already carry the child's lifecycle.
+                if params
+                    .pointer("/update/sessionUpdate")
+                    .and_then(Value::as_str)
+                    == Some("state_update")
+                {
+                    continue;
+                }
+                for params in child_transcript_updates(params, &parent, &child) {
+                    let event = DiscussStreamEvent::AgentMessage {
+                        discuss_session_id: viewer,
+                        acp_session_id: child.clone(),
+                        payload: AcpAgentMessagePayload::Dispatch {
+                            session_id: child.to_string(),
+                            dispatch: AcpDispatchPayload::Notification {
+                                method: "session/update".to_owned(),
+                                params,
+                            },
+                        },
+                        turn_usage: None,
+                    };
+                    if stream.send(event).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }))
     }
 
     pub fn connection(&self) -> &ConnectionTo<Agent> {
@@ -1183,7 +1424,9 @@ pub(super) async fn open_configured_session(
                 callback_router,
                 callback_routes,
                 callback_tx,
-                None,
+                SessionAttachment::Root {
+                    streams_children: agent_plugin.streams_child_sessions(),
+                },
             )?;
             let response = connection
                 .send_request(
@@ -1247,7 +1490,9 @@ pub(super) async fn open_configured_session(
                 callback_router,
                 callback_routes,
                 callback_tx,
-                None,
+                SessionAttachment::Root {
+                    streams_children: agent_plugin.streams_child_sessions(),
+                },
             )?;
             (session, initial_config_options, initial_config_metadata)
         };
@@ -1365,6 +1610,33 @@ pub(super) fn channel_send_error(operation: &'static str, cause: impl Into<Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn child_inspector_displays_handoffs_without_reclassifying_nested_delegations() {
+        let parent = SessionId::from("parent".to_owned());
+        let child = SessionId::from("child".to_owned());
+        let wire = |sender, recipient, text| {
+            json!({"sessionId": "child", "update": {
+                "sessionUpdate": "session_message", "senderSessionId": sender, "recipientSessionId": recipient,
+                "content": [{"type": "text", "text": text}]
+            }})
+        };
+        for (sender, recipient, kind, text) in [
+            ("parent", "child", "user_message_chunk", "Read the README"),
+            ("child", "parent", "agent_message_chunk", "Here is my report"),
+        ] {
+            assert_eq!(
+                super::child_transcript_updates(wire(sender, recipient, text), &parent, &child),
+                vec![
+                    json!({"sessionId": "child", "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}}})
+                ]
+            );
+        }
+        let nested = wire("child", "grandchild", "Check the tests");
+        assert_eq!(
+            super::child_transcript_updates(nested.clone(), &parent, &child),
+            vec![nested]
+        );
+    }
     use super::super::test_library::library;
     use super::*;
     use agent_client_protocol::v1::schema::{RequestPermissionOutcome, ToolCallUpdate, ToolCallUpdateFields};
@@ -1372,6 +1644,35 @@ mod tests {
     use serde_json::json;
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::test as async_test;
+
+    #[test]
+    fn streamed_inspector_replays_only_its_announced_child_then_follows_live_updates() {
+        let parent = SessionId::from("parent".to_owned());
+        let child = SessionId::from("child".to_owned());
+        let foreign = SessionId::from("foreign".to_owned());
+        let announcement = json!({"sessionId": "parent", "update": {
+            "sessionUpdate": "subagent_update", "sessionId": "child"
+        }});
+        let earlier = json!({"sessionId": "child", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "earlier"}
+        }});
+        let next = json!({"sessionId": "child", "update": {
+            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "next"}
+        }});
+        let mut cache = ChildTranscripts::default();
+        assert!(!cache.route(&foreign, false, &announcement));
+        assert!(cache.subscribe(&child).is_none());
+        assert!(!cache.route(&parent, true, &announcement));
+        assert!(cache.route(&child, false, &earlier));
+        let (history, mut live) = cache.subscribe(&child).expect("announced child");
+        assert_eq!(history.len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&history[0]).unwrap(), earlier);
+        assert!(cache.route(&child, false, &next));
+        let (session, payload) = live.try_recv().expect("live child update");
+        assert_eq!(session, child);
+        assert_eq!(serde_json::from_str::<Value>(&payload).unwrap(), next);
+        assert!(matches!(live.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+    }
 
     #[async_test]
     async fn permission_bypasses_the_transcript_router_even_when_it_runs_first() {

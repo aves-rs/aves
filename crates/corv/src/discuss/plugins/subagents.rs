@@ -58,6 +58,18 @@ impl SubagentTracker {
         self.known.contains_key(capture_id)
     }
 
+    /// Whether any tracked subagent is already bound to `child`.
+    pub(super) fn has_child(&self, child: &str) -> bool {
+        self.known
+            .values()
+            .any(|record| record.child_session_id.as_deref() == Some(child))
+    }
+
+    /// Returns the currently tracked record for `capture_id`, if any.
+    pub(super) fn get(&self, capture_id: &str) -> Option<&DiscussSubagentRecord> {
+        self.known.get(capture_id)
+    }
+
     /// The subagent a child session belongs to: the one already bound to it, else the only one
     /// still without a child session. Several unbound subagents are ambiguous and match nothing.
     pub(super) fn capture_for_child(&self, child: &str) -> Option<String> {

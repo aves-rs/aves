@@ -84,6 +84,7 @@ pub(super) async fn resolve(
     persistence: &DiscussPersistence,
     issuer: MachineIssuerId,
     subject: String,
+    allow_provider_label: bool,
 ) -> Result<DiscussResponse, DiscussError> {
     let conn = persistence.acquire_connection().await?;
     let mut rows = conn
@@ -98,9 +99,10 @@ pub(super) async fn resolve(
     }
     let provider: Option<String> = row.get(1)?;
     let agent: Option<String> = row.get(2)?;
-    let (Some(agent_provider), Some(agent_name)) = (provider, agent) else {
-        return Err(DiscussError::SessionIdentityUnassigned);
-    };
+    let agent_provider = provider.ok_or(DiscussError::SessionIdentityUnassigned)?;
+    let agent_name = agent
+        .or_else(|| allow_provider_label.then(|| agent_provider.clone()))
+        .ok_or(DiscussError::SessionIdentityUnassigned)?;
     let invalid_row = || DiscussError::Persistence {
         code: "db_query".to_owned(),
         message: "Invalid session identity binding".to_owned(),

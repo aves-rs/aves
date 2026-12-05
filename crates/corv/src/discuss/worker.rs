@@ -44,14 +44,15 @@ use super::plugins::{self, ConfigSettings, DiscussAgentPlugin, PluginCaptureStat
 use super::session::{
     AgentNodeTerminalState, AttachedInspectorReaders, McpAcpCapabilityWarningState, McpTransportSelection,
     OpenConfiguredSessionOptions, PendingElicitationCancel, PendingElicitationRegistration, PendingPermissionCancel,
-    PendingPermissionRegistration, SessionCallbackRouter, SessionCapabilitiesCache, SessionWorkerFailure, WorkerReady,
-    WorkerSession, WorkerSessionParams, channel_send_error, ensure_agents_workspace_dir,
-    flush_cancelled_assistant_turn, initialize_request, load_session_request, mcp_status_for_transport,
-    open_configured_session, provider_sessions_from_schema, publish_mcp_status, reply_unless_closed,
-    select_mcp_transport, spawn_inspector_reader_reap, terminal_auth_methods,
+    PendingPermissionRegistration, SessionAttachment, SessionCallbackRouter, SessionCapabilitiesCache,
+    SessionWorkerFailure, WorkerReady, WorkerSession, WorkerSessionParams, channel_send_error,
+    ensure_agents_workspace_dir, flush_cancelled_assistant_turn, initialize_request, load_session_request,
+    mcp_status_for_transport, open_configured_session, provider_sessions_from_schema, publish_mcp_status,
+    reply_unless_closed, select_mcp_transport, spawn_inspector_reader_reap, terminal_auth_methods,
 };
 use super::supervisor::{
-    CallbackEvent, CallbackRouteRegistry, CallbackRouteTarget, CallbackRouter, McpRegistrationClaim,
+    CallbackEvent, CallbackRouteRegistry, CallbackRouteTarget, CallbackRouter, ElicitationResponder,
+    McpRegistrationClaim,
 };
 use super::types::{
     DiscussConfigOption, DiscussElicitationAnswer, DiscussElicitationClassification, DiscussElicitationRequestPayload,
@@ -203,7 +204,8 @@ pub(super) async fn run_connected_session(
         return Err(error);
     }
 
-    let mut capture_state = PluginCaptureState::for_plugin(agent_plugin);
+    let mut capture_state =
+        PluginCaptureState::for_plugin(agent_plugin).with_acp_session_id(session.session_id().to_string());
     tracing::info!(%discuss_session_id, acp_session_id = %session.session_id(), "ACP session started and ready for a prompt");
     let mut buffer = AssistantTurnBuffer::default();
     let mut usage = UsageTurnAccumulator::new(discuss_session_id.to_string(), agent_name.clone(), next_usage_ordinal);
@@ -379,6 +381,27 @@ async fn pump_connected_session(
                 while let Some(subagent) = capture_state.next_subagent() {
                     forward_subagent(subagent, stream_tx, discuss_session_id, session.session_id(), persistence_queue)
                         .await?;
+                }
+                while let Some(lookup) = capture_state.take_pending_child_lookup() {
+                    let stream_tx = stream_tx.clone();
+                    let acp_session_id = session.session_id().clone();
+                    let persistence_queue = persistence_queue.clone();
+                    spawn(async move {
+                        for delay_ms in [50_u64, 150, 250, 400, 600] {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            if let Some(payload) = lookup.resolve() {
+                                let _ = forward_subagent(
+                                    payload,
+                                    &stream_tx,
+                                    discuss_session_id,
+                                    &acp_session_id,
+                                    &persistence_queue,
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    });
                 }
                 if agent_node_was_active && agent_node_terminal.is_none() {
                     break;
@@ -1247,7 +1270,7 @@ async fn handle_agent_node_turn(
 async fn handle_elicitation_callback(
     request: CreateElicitationRequest,
     acp_session_id: SessionId,
-    responder: Responder<CreateElicitationResponse>,
+    responder: ElicitationResponder,
     target: CallbackRouteTarget,
     position_allocator: &TranscriptPositionAllocator,
     pending_elicitation_tx: &mpsc::Sender<PendingElicitationRegistration>,
@@ -1498,6 +1521,11 @@ async fn attach_inspector(
     if attached_readers.0.contains_key(&viewer_session_id) {
         return Ok(Vec::new());
     }
+    if agent_plugin.streams_child_sessions() {
+        let reader = session.follow_child_transcript(child_session_id.clone(), viewer_session_id, stream_tx.clone())?;
+        attached_readers.0.insert(viewer_session_id, reader);
+        return Ok(Vec::new());
+    }
     ensure_agents_workspace_dir(agents_workspace).await;
     let mut child = WorkerSession::attach(
         session.connection().clone(),
@@ -1508,7 +1536,9 @@ async fn attach_inspector(
         callback_router.clone(),
         callback_routes.clone(),
         Some(callback_tx.clone()),
-        Some(session.session_id().clone()),
+        SessionAttachment::Inspector {
+            parent: session.session_id().clone(),
+        },
     )?;
     let load_response = session
         .connection()
@@ -1525,7 +1555,8 @@ async fn attach_inspector(
     let stream_tx = stream_tx.clone();
     let join_handle = spawn(async move {
         let mut buffer = AssistantTurnBuffer::default();
-        let mut capture_state = PluginCaptureState::for_plugin(agent_plugin);
+        let mut capture_state =
+            PluginCaptureState::for_plugin(agent_plugin).with_acp_session_id(child.session_id().to_string());
         let error = loop {
             let update = match child.read_update().await {
                 Ok(update) => update,

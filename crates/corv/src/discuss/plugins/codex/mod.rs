@@ -61,6 +61,23 @@ enum CollabStatus {
     Other,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubagentActivity {
+    agent_thread_id: String,
+    agent_path: String,
+    activity_kind: SubagentActivityKind,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum SubagentActivityKind {
+    Started,
+    Interacted,
+    Interrupted,
+    Completed,
+}
+
 fn capture_collab_tool(
     title: Option<&str>,
     status: Option<&ToolCallStatus>,
@@ -72,6 +89,25 @@ fn capture_collab_tool(
     };
     if tracker.reports_lifecycle() {
         return None;
+    }
+    if let Some(activity) = raw_input.and_then(|input| SubagentActivity::deserialize(input).ok()) {
+        let state = match activity.activity_kind {
+            SubagentActivityKind::Started => Some(DiscussSubagentSurfaceState::Live),
+            SubagentActivityKind::Interacted => None,
+            SubagentActivityKind::Interrupted => Some(DiscussSubagentSurfaceState::Error),
+            SubagentActivityKind::Completed => Some(DiscussSubagentSurfaceState::Done),
+        };
+        tracker.observe(SubagentObservation {
+            capture_id: &activity.agent_thread_id,
+            child_session_id: None,
+            agent_name: activity
+                .agent_path
+                .rsplit('/')
+                .find(|part| !part.is_empty()),
+            description: None,
+            state,
+        });
+        return tracker.next();
     }
     let Some(input) = raw_input.and_then(|input| serde_json::from_value::<CollabInput>(input.clone()).ok()) else {
         return tracker.next();
@@ -129,6 +165,10 @@ struct AgentToml<'a> {
 }
 
 impl DiscussAgentPlugin for CodexPlugin {
+    fn streams_child_sessions(&self) -> bool {
+        true
+    }
+
     fn policy_capabilities(&self) -> super::super::policy::ProviderPolicyCapabilities {
         use super::super::policy::{LevelSupport, PolicyLevel, ProviderPolicyCapabilities};
         let reason = "Codex native roles require config.toml [agents.<name>] table and config_file layer edits; the standalone .codex/agents writer does not perform them";
@@ -344,6 +384,28 @@ mod tests {
         let agent = library.agents_for().next().unwrap();
         let rendered = PLUGIN.render_agent(library, &agent.id, None).unwrap();
         assert!(!rendered[0].contents.contains("sandbox_mode"));
+    }
+
+    #[test]
+    fn activity_reports_track_the_child_without_wait_receivers() {
+        let mut state = PluginCaptureState::for_plugin(&PLUGIN);
+        for (activity, expected) in [
+            ("started", DiscussSubagentSurfaceState::Live),
+            ("completed", DiscussSubagentSurfaceState::Done),
+        ] {
+            let call: ToolCallUpdate = serde_json::from_value(serde_json::json!({
+                "toolCallId": "activity-call", "status": "in_progress",
+                "rawInput": {"activityKind": activity, "agentPath": "/root/handoff_test", "agentThreadId": "child-thread"}
+            }))
+            .expect("activity update");
+            let Some(DiscussUtilityPayload::Subagent { subagent }) = PLUGIN.capture_tool_call_update(&call, &mut state)
+            else {
+                panic!("expected a subagent activity record");
+            };
+            assert_eq!(subagent.capture_id, "child-thread");
+            assert_eq!(subagent.agent_name, "handoff_test");
+            assert_eq!(subagent.surface_state, expected);
+        }
     }
 
     #[test]

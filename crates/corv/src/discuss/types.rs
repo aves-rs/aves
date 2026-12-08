@@ -10,7 +10,7 @@ use agent_client_protocol::v1::schema::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use specta::{DataType, Generics, Type, TypeCollection, datatype::reference::Reference};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -492,6 +492,9 @@ pub enum DiscussStreamEvent {
         /// Accounting snapshot correlated to this turn, when available.
         #[serde(default)]
         turn_usage: Option<DiscussTurnUsage>,
+        /// Display attribution fixed when this assistant turn began.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_author: Option<String>,
     },
     /// A provider-neutral todo or subagent utility update.
     UtilityUpdate {
@@ -568,6 +571,8 @@ pub(crate) struct PendingElicitation {
 /// `WorkerCommand`s to the worker; the `join_handle` lets `StopServer`
 /// request stop, await termination, and confirm drain.
 pub(crate) struct WorkerEntry {
+    /// Confirmed display attribution, pinned while a turn runs.
+    pub(crate) active_agent: watch::Receiver<Option<String>>,
     /// JTI of the delegated worker token, retained for terminal-path revocation.
     pub(crate) worker_jti: Option<uuid::Uuid>,
     /// Exact installed Provider key that owns this worker.

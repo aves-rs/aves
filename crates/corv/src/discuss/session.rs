@@ -111,6 +111,7 @@ impl AgentNodeTerminalState {
 }
 
 pub(super) struct WorkerSessionParams {
+    pub(super) active_agent: tokio::sync::watch::Sender<Option<String>>,
     pub(super) launch_config: Option<SessionLaunchConfig>,
     pub(super) launch_meta: Option<Meta>,
     pub(super) launch_limitations: Vec<LaunchLimitation>,
@@ -1128,6 +1129,7 @@ impl WorkerSession {
                             },
                         },
                         turn_usage: None,
+                        turn_author: None,
                     };
                     if stream.send(event).await.is_err() {
                         return;

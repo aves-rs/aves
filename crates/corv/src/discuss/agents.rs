@@ -124,6 +124,7 @@ pub async fn resolve_permission_responder(
 /// `StopReason` turn boundary.
 #[derive(Clone, Debug)]
 pub(super) struct FlushPayload {
+    pub(super) author: Option<String>,
     pub(super) aggregated_text: String,
     pub(super) aggregated_thought: String,
     /// Ordered transcript parts. Tool-call updates are retained as raw ACP
@@ -136,6 +137,7 @@ pub(super) struct FlushPayload {
 /// Per-session assistant-turn accumulator split by ACP semantic part type.
 #[derive(Debug, Default)]
 pub(super) struct AssistantTurnBuffer {
+    pub(super) author: Option<String>,
     accumulated_text: String,
     accumulated_thought: String,
     parts: Vec<Value>,
@@ -190,6 +192,7 @@ impl AssistantTurnBuffer {
         let aggregated_thought = take(&mut self.accumulated_thought);
         let parts = take(&mut self.parts);
         FlushPayload {
+            author: self.author.clone(),
             aggregated_text,
             aggregated_thought,
             parts,
@@ -344,6 +347,7 @@ pub(super) async fn send_message_to_user(
             acp_session_id: session.clone(),
             payload,
             turn_usage,
+            turn_author: buffer.author.clone(),
         })
         .await
         .map_err(|error| stream_send_error("send_message_to_user.stream", error))?;
@@ -1042,7 +1046,10 @@ mod tests {
         let (stream_tx, mut stream_rx) = mpsc::channel(8);
         let discuss_id = DiscussSessionId::new();
         let session = SessionId::from("stop-session");
-        let mut buffer = AssistantTurnBuffer::default();
+        let mut buffer = AssistantTurnBuffer {
+            author: Some("Fixer".to_owned()),
+            ..Default::default()
+        };
         buffer.append_text("assistant reply");
         let mut capture_state = PluginCaptureState::for_plugin(super::super::plugins::for_agent("custom-agent"));
 
@@ -1068,6 +1075,7 @@ mod tests {
                 utility_payload: _,
             } => {
                 assert_eq!(flush.aggregated_text, "assistant reply");
+                assert_eq!(flush.author.as_deref(), Some("Fixer"));
                 assert_eq!(flush.stop_reason, "end_turn");
             }
             other => panic!("expected TurnBoundary, got {other:?}"),
@@ -1080,10 +1088,12 @@ mod tests {
                 discuss_session_id,
                 acp_session_id,
                 payload,
+                turn_author,
                 ..
             } => {
                 assert_eq!(discuss_session_id, discuss_id);
                 assert_eq!(acp_session_id, session);
+                assert_eq!(turn_author.as_deref(), Some("Fixer"));
                 match payload {
                     AcpAgentMessagePayload::StopReason { stop_reason, .. } => {
                         assert_eq!(stop_reason, StopReason::EndTurn);

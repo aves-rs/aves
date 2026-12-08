@@ -837,6 +837,9 @@ pub enum DiscussResponse {
         discuss_session_id: DiscussSessionId,
         agent_provider: String,
         agent_name: String,
+        /// Live display attribution only; never an authorization identity.
+        #[serde(default)]
+        active_agent: Option<String>,
         node_execution_id: Option<NodeExecutionId>,
     },
     /// Token usage report.

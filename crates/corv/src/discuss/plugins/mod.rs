@@ -454,6 +454,21 @@ pub(super) fn agent_config_option_id(plugin: &dyn DiscussAgentPlugin) -> Option<
     }
 }
 
+/// Display label of the provider-confirmed primary agent, when advertised.
+pub(super) fn active_agent_label(plugin: &dyn DiscussAgentPlugin, options: &[DiscussConfigOption]) -> Option<String> {
+    let id = agent_config_option_id(plugin)?;
+    let option = options
+        .iter()
+        .find(|option| option.id == id && !option.value.trim().is_empty())?;
+    Some(
+        option
+            .options
+            .iter()
+            .find(|choice| choice.value == option.value && !choice.label.trim().is_empty())
+            .map_or_else(|| option.value.clone(), |choice| choice.label.clone()),
+    )
+}
+
 /// Resolve the optional built-in copy source beside the canonical Provider keys.
 pub(super) fn default_workspace_copy_source(provider_name: &str) -> Option<&'static str> {
     match provider_name {
@@ -1138,6 +1153,32 @@ mod tests {
     use super::super::library::{AgentId, SkillId, TeamDefinition};
     use super::super::test_library;
     use super::*;
+
+    #[test]
+    fn active_agent_comes_from_the_plugins_confirmed_agent_option() {
+        let options = [
+            DiscussConfigOption {
+                id: "model".to_owned(),
+                name: "Model".to_owned(),
+                category: "model".to_owned(),
+                value: "some-model".to_owned(),
+                options: Vec::new(),
+            },
+            DiscussConfigOption {
+                id: "mode".to_owned(),
+                name: "Agent".to_owned(),
+                category: "mode".to_owned(),
+                value: "fixer".to_owned(),
+                options: vec![DiscussConfigOptionValue {
+                    value: "fixer".to_owned(),
+                    label: "Fixer".to_owned(),
+                }],
+            },
+        ];
+        let plugin = for_agent(OPENCODE_PLUGIN_NAME);
+        assert_eq!(active_agent_label(plugin, &options).as_deref(), Some("Fixer"));
+        assert_eq!(active_agent_label(plugin, &options[..1]), None);
+    }
 
     #[test]
     fn every_plugin_owns_its_primary_agent_selection() {

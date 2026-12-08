@@ -709,6 +709,7 @@ pub async fn persist_assistant_turn(
         "thought": payload.aggregated_thought,
         "parts": payload.parts,
         "stopReason": payload.stop_reason,
+        "author": payload.author,
     });
     if let Some(usage) = &payload.usage {
         content["usage"] = serde_json::to_value(usage)?;

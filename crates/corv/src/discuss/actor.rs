@@ -591,7 +591,22 @@ impl Actor {
                 issuer,
                 subject,
                 allow_provider_label,
-            } => resolve_identity(&self.persistence, issuer, subject, allow_provider_label).await,
+            } => {
+                let mut result = resolve_identity(&self.persistence, issuer, subject, allow_provider_label).await;
+                if let Ok(DiscussResponse::SessionIdentityResolved {
+                    discuss_session_id,
+                    active_agent,
+                    ..
+                }) = &mut result
+                {
+                    *active_agent = self
+                        .worker_registry
+                        .get(discuss_session_id)
+                        .filter(|entry| !entry.join_handle.is_finished())
+                        .and_then(|entry| entry.active_agent.borrow().clone());
+                }
+                result
+            }
             DiscussRequestPayload::GetTokenUsageReport {
                 from_ms,
                 to_ms,

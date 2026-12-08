@@ -6,7 +6,7 @@ use agent_client_protocol::v1::schema::{AgentCapabilities, McpServer, Meta, Sess
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent};
 use serde_json::{from_str as json_from_str, to_string as json_to_string};
 use tokio::spawn;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use aves::auth::{AuthSudoService, Jwt};
@@ -489,7 +489,8 @@ impl Actor {
             "spawning session worker"
         );
 
-        let (agent, worker_params) = self.worker_session_params(inputs, worker_jwt, worker_command_rx);
+        let (active_agent_tx, active_agent) = watch::channel(inputs.assigned_agent_name.clone());
+        let (agent, worker_params) = self.worker_session_params(inputs, worker_jwt, worker_command_rx, active_agent_tx);
         let worker_name_for_reporting = worker_params.agent_name.clone();
         let workspace_for_reporting = worker_params.agents_workspace.clone();
         let join_handle = spawn(run_session_worker_with_reporting(
@@ -507,6 +508,7 @@ impl Actor {
         self.worker_registry.insert(
             discuss_session_id,
             WorkerEntry {
+                active_agent,
                 agent_name: key.to_string(),
                 worker_jti,
                 command_tx: worker_command_tx,
@@ -570,6 +572,7 @@ impl Actor {
         inputs: SessionWorkerInputs<'_>,
         worker_jwt: Jwt,
         worker_command_rx: mpsc::Receiver<WorkerCommand>,
+        active_agent: watch::Sender<Option<String>>,
     ) -> (AcpAgent, WorkerSessionParams) {
         let SharedWorkerResources {
             callback_router,
@@ -582,6 +585,7 @@ impl Actor {
             shared_mcp_registrations,
         } = inputs.shared;
         let params = WorkerSessionParams {
+            active_agent,
             launch_config: inputs.launch_config,
             launch_meta: inputs.launch_meta,
             launch_limitations: inputs.launch_limitations,

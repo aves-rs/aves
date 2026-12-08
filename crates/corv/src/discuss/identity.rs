@@ -113,6 +113,7 @@ pub(super) async fn resolve(
         discuss_session_id: session.parse().map_err(|_| invalid_row())?,
         agent_provider,
         agent_name,
+        active_agent: None,
         node_execution_id: node
             .map(|value| Uuid::parse_str(&value).map(NodeExecutionId))
             .transpose()

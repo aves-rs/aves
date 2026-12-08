@@ -4358,6 +4358,7 @@ async fn remove_provider_cascade_deletes_only_matching_sessions() {
     actor.worker_registry.insert(
         session_a,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "provider-a".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -4370,6 +4371,7 @@ async fn remove_provider_cascade_deletes_only_matching_sessions() {
     actor.worker_registry.insert(
         session_b,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "provider-b".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -4578,6 +4580,7 @@ async fn remove_provider_partial_failure_leaves_provider_present() {
     actor.worker_registry.insert(
         session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "provider-a".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -5744,6 +5747,7 @@ async fn set_config_option_fails_closed_when_capability_unset() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -5804,6 +5808,7 @@ async fn set_config_option_allowed_once_capability_raised() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -5930,6 +5935,7 @@ async fn assistant_turn_persists_at_stop_boundary_and_loads_after_reseed() {
     rebooted_actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent-a".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -6044,6 +6050,7 @@ async fn persistence_queue_drains_assistant_turn_on_shutdown() {
         PersistenceJob::AssistantTurn {
             assistant_position: 1,
             flush: FlushPayload {
+                author: None,
                 aggregated_text: "assistant text".to_string(),
                 aggregated_thought: String::new(),
                 parts: vec![serde_json::json!({"kind": "text", "text": "assistant text"})],
@@ -6079,6 +6086,7 @@ async fn restored_session_turns_continue_after_persisted_maximum_position() {
         &sid,
         1,
         &FlushPayload {
+            author: None,
             aggregated_text: "first assistant".to_string(),
             aggregated_thought: String::new(),
             parts: vec![serde_json::json!({"kind": "text", "text": "first assistant"})],
@@ -6102,6 +6110,7 @@ async fn restored_session_turns_continue_after_persisted_maximum_position() {
         &sid,
         next_position + 1,
         &FlushPayload {
+            author: None,
             aggregated_text: "next assistant".to_string(),
             aggregated_thought: String::new(),
             parts: vec![serde_json::json!({"kind": "text", "text": "next assistant"})],
@@ -6143,6 +6152,7 @@ async fn mixed_elicitation_and_ordinary_turns_load_and_prune_chronologically() {
         &sid,
         1,
         &FlushPayload {
+            author: None,
             aggregated_text: "first assistant".to_string(),
             aggregated_thought: String::new(),
             parts: vec![serde_json::json!({"kind": "text", "text": "first assistant"})],
@@ -6180,6 +6190,7 @@ async fn mixed_elicitation_and_ordinary_turns_load_and_prune_chronologically() {
                 &sid,
                 allocated_position,
                 &FlushPayload {
+                    author: None,
                     aggregated_text: "next assistant".to_string(),
                     aggregated_thought: String::new(),
                     parts: vec![serde_json::json!({"kind": "text", "text": "next assistant"})],
@@ -6638,6 +6649,7 @@ async fn list_sessions_does_not_materialize_unknown_provider_sessions() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent-a".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -7057,6 +7069,7 @@ async fn remove_session_deletes_parent_cascades_turns_and_cleans_worker() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent-a".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -7125,6 +7138,7 @@ async fn remove_session_is_idempotent_for_missing_row() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -7204,6 +7218,7 @@ async fn desktop_attach_reuses_ready_warmed_worker() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -7257,6 +7272,7 @@ async fn desktop_attach_waits_for_warming_worker_readiness() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
             worker_jti: Some(uuid::Uuid::nil()),
@@ -8278,6 +8294,7 @@ fn stream_event_agent_message_serde_roundtrip() {
             stop_reason: StopReason::EndTurn,
         },
         turn_usage: None,
+        turn_author: None,
     };
 
     let json = serde_json::to_value(&event).expect("serialize");
@@ -8360,6 +8377,7 @@ async fn renameable_session(
     actor.worker_registry.insert(
         session_id,
         WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
             worker_jti: None,
@@ -8430,6 +8448,7 @@ async fn rename_without_a_live_worker_is_still_saved() {
 
 fn test_worker_entry(command_tx: mpsc::Sender<WorkerCommand>, join_handle: tokio::task::JoinHandle<()>) -> WorkerEntry {
     WorkerEntry {
+        active_agent: tokio::sync::watch::channel(None).1,
         active_turn: false,
         agent_name: "agent".to_string(),
         worker_jti: None,

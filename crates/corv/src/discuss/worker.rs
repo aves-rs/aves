@@ -135,6 +135,7 @@ pub(super) async fn run_connected_session(
         auth_launch_server: _,
         session_name,
         agent_name,
+        active_agent,
         next_turn_position,
         next_usage_ordinal,
         price_index,
@@ -184,6 +185,9 @@ pub(super) async fn run_connected_session(
     );
     let mut position_allocator = TranscriptPositionAllocator::new(next_turn_position);
     let agent_plugin = plugins::for_agent(&agent_name);
+    if let Some(agent) = plugins::active_agent_label(agent_plugin, &latest_config_options) {
+        active_agent.send_replace(Some(agent));
+    }
     launch_limitations.extend(opened.launch_limitations);
     let acknowledged = acknowledge_worker_ready(
         &persistence_queue,
@@ -228,6 +232,7 @@ pub(super) async fn run_connected_session(
         buffer: &mut buffer,
         usage: &mut usage,
         latest_config_options: &mut latest_config_options,
+        active_agent: &active_agent,
         session_settings: &mut session_settings,
         position_allocator: &mut position_allocator,
         attached_readers: &mut attached_readers,
@@ -287,6 +292,7 @@ struct ConnectedLoopState<'a> {
     buffer: &'a mut AssistantTurnBuffer,
     usage: &'a mut UsageTurnAccumulator,
     latest_config_options: &'a mut Vec<DiscussConfigOption>,
+    active_agent: &'a tokio::sync::watch::Sender<Option<String>>,
     session_settings: &'a mut ConfigSettings,
     position_allocator: &'a mut TranscriptPositionAllocator,
     attached_readers: &'a mut AttachedInspectorReaders,
@@ -331,6 +337,7 @@ async fn pump_connected_session(
         buffer,
         usage,
         latest_config_options,
+        active_agent,
         session_settings,
         position_allocator,
         attached_readers,
@@ -377,6 +384,10 @@ async fn pump_connected_session(
                     agent_node_terminal_state,
                     agent_node_deadline,
                 ).await?;
+                if **awaiting_turn {
+                    buffer.author = None;
+                    refresh_active_agent(active_agent, agent_plugin, latest_config_options);
+                }
                 // One update can change several subagents; the capture returned the first.
                 while let Some(subagent) = capture_state.next_subagent() {
                     forward_subagent(subagent, stream_tx, discuss_session_id, session.session_id(), persistence_queue)
@@ -450,6 +461,7 @@ async fn pump_connected_session(
                         if **awaiting_turn && let Some(claim) = &mut **mcp_claim {
                             refresh_stale_mcp_registration(session, agents_workspace, mcp_descriptors, claim).await;
                         }
+                        if **awaiting_turn { buffer.author = active_agent.borrow().clone(); }
                         handle_send_user_turn(
                             TurnState {
                                 session,
@@ -475,6 +487,7 @@ async fn pump_connected_session(
                         accepted,
                         terminal,
                     }) => {
+                        if **awaiting_turn { buffer.author = active_agent.borrow().clone(); }
                         handle_agent_node_turn(
                             session,
                             text,
@@ -517,15 +530,21 @@ async fn pump_connected_session(
                         .await?;
                     }
                     Some(WorkerCommand::SetConfigOption { config_id, value, reply }) => {
-                        let request = persist_set_config_option(
-                            session,
-                            config_id,
-                            value,
-                            agent_plugin,
-                            latest_config_options,
-                            session_settings,
-                            persistence_queue,
-                        );
+                        let request = async {
+                            persist_set_config_option(
+                                session,
+                                config_id,
+                                value,
+                                agent_plugin,
+                                latest_config_options,
+                                session_settings,
+                                persistence_queue,
+                            ).await?;
+                            if **awaiting_turn {
+                                refresh_active_agent(active_agent, agent_plugin, latest_config_options);
+                            }
+                            Ok(())
+                        };
                         if !reply_unless_closed(reply, request).await { continue; }
                     }
                     Some(WorkerCommand::GetSessionModes { reply }) => {
@@ -1717,6 +1736,22 @@ async fn handle_session_update(
         }
     }
     Ok(())
+}
+
+fn refresh_active_agent(
+    active_agent: &tokio::sync::watch::Sender<Option<String>>,
+    plugin: &dyn DiscussAgentPlugin,
+    options: &[DiscussConfigOption],
+) {
+    if let Some(agent) = plugins::active_agent_label(plugin, options) {
+        active_agent.send_if_modified(|current| {
+            if current.as_ref() == Some(&agent) {
+                return false;
+            }
+            *current = Some(agent);
+            true
+        });
+    }
 }
 
 async fn set_turn_activity(

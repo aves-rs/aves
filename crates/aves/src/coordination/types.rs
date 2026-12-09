@@ -823,6 +823,29 @@ pub struct EnvelopeRef {
     pub envelope_digest: RecordHash,
 }
 
+/// A machine-published opaque change and its recipient envelopes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, schemars::JsonSchema)]
+pub struct ChangeRegistered {
+    pub domain: DomainId,
+    pub owner: UserId,
+    pub publisher: MachineId,
+    pub change_id: [u8; 16],
+    pub blob: BlobHash,
+    pub format_version: u32,
+    pub envelopes: Vec<EnvelopeRef>,
+}
+
+impl RegisteredTransaction for ChangeRegistered {
+    const PURPOSE: &'static str = "aves/coordination/record/change-registered/v1";
+}
+
+/// A committed change and the height at which it was first registered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, schemars::JsonSchema)]
+pub struct ChangeRecord {
+    pub change: ChangeRegistered,
+    pub height: Height,
+}
+
 /// Original verification evidence, or explicit absence of evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, schemars::JsonSchema)]
 pub enum RecordAttestation {

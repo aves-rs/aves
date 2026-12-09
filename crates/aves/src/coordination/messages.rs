@@ -6,15 +6,16 @@ use crate::bus::BusRpcContext;
 use super::domain::CoordinationDomain;
 use super::signing::MachineRecord as SignableMachineRecord;
 use super::types::{
-    Acceptance, ChainHalted, ChainPolicyChanged, ChainPolicyRecord, ChainRecord, CommittedSnapshot, CoordinationError,
-    CoordinationEventId, CoordinationExecutionId, DomainId, EffectiveValidator, EnvelopeAddition, ExecutionCancelled,
-    ExecutionCreated, ExecutionLanded, ExecutionRecord, GenesisDescriptor, Height, Invitation, InvitationRecord,
-    MachineBound, MachineId, MachineRecord, MachineRegistered, MachineUnbound, MemberAuthority, MemberAuthorityUpdated,
-    MemberMachineCertUpdate, MemberPowerChanged, MemberPowerRecord, MemberRecord, MemberRemoved,
-    MemberValidatorSplitChanged, MemberValidatorSplitRecord, MembershipDecision, OwnerRegistration, PublicKey,
-    PublicationRecord, RecordHash, Regenesis, SchemaActivated, ScopedPublicationKey, ShareGrantChanged, ShareScope,
-    SharingNotice, SharingNoticeKey, SharingNoticeRecord, SignedBody, StoryPublished, UserEncRotated, UserId,
-    UserRecord, UserRegistered, UserRevoked, UserRootRotated, UserSuccessorLinked, VerificationReport,
+    Acceptance, ChainHalted, ChainPolicyChanged, ChainPolicyRecord, ChainRecord, ChangeRecord, ChangeRegistered,
+    CommittedSnapshot, CoordinationError, CoordinationEventId, CoordinationExecutionId, DomainId, EffectiveValidator,
+    EnvelopeAddition, ExecutionCancelled, ExecutionCreated, ExecutionLanded, ExecutionRecord, GenesisDescriptor,
+    Height, Invitation, InvitationRecord, MachineBound, MachineId, MachineRecord, MachineRegistered, MachineUnbound,
+    MemberAuthority, MemberAuthorityUpdated, MemberMachineCertUpdate, MemberPowerChanged, MemberPowerRecord,
+    MemberRecord, MemberRemoved, MemberValidatorSplitChanged, MemberValidatorSplitRecord, MembershipDecision,
+    OwnerRegistration, PublicKey, PublicationRecord, RecordHash, Regenesis, SchemaActivated, ScopedPublicationKey,
+    ShareGrantChanged, ShareScope, SharingNotice, SharingNoticeKey, SharingNoticeRecord, SignedBody, StoryPublished,
+    UserEncRotated, UserId, UserRecord, UserRegistered, UserRevoked, UserRootRotated, UserSuccessorLinked,
+    VerificationReport,
 };
 
 /// Request routed from the generated coordination handler to the chain host owner.
@@ -32,6 +33,18 @@ pub struct CoordinationRequest {
 )]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum CoordinationRequestPayload {
+    /// Submits a signed opaque change registration.
+    #[operation(name = "submitChangeRegistered", kind = "mutation", response = TransactionSubmittedOutput, response_variant = "TransactionSubmitted")]
+    SubmitChangeRegistered {
+        domain: DomainId,
+        record: SignedBody<ChangeRegistered>,
+    },
+    /// Lists the chain's committed changes.
+    #[operation(name = "listChanges", kind = "query", response = ChangesOutput, response_variant = "Changes")]
+    ListChanges { domain: DomainId },
+    /// Reads one committed change by its opaque identifier.
+    #[operation(name = "getChange", kind = "query", response = ChangeOutput, response_variant = "Change")]
+    GetChange { domain: DomainId, change_id: [u8; 16] },
     /// Reads a chain's effective roster at the requested height, or its next height.
     #[operation(name = "getEffectiveRoster", kind = "query", response = EffectiveRosterOutput, response_variant = "EffectiveRoster")]
     GetEffectiveRoster { domain: DomainId, height: Option<u64> },
@@ -408,6 +421,10 @@ pub enum CoordinationBroadcast {
 #[aves::bus_responses]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum CoordinationResponse {
+    /// Committed change records.
+    Changes { records: Vec<ChangeRecord> },
+    /// A committed change, if present.
+    Change { record: Option<ChangeRecord> },
     /// Height-specific validators and the chain's current halted state.
     EffectiveRoster {
         height: u64,

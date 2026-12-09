@@ -5997,6 +5997,59 @@ async fn load_without_a_worker_returns_saved_history_without_the_provider() {
     assert!(actor.worker_registry.is_empty());
 }
 
+#[tokio::test]
+async fn history_export_keeps_replay_and_saved_elicitation() {
+    let (persistence, _temp) = persistence_with_notnull_schema().await;
+    let session = DiscussSessionId::new();
+    let sid = session.to_string();
+    persist_session_open(&persistence, &sid, "acp-history").await;
+    persist_initial_turn(&persistence, &sid, "acp-history", "saved message").await;
+    persist_elicitation_turn_inner(
+        &persistence,
+        &sid,
+        "question",
+        ElicitationPersistenceInput {
+            position: 1,
+            message: "Proceed?".to_owned(),
+        },
+        DiscussElicitationAnswer::Cancel,
+    )
+    .await
+    .expect("persist answer");
+    let (bus, _mock) = MockBus::new(8);
+    let (broadcast, _) = mpsc::channel(1);
+    let (mut actor, _actor_temp) = make_migrated_actor(bus, broadcast).await;
+    actor.persistence = persistence;
+    let (commands, mut receiver) = mpsc::channel(1);
+    let worker = tokio::spawn(async move {
+        if let Some(WorkerCommand::ExportProviderHistory { reply, .. }) = receiver.recv().await {
+            let event = DiscussStreamEvent::AgentMessage {
+                discuss_session_id: session,
+                acp_session_id: SessionId::from("acp-history"),
+                payload: AcpAgentMessagePayload::StopReason {
+                    session_id: "acp-history".to_owned(),
+                    stop_reason: StopReason::EndTurn,
+                },
+                turn_usage: None,
+                turn_author: None,
+            };
+            reply.send(Ok(vec![event])).expect("replay receiver");
+        }
+    });
+    actor
+        .worker_registry
+        .insert(session, test_worker_entry(commands, worker));
+    let (reply, response) = oneshot::channel();
+    actor.start_history_export(session, reply).await;
+    let DiscussResponse::SessionHistory { turns, replay_json, .. } = response.await.unwrap().unwrap() else {
+        panic!("expected history");
+    };
+    assert_eq!(replay_json.len(), 1);
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].role, "elicitation");
+    assert!(turns[0].content_json.contains("cancelled"));
+}
+
 #[test]
 fn cancelled_turn_flushes_partial_content_once_and_late_stop_is_empty() {
     let mut buffer = AssistantTurnBuffer::default();

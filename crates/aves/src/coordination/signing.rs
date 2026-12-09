@@ -17,9 +17,9 @@ use super::authority::current_member_authority;
 use super::transaction::{ApplyOutcome, PendingTransaction, verify_body};
 
 use super::types::{
-    Acceptance, ConsensusProposal, ConsensusVote, CoordinationContext, CoordinationError, CoordinationEventId,
-    DomainId, EnvelopeAddition, ExecutionCancelled, ExecutionCreated, ExecutionLanded, Invitation, MachineId,
-    MachineRegistered, MemberAuthorityUpdated, MemberMachineSelfRegistration, MemberValidatorSplitChanged,
+    Acceptance, ChangeRegistered, ConsensusProposal, ConsensusVote, CoordinationContext, CoordinationError,
+    CoordinationEventId, DomainId, EnvelopeAddition, ExecutionCancelled, ExecutionCreated, ExecutionLanded, Invitation,
+    MachineId, MachineRegistered, MemberAuthorityUpdated, MemberMachineSelfRegistration, MemberValidatorSplitChanged,
     PublicKey as CoordinationPublicKey, PublicationEnvelopeRef, RegisteredTransaction, ScopedPublicationKey,
     ShareScope, SharingNotice, SignedBody, StoryPublished, UserId, VerificationReport,
 };
@@ -27,6 +27,7 @@ use super::types::{
 /// Closed set of records authorized for local machine-key signing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, schemars::JsonSchema)]
 pub enum MachineRecord {
+    ChangeRegistered(ChangeRegistered),
     ExecutionCreated(ExecutionCreated),
     ExecutionLanded(ExecutionLanded),
     ExecutionCancelled(ExecutionCancelled),
@@ -85,6 +86,7 @@ fn sign_machine_record_with_signer(
     }
 
     match record {
+        MachineRecord::ChangeRegistered(body) => sign_transaction!(body, ChangeRegistered),
         MachineRecord::ExecutionCreated(body) => sign_transaction!(body, ExecutionCreated),
         MachineRecord::ExecutionLanded(body) => sign_transaction!(body, ExecutionLanded),
         MachineRecord::ExecutionCancelled(body) => sign_transaction!(body, ExecutionCancelled),
@@ -147,6 +149,8 @@ fn ensure_no_conflict(
         };
     }
     let conflict = match record {
+        MachineRecord::ChangeRegistered(body) => state.changes.get(&(body.domain, body.change_id)).is_some_and(|old| old.change != *body)
+            || pending_conflict!(ChangeRegistered, body, |a: &ChangeRegistered, b: &ChangeRegistered| a.domain == b.domain && a.change_id == b.change_id),
         MachineRecord::ExecutionCreated(body) => state.executions.get(body.execution_id.0.0.as_bytes()).is_some_and(|old|
             old.machine != body.machine || old.flow_id != body.flow_id)
             || pending_conflict!(ExecutionCreated, body, |a: &ExecutionCreated, b: &ExecutionCreated| a.execution_id == b.execution_id),
@@ -203,7 +207,12 @@ fn ensure_no_conflict(
     }
 }
 
-fn machine_belongs_to(state: &CommittedState, user: UserId, machine: MachineId, key: CoordinationPublicKey) -> bool {
+pub(super) fn machine_belongs_to(
+    state: &CommittedState,
+    user: UserId,
+    machine: MachineId,
+    key: CoordinationPublicKey,
+) -> bool {
     if current_member_authority(state, user).is_some_and(|authority| {
         authority
             .certified_machines
@@ -285,6 +294,14 @@ fn ensure_machine_identity(
     key: CoordinationPublicKey,
 ) -> Result<(), CoordinationError> {
     let valid = match record {
+        MachineRecord::ChangeRegistered(body) => {
+            body.domain == domain
+                && machine_belongs_to(state, body.owner, body.publisher, key)
+                && body
+                    .envelopes
+                    .iter()
+                    .all(|envelope| super::sharing::certified_recipient(state, envelope).is_some())
+        }
         MachineRecord::ExecutionCreated(body) => state.machines.get(&body.machine).is_some_and(|machine| {
             machine
                 .bindings

@@ -1,4 +1,10 @@
-use std::{collections::HashMap, future::pending, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::pending,
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
@@ -26,7 +32,8 @@ use aves::utils::buffers::DEFAULT_BUFFER_SIZE;
 
 use super::agents::{
     AgentMessageForwardContext, AgentMessageForwardOutcome, AssistantTurnBuffer, TranscriptPositionAllocator,
-    prepare_elicitation_request, prepare_permission_request, resolve_permission_responder, send_message_to_user,
+    export_provider_history, prepare_elicitation_request, prepare_permission_request, resolve_permission_responder,
+    send_message_to_user,
 };
 use super::boot::DiscussMcpDomain;
 use super::config::merged_config_preferences;
@@ -352,6 +359,7 @@ async fn pump_connected_session(
         title_supported,
         capabilities,
     } = state;
+    let mut pending_exports = VecDeque::new();
     loop {
         select! {
             update = session.read_update() => {
@@ -574,6 +582,9 @@ async fn pump_connected_session(
                     Some(WorkerCommand::LoadProviderSession { acp_session_id, reply }) => {
                         if !reply_unless_closed(reply, load_provider_session(session, &acp_session_id, agents_workspace)).await { continue; }
                     }
+                    Some(WorkerCommand::ExportProviderHistory { acp_session_id, reply }) => {
+                        pending_exports.push_back((acp_session_id, reply));
+                    }
                     Some(WorkerCommand::AttachInspector {
                         viewer_session_id,
                         child_session_id,
@@ -602,6 +613,26 @@ async fn pump_connected_session(
                         let _ = reply.send(Ok(()));
                     }
                 }
+            }
+        }
+        if **awaiting_turn {
+            while let Some((acp_session_id, reply)) = pending_exports.pop_front() {
+                if reply.is_closed() {
+                    continue;
+                }
+                let result = if capabilities.load_session {
+                    export_provider_history(
+                        session,
+                        &acp_session_id,
+                        agents_workspace,
+                        discuss_session_id,
+                        agent_plugin,
+                    )
+                    .await
+                } else {
+                    Ok(Vec::new())
+                };
+                let _ = reply.send(result);
             }
         }
         if let Some(claim) = &mut **mcp_claim {

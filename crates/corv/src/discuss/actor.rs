@@ -525,6 +525,12 @@ impl Actor {
             return;
         }
 
+        if let DiscussRequestPayload::ExportSessionHistory { discuss_session_id } = &payload {
+            self.start_history_export(*discuss_session_id, reply_to)
+                .await;
+            return;
+        }
+
         if let DiscussRequestPayload::AddProvider {
             provider_name,
             provider_spec,
@@ -1028,6 +1034,7 @@ impl Actor {
                 discuss_session_id,
                 page,
             } => self.handle_load_session(discuss_session_id, page).await,
+            DiscussRequestPayload::ExportSessionHistory { .. } => unreachable!("history export is handled above"),
             DiscussRequestPayload::GetConfigOptions { discuss_session_id } => {
                 self.handle_get_config_options(discuss_session_id).await
             }

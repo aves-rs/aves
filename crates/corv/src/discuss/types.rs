@@ -616,6 +616,11 @@ pub(crate) enum WorkerCommand {
         acp_session_id: SessionId,
         reply: oneshot::Sender<Result<ProviderSessionInfo, DiscussError>>,
     },
+    /// Capture a provider's session-load replay without publishing it.
+    ExportProviderHistory {
+        acp_session_id: SessionId,
+        reply: oneshot::Sender<Result<Vec<DiscussStreamEvent>, DiscussError>>,
+    },
     /// Attach a viewer to a provider child session on this worker's connection.
     AttachInspector {
         viewer_session_id: DiscussSessionId,

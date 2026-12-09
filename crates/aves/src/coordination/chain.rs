@@ -649,6 +649,11 @@ impl CoordinationApplication {
                     .collect(),
                 share_grants: committed.share_grants.clone(),
                 publications: committed.publications.clone(),
+                changes: committed
+                    .changes
+                    .iter()
+                    .map(|(key, value)| (*key, value.clone()))
+                    .collect(),
                 envelope_additions: committed.envelope_additions.clone(),
                 verification_reports: committed.verification_reports.clone(),
                 owner_actions: committed.owner_actions.clone(),
@@ -936,6 +941,7 @@ impl CoordinationApplication {
             sharing_notice_signers: unique_map(value.sharing_notice_signers)?,
             share_grants: value.share_grants,
             publications: value.publications,
+            changes: unique_map(value.changes)?,
             envelope_additions: value.envelope_additions,
             verification_reports: value.verification_reports,
             owner: None,

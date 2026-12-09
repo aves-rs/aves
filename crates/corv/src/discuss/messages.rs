@@ -635,6 +635,10 @@ pub enum DiscussRequestPayload {
         page: Option<DiscussTranscriptPage>,
     },
 
+    /// Export a session's provider history, falling back to its saved window.
+    #[privileged(reason = "history export reconnects and controls a live provider session")]
+    ExportSessionHistory { discuss_session_id: DiscussSessionId },
+
     /// Get the provider-exposed config options for a live or loaded session.
     ///
     /// Read-only query keyed by `discuss_session_id`.
@@ -810,6 +814,7 @@ pub(super) fn acp_request_kind(payload: &DiscussRequestPayload) -> &'static str 
         DiscussRequestPayload::ConnectProviderSession { .. } => "connectProviderSession",
         DiscussRequestPayload::ListSessions => "listSessions",
         DiscussRequestPayload::LoadSession { .. } => "loadSession",
+        DiscussRequestPayload::ExportSessionHistory { .. } => "exportSessionHistory",
         DiscussRequestPayload::GetConfigOptions { .. } => "getConfigOptions",
         DiscussRequestPayload::GetSessionModes { .. } => "getSessionModes",
         DiscussRequestPayload::GetProviderAuthStatus { .. } => "getProviderAuthStatus",
@@ -978,6 +983,14 @@ pub enum DiscussResponse {
         /// reached its start or no page was requested.
         #[serde(default)]
         earlier: Option<DiscussTranscriptCursor>,
+    },
+
+    /// Provider replay events or, when unavailable, the saved transcript window.
+    SessionHistory {
+        session: DiscussSessionInfo,
+        turns: Vec<DiscussChatTurnRecord>,
+        subagents: Vec<DiscussSubagentRecord>,
+        replay_json: Vec<String>,
     },
 
     /// Provider-exposed config options for a live or loaded session.

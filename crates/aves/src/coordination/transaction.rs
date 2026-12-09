@@ -17,15 +17,15 @@ use super::membership::{OwnerAction, apply_member_action, apply_owner_action};
 use super::notices::apply_sharing_notice;
 use super::signing::{ChainSigningScheme, ChainVerifier};
 use super::types::{
-    Acceptance, ChainKind, ChainPolicyChanged, ChainPolicyRecord, ConsensusProposalPart, CoordinationContext,
-    CoordinationError, CoordinationEventId, DomainId, EnvelopeAddition, ExecutionCancelled, ExecutionCreated,
-    ExecutionLanded, ExecutionRecord, Height, Invitation, InvitationId, InvitationRecord, MachineBound, MachineId,
-    MachineRecord, MachineRegistered, MachineUnbound, MemberAuthority, MemberAuthorityUpdated, MemberMachineCertUpdate,
-    MemberPowerChanged, MemberPowerRecord, MemberRecord, MemberRemoved, MemberValidatorSplitChanged,
-    MemberValidatorSplitRecord, MembershipDecision, OwnerRegistration, PublicKey, PublicationRecord, Regenesis,
-    RegisteredTransaction, SchemaActivated, ShareGrantChanged, SharingNotice, SharingNoticeKey, SignedBody,
-    StoryPublished, UserEncRotated, UserId, UserRecord, UserRegistered, UserRevoked, UserRootRotated,
-    UserSuccessorLinked, VerificationReport,
+    Acceptance, ChainKind, ChainPolicyChanged, ChainPolicyRecord, ChangeRecord, ChangeRegistered,
+    ConsensusProposalPart, CoordinationContext, CoordinationError, CoordinationEventId, DomainId, EnvelopeAddition,
+    ExecutionCancelled, ExecutionCreated, ExecutionLanded, ExecutionRecord, Height, Invitation, InvitationId,
+    InvitationRecord, MachineBound, MachineId, MachineRecord, MachineRegistered, MachineUnbound, MemberAuthority,
+    MemberAuthorityUpdated, MemberMachineCertUpdate, MemberPowerChanged, MemberPowerRecord, MemberRecord,
+    MemberRemoved, MemberValidatorSplitChanged, MemberValidatorSplitRecord, MembershipDecision, OwnerRegistration,
+    PublicKey, PublicationRecord, Regenesis, RegisteredTransaction, SchemaActivated, ShareGrantChanged, SharingNotice,
+    SharingNoticeKey, SignedBody, StoryPublished, UserEncRotated, UserId, UserRecord, UserRegistered, UserRevoked,
+    UserRootRotated, UserSuccessorLinked, VerificationReport,
 };
 
 /// Forwards Malachite's application requests into the coordination actor's channel.
@@ -60,6 +60,7 @@ impl RactorActor for ConsensusMessageAdapter {
 /// Admission persists before acknowledgement; application occurs only after Malachite decides.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum PendingTransaction {
+    ChangeRegistered(SignedBody<ChangeRegistered>),
     SharingNotice(Box<SignedBody<SharingNotice>>),
     ShareGrantChanged(SignedBody<ShareGrantChanged>),
     StoryPublished(SignedBody<StoryPublished>),
@@ -93,6 +94,7 @@ pub(super) enum PendingTransaction {
 impl PendingTransaction {
     pub(super) fn body_json(&self) -> Result<String, CoordinationError> {
         match self {
+            Self::ChangeRegistered(body) => serde_json::to_string(body),
             Self::SharingNotice(body) => serde_json::to_string(body),
             Self::ShareGrantChanged(body) => serde_json::to_string(body),
             Self::StoryPublished(body) => serde_json::to_string(body),
@@ -133,6 +135,8 @@ impl PendingTransaction {
 
     pub(super) fn verify_signature(&self, domain: DomainId) -> Result<(), CoordinationError> {
         match self {
+            Self::ChangeRegistered(body) if body.body.domain == domain => verify_body(body, domain),
+            Self::ChangeRegistered(_) => Err(CoordinationError::SignatureInvalid),
             Self::SharingNotice(body) if body.body.domain == domain => verify_body(body, domain),
             Self::SharingNotice(_) => Err(CoordinationError::SignatureInvalid),
             Self::ShareGrantChanged(body) if body.body.domain == domain => verify_body(body, domain),
@@ -286,6 +290,7 @@ impl PendingTransaction {
     /// Authorizes and applies one transaction to the supplied committed projection.
     fn apply_authorized(self, committed: &mut CommittedState, height: Height) -> Result<(), CoordinationError> {
         match self {
+            PendingTransaction::ChangeRegistered(_) => return Err(CoordinationError::SignatureInvalid),
             PendingTransaction::SharingNotice(_) => return Err(CoordinationError::SignatureInvalid),
             PendingTransaction::ShareGrantChanged(_)
             | PendingTransaction::StoryPublished(_)
@@ -598,6 +603,8 @@ pub(super) struct IdleValueReply {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct CommittedRecovery {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) changes: Vec<((DomainId, [u8; 16]), ChangeRecord)>,
     #[serde(default)]
     pub(super) roster_history: Vec<(u64, Vec<(PublicKey, u64)>)>,
     #[serde(default)]

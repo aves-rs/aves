@@ -187,7 +187,10 @@ impl Actor {
             });
         }
         let domain = match &payload {
-            CoordinationRequestPayload::GetEffectiveRoster { domain, .. }
+            CoordinationRequestPayload::SubmitChangeRegistered { domain, .. }
+            | CoordinationRequestPayload::ListChanges { domain }
+            | CoordinationRequestPayload::GetChange { domain, .. }
+            | CoordinationRequestPayload::GetEffectiveRoster { domain, .. }
             | CoordinationRequestPayload::SignMachineRecord { domain, .. }
             | CoordinationRequestPayload::SubmitShareGrantChanged { domain, .. }
             | CoordinationRequestPayload::SubmitStoryPublished { domain, .. }
@@ -345,6 +348,29 @@ impl Actor {
                 self.submit(host, PendingTransaction::StoryPublished(record))
                     .await
             }
+            CoordinationRequestPayload::SubmitChangeRegistered { record, .. } => {
+                self.submit(host, PendingTransaction::ChangeRegistered(record))
+                    .await
+            }
+            CoordinationRequestPayload::ListChanges { .. } => Ok(CoordinationResponse::Changes {
+                records: host
+                    .abci
+                    .state
+                    .committed
+                    .changes
+                    .values()
+                    .cloned()
+                    .collect(),
+            }),
+            CoordinationRequestPayload::GetChange { domain, change_id } => Ok(CoordinationResponse::Change {
+                record: host
+                    .abci
+                    .state
+                    .committed
+                    .changes
+                    .get(&(domain, change_id))
+                    .cloned(),
+            }),
             CoordinationRequestPayload::SubmitEnvelopeAddition { record, .. } => {
                 self.submit(host, PendingTransaction::EnvelopeAddition(record))
                     .await

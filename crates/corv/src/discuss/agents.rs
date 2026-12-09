@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::mem::take;
+use std::path::Path;
 use std::sync::{
     Arc,
     atomic::{AtomicI64, Ordering},
@@ -16,6 +17,7 @@ use agent_client_protocol::v1::{
     },
 };
 use agent_client_protocol::{Dispatch, Error as AcpCrateError, Responder};
+use aves::utils::buffers::DEFAULT_BUFFER_SIZE;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
@@ -24,6 +26,7 @@ use super::elicitation::classify_elicitation_schema;
 use super::error::DiscussError;
 use super::plugins::{DiscussAgentPlugin, PluginCaptureState};
 use super::report_types::DiscussCompletionKind;
+use super::session::{WorkerSession, load_session_request};
 use super::types::{
     AcpAgentMessagePayload, AcpDispatchPayload, AcpDispatchResponsePayload, DiscussElicitationAnswer,
     DiscussPermissionOption, DiscussSessionId, DiscussStreamEvent, DiscussTurnUsage, DiscussUtilityPayload,
@@ -234,6 +237,58 @@ pub(super) struct AgentMessageForwardContext<'a> {
     pub(super) agent_plugin: &'a dyn DiscussAgentPlugin,
     pub(super) capture_state: &'a mut PluginCaptureState,
     pub(super) usage: Option<(&'a mut UsageTurnAccumulator, &'a mpsc::Sender<PersistenceJob>)>,
+}
+
+/// Collect only the updates delivered while a provider loads this session.
+pub(super) async fn export_provider_history(
+    session: &mut WorkerSession,
+    acp_session_id: &SessionId,
+    agents_workspace: &Path,
+    discuss_session_id: DiscussSessionId,
+    agent_plugin: &'static dyn DiscussAgentPlugin,
+) -> Result<Vec<DiscussStreamEvent>, DiscussError> {
+    let connection = session.connection().clone();
+    let request = connection
+        .send_request(load_session_request(
+            acp_session_id.clone(),
+            agents_workspace.to_path_buf(),
+            &[],
+        ))
+        .block_task();
+    tokio::pin!(request);
+    let (stream_tx, mut stream_rx) = mpsc::channel(DEFAULT_BUFFER_SIZE);
+    let mut buffer = AssistantTurnBuffer::default();
+    let mut capture_state =
+        PluginCaptureState::for_plugin(agent_plugin).with_acp_session_id(acp_session_id.to_string());
+    let mut events = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            update = session.read_update() => {
+                let outcome = send_message_to_user(
+                    AgentMessageForwardContext {
+                        stream_tx: &stream_tx,
+                        discuss_session_id,
+                        session: acp_session_id,
+                        agent_plugin,
+                        capture_state: &mut capture_state,
+                        usage: None,
+                    },
+                    update?, &mut buffer, false,
+                ).await?;
+                if matches!(outcome, AgentMessageForwardOutcome::TurnBoundary { .. }) {
+                    buffer = AssistantTurnBuffer::default();
+                }
+                while let Ok(event) = stream_rx.try_recv() {
+                    events.push(event);
+                }
+            }
+            result = &mut request => {
+                result?;
+                return Ok(events);
+            }
+        }
+    }
 }
 
 /// Handles an incoming ACP message from the agent.

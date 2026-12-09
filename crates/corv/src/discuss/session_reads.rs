@@ -107,6 +107,82 @@ fn tool_safe_start(parts: &[Value], mut start: usize, end: usize) -> usize {
 }
 
 impl Actor {
+    /// Starts a private replay on the owning worker without blocking the actor mailbox.
+    pub(super) async fn start_history_export(
+        &mut self,
+        discuss_session_id: DiscussSessionId,
+        reply: oneshot::Sender<Result<DiscussResponse, DiscussError>>,
+    ) {
+        let snapshot = async {
+            let conn = self.persistence.acquire_connection().await?;
+            let row = load_discuss_session(&conn, &discuss_session_id.to_string())
+                .await?
+                .ok_or(DiscussError::SessionNotFound { discuss_session_id })?;
+            let turns = load_discuss_chat_turns_window(&conn, &discuss_session_id.to_string()).await?;
+            let subagents = load_discuss_subagents(&conn, &discuss_session_id.to_string()).await?;
+            let acp_id = present_acp_session_id(row.acp_session_id.as_deref());
+            let session = self.loaded_session_info(discuss_session_id, row)?;
+            let turns = turns
+                .into_iter()
+                .filter_map(|t| {
+                    Some(DiscussChatTurnRecord {
+                        discuss_session_id: DiscussSessionId::from_str(&t.discuss_session_id).ok()?,
+                        position: t.position,
+                        role: t.role.unwrap_or_default(),
+                        acp_session_id: t.acp_session_id,
+                        content_json: t.content_json,
+                        created_at: t.created_at,
+                    })
+                })
+                .collect();
+            Ok::<_, DiscussError>((session, turns, subagents, acp_id))
+        }
+        .await;
+        let (session, turns, subagents, acp_id) = match snapshot {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        if acp_id.is_some() {
+            let _ = self.revive_saved_session(discuss_session_id).await;
+        }
+        let worker = self
+            .worker_registry
+            .get(&discuss_session_id)
+            .filter(|entry| !entry.join_handle.is_finished() && !entry.command_tx.is_closed())
+            .map(|entry| entry.command_tx.clone());
+        tokio::spawn(async move {
+            let mut replay_json = Vec::new();
+            if let (Some(worker), Some(acp_id)) = (worker, acp_id) {
+                let (tx, rx) = oneshot::channel();
+                if worker
+                    .send(WorkerCommand::ExportProviderHistory {
+                        acp_session_id: SessionId::from(acp_id),
+                        reply: tx,
+                    })
+                    .await
+                    .is_ok()
+                    && let Ok(Ok(events)) = rx.await
+                {
+                    replay_json = events
+                        .iter()
+                        .map(serde_json::to_string)
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap_or_default();
+                }
+            }
+            let turns = history_turns(turns, &replay_json);
+            let _ = reply.send(Ok(DiscussResponse::SessionHistory {
+                session,
+                turns,
+                subagents,
+                replay_json,
+            }));
+        });
+    }
+
     /// List local ACP chat sessions ordered by most recent interaction.
     ///
     /// Reads local `acp_agent_sessions` rows only as the session identity
@@ -465,6 +541,18 @@ impl Actor {
     }
 }
 
+/// Replay supplies messages and tools; retain locally saved interaction turns.
+fn history_turns(turns: Vec<DiscussChatTurnRecord>, replay: &[String]) -> Vec<DiscussChatTurnRecord> {
+    if replay.is_empty() {
+        turns
+    } else {
+        turns
+            .into_iter()
+            .filter(|turn| matches!(turn.role.as_str(), "elicitation" | "permission" | "system"))
+            .collect()
+    }
+}
+
 /// Deduplicate session list rows by local identity, then by provider session id.
 ///
 /// First-seen wins so the interaction-ordered list from SQL stays stable.
@@ -487,4 +575,53 @@ pub(super) fn dedupe_session_list(sessions: Vec<DiscussSessionInfo>) -> Vec<Disc
     }
 
     out
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+
+    #[test]
+    fn saved_transcript_keeps_repeated_identical_turns() {
+        let session = DiscussSessionId::new();
+        let turn = |position| DiscussChatTurnRecord {
+            discuss_session_id: session,
+            position,
+            role: "user".to_owned(),
+            acp_session_id: None,
+            content_json: "{\"text\":\"hello\"}".to_owned(),
+            created_at: 0,
+        };
+        let (turns, _) = page_turns(
+            vec![turn(1), turn(2)],
+            DiscussTranscriptPage {
+                before: None,
+                part_limit: 10,
+            },
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].position, 1);
+        assert_eq!(turns[1].position, 2);
+    }
+
+    #[test]
+    fn replay_replaces_the_saved_window_without_deduplicating_it() {
+        let session = DiscussSessionId::new();
+        let turn = |position| DiscussChatTurnRecord {
+            discuss_session_id: session,
+            position,
+            role: "user".to_owned(),
+            acp_session_id: None,
+            content_json: "{\"text\":\"hello\"}".to_owned(),
+            created_at: 0,
+        };
+        assert_eq!(history_turns(vec![turn(1), turn(2)], &[]).len(), 2);
+        assert!(history_turns(vec![turn(1), turn(2)], &["event".to_owned()]).is_empty());
+        let mut answer = turn(3);
+        answer.role = "elicitation".to_owned();
+        answer.content_json = "{\"answer\":\"yes\"}".to_owned();
+        let merged = history_turns(vec![turn(1), answer], &["event".to_owned()]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].role, "elicitation");
+    }
 }

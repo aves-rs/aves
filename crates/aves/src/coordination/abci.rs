@@ -15,7 +15,7 @@ use super::transaction::{
     ApplicationRecovery, IdleValueReply, PendingTransaction, ProposalPartAssembly, ProposalRecovery, RejectionReason,
 };
 use super::types::{
-    ChainKind, ChainPolicyRecord, ChainRecord, CommittedSnapshot, ConsensusValue, CoordinationContext,
+    ChainKind, ChainPolicyRecord, ChainRecord, ChangeRecord, CommittedSnapshot, ConsensusValue, CoordinationContext,
     CoordinationError, CoordinationEventId, CoordinationExecutionId, DomainId, EnvelopeAddition, ExecutionRecord,
     GenesisDescriptor, GenesisFingerprint, Height, InvitationId, InvitationRecord, MachineId, MachineRecord,
     MemberAuthority, MemberMachineCertUpdate, MemberPowerRecord, MemberRecord, MemberValidatorSplitRecord,
@@ -54,6 +54,7 @@ pub(super) struct CommittedState {
     pub(super) sharing_notice_signers: BTreeMap<SharingNoticeKey, Vec<Option<PublicKey>>>,
     pub(super) share_grants: Vec<ShareGrantChanged>,
     pub(super) publications: Vec<PublicationRecord>,
+    pub(super) changes: BTreeMap<(DomainId, [u8; 16]), ChangeRecord>,
     pub(super) envelope_additions: Vec<EnvelopeAddition>,
     pub(super) verification_reports: Vec<VerificationReport>,
     pub(super) owner: Option<ChainOwner>,
@@ -88,6 +89,7 @@ impl Default for CommittedState {
             sharing_notice_signers: BTreeMap::new(),
             share_grants: Vec::new(),
             publications: Vec::new(),
+            changes: BTreeMap::new(),
             envelope_additions: Vec::new(),
             verification_reports: Vec::new(),
             owner: None,

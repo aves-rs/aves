@@ -105,22 +105,9 @@ pub(super) fn covered_ref(
     publisher: MachineId,
     envelope: &EnvelopeRef,
 ) -> bool {
-    let owner = state.owner.as_ref().map(|owner| owner.user);
-    let users = state
-        .members
-        .keys()
-        .copied()
-        .chain(owner.filter(|user| !state.members.contains_key(user)));
-    let mut matching = users.filter(|user| {
-        let revision = current_member_authority(state, *user).map_or(0, |authority| authority.proof_revision);
-        machine_key(state, *user, envelope.target_machine, revision).is_some()
-    });
-    let Some(recipient) = matching.next() else {
+    let Some(recipient) = certified_recipient(state, envelope) else {
         return false;
     };
-    if matching.next().is_some() {
-        return false;
-    }
     if recipient == key.origin_owner_user && envelope.target_machine == publisher {
         return machine_key(state, recipient, publisher, envelope.certificate_revision).is_some();
     }
@@ -131,6 +118,25 @@ pub(super) fn covered_ref(
         envelope.target_machine,
         envelope.certificate_revision,
     )
+}
+
+/// Resolves exactly one current certified recipient and checks the supplied revision.
+pub(super) fn certified_recipient(state: &CommittedState, envelope: &EnvelopeRef) -> Option<UserId> {
+    let owner = state.owner.as_ref().map(|owner| owner.user);
+    let users = state
+        .members
+        .keys()
+        .copied()
+        .chain(owner.filter(|user| !state.members.contains_key(user)));
+    let mut matching = users.filter(|user| {
+        let revision = current_member_authority(state, *user).map_or(0, |authority| authority.proof_revision);
+        machine_key(state, *user, envelope.target_machine, revision).is_some()
+    });
+    let recipient = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    machine_key(state, recipient, envelope.target_machine, envelope.certificate_revision).map(|_| recipient)
 }
 
 /// Computes the digest of the ordered, JSON-encoded publication descriptors.
@@ -165,6 +171,33 @@ pub(super) fn apply_sharing(
     height: Height,
 ) -> Option<ApplyOutcome> {
     let result = match tx {
+        PendingTransaction::ChangeRegistered(signed) => {
+            let body = &signed.body;
+            if !super::signing::machine_belongs_to(state, body.owner, body.publisher, signed.signer) {
+                Err(RejectionReason::UnauthorizedSigner)
+            } else if let Some(existing) = state.changes.get(&(body.domain, body.change_id)) {
+                if existing.change == *body {
+                    Ok(())
+                } else {
+                    Err(RejectionReason::ConflictingAction)
+                }
+            } else if body
+                .envelopes
+                .iter()
+                .any(|envelope| certified_recipient(state, envelope).is_none())
+            {
+                Err(RejectionReason::InvalidPayload)
+            } else {
+                state.changes.insert(
+                    (body.domain, body.change_id),
+                    super::types::ChangeRecord {
+                        change: body.clone(),
+                        height,
+                    },
+                );
+                Ok(())
+            }
+        }
         PendingTransaction::ShareGrantChanged(signed) => {
             let body = &signed.body;
             if !member_root(state, body.grantor, signed.signer) {
@@ -466,6 +499,52 @@ mod tests {
             .get(&event)
             .copied()
             .map_or(ApplyOutcome::Applied, ApplyOutcome::Rejected)
+    }
+
+    #[test]
+    fn changes_accept_both_chain_kinds_and_reject_conflicts_and_ambiguous_recipients() {
+        let (base, _, machine, _, story) = fixture();
+        let domain = story.key.domain;
+        let mut envelope = story.records[0].envelopes[0].clone();
+        envelope.target_machine = story.publisher;
+        let change = super::super::types::ChangeRegistered {
+            domain,
+            owner: story.key.origin_owner_user,
+            publisher: story.publisher,
+            change_id: [45; 16],
+            blob: BlobHash([46; 32]),
+            format_version: 1,
+            envelopes: vec![envelope],
+        };
+        for kind in [ChainKind::Personal, ChainKind::Collective] {
+            let mut state = base.clone();
+            state.kind = Some(kind);
+            let tx = PendingTransaction::ChangeRegistered(signed(change.clone(), &machine, domain));
+            assert_eq!(apply(&mut state, tx.clone()), ApplyOutcome::Applied);
+            assert_eq!(apply(&mut state, tx), ApplyOutcome::Applied);
+            assert_eq!(state.changes[&(domain, change.change_id)].height, Height(1));
+            let mut changed = change.clone();
+            changed.blob = BlobHash([47; 32]);
+            assert_eq!(
+                apply(
+                    &mut state,
+                    PendingTransaction::ChangeRegistered(signed(changed, &machine, domain))
+                ),
+                ApplyOutcome::Rejected(RejectionReason::ConflictingAction)
+            );
+        }
+        let mut state = base;
+        let duplicate_user = UserId([48; 32]);
+        let mut duplicate = state.members.get(&change.owner).unwrap().clone();
+        duplicate.member = duplicate_user;
+        state.members.insert(duplicate_user, duplicate);
+        assert_eq!(
+            apply(
+                &mut state,
+                PendingTransaction::ChangeRegistered(signed(change, &machine, domain))
+            ),
+            ApplyOutcome::Rejected(RejectionReason::InvalidPayload)
+        );
     }
 
     #[test]

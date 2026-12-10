@@ -595,6 +595,9 @@ pub enum DiscussRequestPayload {
         /// Write the team's files under this directory instead, without recording an installation.
         #[serde(default)]
         root: Option<PathBuf>,
+        /// Project whose pinned policy applies to an explicit installation root.
+        #[serde(default)]
+        project_id: Option<String>,
     },
 
     /// Edit an installed team's provider and/or config selections.

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, ArchiveSessionRequest, PermissionOptionId, SessionId, UnarchiveSessionRequest,
@@ -10,11 +12,14 @@ use super::actor::{Actor, CANCEL_TURN_DEADLINE, channel_send_error, validate_use
 use super::database::persist_elicitation_turn_inner;
 use super::elicitation::validate_elicitation_content;
 use super::error::DiscussError;
+use super::launch_types::SessionLaunchConfig;
+use super::library::{AgentId, ResolvedTeam};
 use super::messages::DiscussResponse;
 use super::plugins;
 use super::session::revoke_worker_jti;
 use super::storage::{
-    ElicitationPersistenceInput, load_discuss_session, load_session_modes, present_acp_session_id, update_session_modes,
+    CustomInstallationKind, ElicitationPersistenceInput, load_custom_installation, load_custom_team,
+    load_discuss_session, load_session_modes, present_acp_session_id, update_session_modes,
 };
 use super::supervisor::{ProviderSupervisor, ProviderSupervisorResources};
 use super::types::{
@@ -80,7 +85,13 @@ impl Actor {
                 capability: "set_config_option".to_string(),
             });
         }
-        forward_worker(&entry.command_tx, "handle_set_config_option.worker_command", |reply| {
+        let command_tx = entry.command_tx.clone();
+        let plugin = plugins::for_agent(&entry.agent_name);
+        if plugins::agent_config_option_id(plugin).as_deref() == Some(config_id.as_str()) {
+            self.refresh_project_agent_for_switch(discuss_session_id, &value)
+                .await?;
+        }
+        forward_worker(&command_tx, "handle_set_config_option.worker_command", |reply| {
             WorkerCommand::SetConfigOption {
                 config_id,
                 value,
@@ -89,6 +100,71 @@ impl Actor {
         })
         .await??;
         Ok(DiscussResponse::Success)
+    }
+
+    /// Refresh the selected catalog agent before the provider can activate it.
+    async fn refresh_project_agent_for_switch(
+        &self,
+        session: DiscussSessionId,
+        value: &str,
+    ) -> Result<(), DiscussError> {
+        let Ok(target) = AgentId::new(value) else {
+            return Ok(());
+        };
+        let conn = self.persistence.acquire_connection().await?;
+        let Some(row) = load_discuss_session(&conn, &session.to_string()).await? else {
+            return Ok(());
+        };
+        let config: SessionLaunchConfig = row
+            .session_launch_config_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        let Some(project) = config.project_id.as_deref() else {
+            return Ok(());
+        };
+        let root: PathBuf = row
+            .session_cwd_json
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .ok_or_else(|| DiscussError::Validation {
+                message: "A project agent session requires a session root".to_owned(),
+            })?;
+        let target_is_team = self.library.teams_for().any(|team| team.leader == target)
+            || load_custom_team(&conn, target.as_ref()).await?.is_some();
+        let standalone = !target_is_team
+            && load_custom_installation(&conn, CustomInstallationKind::Agent, &row.agent_name, target.as_ref())
+                .await?
+                .is_some();
+        drop(conn);
+        let team = if target_is_team {
+            Some(target.clone())
+        } else if row.session_setup_kind.as_deref() == Some("team_at_root")
+            && let Some(leader) = row.team_leader_id
+        {
+            let leader = AgentId::new(leader)?;
+            let team = self.resolve_team(&leader).await?;
+            let followers = match &team {
+                ResolvedTeam::Builtin(team) => &team.followers,
+                ResolvedTeam::Custom(team) => &team.followers,
+            };
+            followers.contains(&target).then_some(leader)
+        } else {
+            None
+        };
+        if let Some(team) = team {
+            let config = plugins::for_agent(&row.agent_name)
+                .materializes_session_config()
+                .then_some(&config);
+            self.refresh_project_team_member(&row.agent_name, &root, team.as_ref(), config, project, &target)
+                .await?;
+        } else if standalone {
+            self.materialize_project_agent(&row.agent_name, &root, &target, project)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Set provider archive state without changing the local session.

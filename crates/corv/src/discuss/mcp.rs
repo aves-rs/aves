@@ -297,6 +297,65 @@ pub(super) async fn compose_custom_mcps(
 
 pub(super) type DetailProjection<E> = fn(&E) -> Value;
 
+/// Per-operation presentation guidance.
+pub struct McpOperationGuidance<E: 'static> {
+    /// Published operation name.
+    pub operation: &'static str,
+    /// Safe follow-up derived from the reply.
+    pub hint: fn(&Value) -> String,
+    /// Curated error projection.
+    pub error: fn(&E) -> McpGuidedError,
+}
+
+impl<E> Copy for McpOperationGuidance<E> {}
+impl<E> Clone for McpOperationGuidance<E> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Safe error fields presented to MCP clients.
+pub struct McpGuidedError {
+    /// Stable domain, when available.
+    pub domain: Option<String>,
+    /// Stable error code, when available.
+    pub code: Option<String>,
+    /// Curated safe message.
+    pub message: String,
+    /// Additional safe fields, excluding reserved keys.
+    pub enrichment: Option<serde_json::Map<String, Value>>,
+}
+
+/// Guidance entries for a single route.
+pub struct McpGuidanceDesignation<E: 'static> {
+    /// Domain route slug.
+    pub route_slug: &'static str,
+    /// Published operations receiving guidance.
+    pub operations: &'static [McpOperationGuidance<E>],
+}
+
+impl<E> Copy for McpGuidanceDesignation<E> {}
+impl<E> Clone for McpGuidanceDesignation<E> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Resource and guidance designations for MCP composition.
+pub struct McpDesignations<'a, E: 'static> {
+    /// Routes providing resources.
+    pub resources: &'a [McpResourceDesignation],
+    /// Routes providing operation guidance.
+    pub guidance: &'a [McpGuidanceDesignation<E>],
+}
+
+impl<E> Copy for McpDesignations<'_, E> {}
+impl<E> Clone for McpDesignations<'_, E> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 /// Names of the published resource operations for one MCP route.
 #[derive(Clone, Copy, Debug)]
 pub struct McpResourceDesignation {
@@ -318,6 +377,7 @@ struct McpToolSpec<E: 'static> {
     tool: Tool,
     descriptor: &'static RequestOperationDescriptor<BusRpcContext, E>,
     image_response: bool,
+    guidance: Option<McpOperationGuidance<E>>,
 }
 
 pub(super) struct McpSpec<E: 'static> {
@@ -347,13 +407,30 @@ pub(super) struct HttpMcpBearer(pub(super) Jwt);
 pub(super) fn collate_mcp_specs<E: 'static>(
     publications: &[DomainPublication<BusRpcContext, E>],
 ) -> Result<Vec<McpDomainSpec<E>>, McpCollationError> {
-    collate_mcp_specs_with_resources(publications, &[])
+    collate_mcp_specs_with_guidance(publications, &[], &[])
 }
 
-pub(super) fn collate_mcp_specs_with_resources<E: 'static>(
+pub(super) fn collate_mcp_specs_with_guidance<E: 'static>(
     publications: &[DomainPublication<BusRpcContext, E>],
     designations: &[McpResourceDesignation],
+    guidance: &[McpGuidanceDesignation<E>],
 ) -> Result<Vec<McpDomainSpec<E>>, McpCollationError> {
+    let mut routes = HashSet::new();
+    for item in guidance {
+        if !routes.insert(item.route_slug) {
+            return Err(McpCollationError::DuplicateGuidanceDesignation {
+                route_slug: item.route_slug.to_owned(),
+            });
+        }
+        if !publications
+            .iter()
+            .any(|domain| domain.route_slug == item.route_slug)
+        {
+            return Err(McpCollationError::UnknownGuidanceRoute {
+                route_slug: item.route_slug.to_owned(),
+            });
+        }
+    }
     let mut designated_routes = HashSet::new();
     for item in designations {
         if !designated_routes.insert(item.route_slug) {
@@ -410,7 +487,32 @@ pub(super) fn collate_mcp_specs_with_resources<E: 'static>(
                 {
                     continue;
                 }
-                tools.push(build_mcp_tool(descriptor)?);
+                let mut tool = build_mcp_tool(descriptor)?;
+                tool.guidance = guidance
+                    .iter()
+                    .find(|item| item.route_slug == domain.route_slug)
+                    .and_then(|item| {
+                        item.operations
+                            .iter()
+                            .find(|entry| entry.operation == descriptor.operation)
+                    })
+                    .copied();
+                tools.push(tool);
+            }
+            if let Some(item) = guidance
+                .iter()
+                .find(|item| item.route_slug == domain.route_slug)
+            {
+                for entry in item.operations {
+                    if !tools
+                        .iter()
+                        .any(|tool| tool.descriptor.operation == entry.operation)
+                    {
+                        return Err(McpCollationError::MissingGuidanceOperation {
+                            operation: entry.operation.to_owned(),
+                        });
+                    }
+                }
             }
             Ok(McpDomainSpec {
                 server_name: domain.server_name,
@@ -442,6 +544,7 @@ fn build_mcp_tool<E: 'static>(
         tool,
         descriptor,
         image_response,
+        guidance: None,
     })
 }
 
@@ -467,7 +570,21 @@ pub fn discuss_mcp_domains_with_resources<E>(
 where
     E: Error + Send + Sync + 'static,
 {
-    let domains = collate_mcp_specs_with_resources(publications, designations)?;
+    discuss_mcp_domains_with_guidance(publications, designations, &[], error_details, application_name)
+}
+
+/// Builds native services with designated resources and operation guidance.
+pub fn discuss_mcp_domains_with_guidance<E>(
+    publications: &[DomainPublication<BusRpcContext, E>],
+    designations: &[McpResourceDesignation],
+    guidance: &[McpGuidanceDesignation<E>],
+    error_details: fn(&E) -> Value,
+    application_name: &'static str,
+) -> Result<Vec<DiscussMcpDomain>, DiscussError>
+where
+    E: Error + Send + Sync + 'static,
+{
+    let domains = collate_mcp_specs_with_guidance(publications, designations, guidance)?;
     Ok(domains
         .into_iter()
         .map(|domain| DiscussMcpDomain {
@@ -566,11 +683,32 @@ impl<E: Error + Send + Sync + 'static> ApplicationMcpService<E> {
         match dispatch_selected_tool(tool, context, arguments).await {
             Ok(value) => {
                 tracing::debug!(result = %truncated_debug(&value), "MCP route success");
-                Ok(mcp_success_response(tool.image_response, value).into())
+                if let Some(guidance) = tool.guidance {
+                    let mut result = mcp_success_response(tool.image_response, value.clone());
+                    if result.is_error == Some(true) {
+                        return Ok(mcp_guided_error(McpGuidedError {
+                            domain: None,
+                            code: None,
+                            message: "Image response unavailable".to_owned(),
+                            enrichment: None,
+                        })
+                        .into());
+                    }
+                    result.content.push(ContentBlock::text(
+                        serde_json::json!({"_hint": (guidance.hint)(&value)}).to_string(),
+                    ));
+                    Ok(result.into())
+                } else {
+                    Ok(mcp_success_response(tool.image_response, value).into())
+                }
             }
             Err(error) => {
                 tracing::error!(error = %error, "MCP route error");
-                Ok(mcp_tool_error(&error, self.error_details).into())
+                let result = match tool.guidance {
+                    Some(guidance) => mcp_guided_error((guidance.error)(&error)),
+                    None => mcp_tool_error(&error, self.error_details),
+                };
+                Ok(result.into())
             }
         }
     }
@@ -745,6 +883,27 @@ fn mcp_tool_error<E: Error>(error: &E, error_details: DetailProjection<E>) -> Ca
     CallToolResult::error(vec![ContentBlock::text(content)])
 }
 
+fn mcp_guided_error(error: McpGuidedError) -> CallToolResult {
+    let mut fields = serde_json::Map::new();
+    fields.insert("message".to_owned(), Value::String(error.message));
+    if let Some(domain) = error.domain {
+        fields.insert("domain".to_owned(), Value::String(domain));
+    }
+    if let Some(code) = error.code {
+        fields.insert("code".to_owned(), Value::String(code));
+    }
+    if let Some(enrichment) = error.enrichment {
+        for (key, value) in enrichment {
+            if !matches!(key.as_str(), "message" | "domain" | "code") {
+                fields.insert(key, value);
+            }
+        }
+    }
+    CallToolResult::error(vec![ContentBlock::text(
+        serde_json::json!({"_error": fields}).to_string(),
+    )])
+}
+
 /// Publishes an object schema, resolving only local raw JSON pointers with cycle protection.
 fn schema_object(schema: Schema) -> Option<Arc<JsonObject>> {
     let value = schema.as_value();
@@ -828,6 +987,15 @@ fn truncated_debug(value: &(impl Debug + ?Sized)) -> String {
 /// Structural failures while collating generated MCP operation metadata.
 #[derive(Debug, Error)]
 pub(super) enum McpCollationError {
+    /// Duplicate guidance route.
+    #[error("duplicate MCP guidance designation: {route_slug}")]
+    DuplicateGuidanceDesignation { route_slug: String },
+    /// Guidance route is not published.
+    #[error("unknown MCP guidance route: {route_slug}")]
+    UnknownGuidanceRoute { route_slug: String },
+    /// Guidance operation is not a published tool.
+    #[error("missing MCP guidance operation: {operation}")]
+    MissingGuidanceOperation { operation: String },
     /// More than one designation targets the same route.
     #[error("duplicate MCP resource designation: {route_slug}")]
     DuplicateResourceDesignation { route_slug: String },
@@ -863,6 +1031,317 @@ mod tests {
     use aves::bus::{OperationDispatchFuture, RequestOperationKind};
 
     use super::*;
+
+    fn safe_hint(_: &Value) -> String {
+        "safe follow-up".into()
+    }
+    fn completed(response: CallToolResponse) -> Value {
+        let CallToolResponse::Complete(result) = response else {
+            panic!("expected completed tool call")
+        };
+        serde_json::to_value(result).unwrap()
+    }
+    fn safe_error(_: &std::io::Error) -> McpGuidedError {
+        McpGuidedError {
+            domain: Some("domain".into()),
+            code: Some("code".into()),
+            message: "safe".into(),
+            enrichment: None,
+        }
+    }
+    static GUIDANCE: [McpOperationGuidance<std::io::Error>; 1] = [McpOperationGuidance {
+        operation: "read",
+        hint: safe_hint,
+        error: safe_error,
+    }];
+
+    fn value_dispatch(_: BusRpcContext, args: Value) -> OperationDispatchFuture<std::io::Error> {
+        Box::pin(async move { Ok(args.get("reply").cloned().unwrap_or(Value::Null)) })
+    }
+    static PRESENTATION_OPERATIONS: [RequestOperationDescriptor<BusRpcContext, std::io::Error>; 2] = [
+        RequestOperationDescriptor {
+            domain: "presentation",
+            operation: "image",
+            qualified_operation: "presentation.image",
+            canonical_variant: "Image",
+            kind: RequestOperationKind::Query,
+            mcp_eligible: true,
+            input_type: "Input",
+            response_type: "Output",
+            response_variant: "Image",
+            input_schema,
+            output_schema: image_output_schema,
+            dispatch: value_dispatch,
+        },
+        RequestOperationDescriptor {
+            domain: "presentation",
+            operation: "primitive",
+            qualified_operation: "presentation.primitive",
+            canonical_variant: "Primitive",
+            kind: RequestOperationKind::Query,
+            mcp_eligible: true,
+            input_type: "Input",
+            response_type: "Output",
+            response_variant: "Primitive",
+            input_schema,
+            output_schema: string_schema,
+            dispatch: value_dispatch,
+        },
+    ];
+    static PRESENTATION_PUBLICATION: [DomainPublication<BusRpcContext, std::io::Error>; 1] = [DomainPublication {
+        server_name: "Presentation",
+        route_slug: "presentation",
+        operations: &PRESENTATION_OPERATIONS,
+    }];
+    static PRESENTATION_GUIDANCE: [McpOperationGuidance<std::io::Error>; 2] = [
+        McpOperationGuidance {
+            operation: "image",
+            hint: safe_hint,
+            error: safe_error,
+        },
+        McpOperationGuidance {
+            operation: "primitive",
+            hint: safe_hint,
+            error: safe_error,
+        },
+    ];
+
+    #[tokio::test]
+    async fn guided_image_and_primitive_preserve_original_content() {
+        let designation = McpGuidanceDesignation {
+            route_slug: "presentation",
+            operations: &PRESENTATION_GUIDANCE,
+        };
+        let guided = collate_mcp_specs_with_guidance(&PRESENTATION_PUBLICATION, &[], &[designation]).unwrap();
+        let legacy = collate_mcp_specs_with_guidance(&PRESENTATION_PUBLICATION, &[], &[]).unwrap();
+        let service = |spec: Arc<McpSpec<std::io::Error>>| {
+            ApplicationMcpService::new(
+                spec,
+                BusRpcContext::unavailable(),
+                Jwt::from_opaque("worker".into()),
+                io_error_details,
+                "test",
+            )
+        };
+        let guided = service(guided[0].spec.clone());
+        let legacy = service(legacy[0].spec.clone());
+        for (name, reply) in [
+            ("image", json!({"image":[1,2,3],"content":"caption","data":{"id":5}})),
+            ("primitive", json!("value")),
+        ] {
+            let request = || serde_json::from_value(json!({"name":name,"arguments":{"reply":reply}})).unwrap();
+            let actual = completed(guided.call_tool_for(request(), None).await.unwrap());
+            let original = completed(legacy.call_tool_for(request(), None).await.unwrap());
+            assert_eq!(actual["structuredContent"], original["structuredContent"]);
+            let blocks = actual["content"].as_array().unwrap();
+            let original_blocks = original["content"].as_array().unwrap();
+            assert_eq!(&blocks[..original_blocks.len()], original_blocks.as_slice());
+            assert_eq!(blocks.len(), original_blocks.len() + 1);
+            assert_eq!(
+                serde_json::from_str::<Value>(blocks.last().unwrap()["text"].as_str().unwrap()).unwrap(),
+                json!({"_hint":"safe follow-up"})
+            );
+        }
+        let request = || serde_json::from_value(json!({"name":"image","arguments":{"reply":{"image":[256]}}})).unwrap();
+        let actual = completed(guided.call_tool_for(request(), None).await.unwrap());
+        assert_eq!(actual["isError"], true);
+        assert_eq!(actual["content"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(actual["content"][0]["text"].as_str().unwrap()).unwrap(),
+            json!({"_error":{"message":"Image response unavailable"}})
+        );
+    }
+
+    #[derive(Debug, Error)]
+    #[error("SYNTHETIC_DISPLAY_MARKER")]
+    struct SyntheticMarkerError;
+    fn marker_dispatch(_: BusRpcContext, _: Value) -> OperationDispatchFuture<SyntheticMarkerError> {
+        Box::pin(async { Err(SyntheticMarkerError) })
+    }
+    fn marker_details(_: &SyntheticMarkerError) -> Value {
+        json!({"marker":"SYNTHETIC_DETAIL_MARKER"})
+    }
+    fn marker_error(_: &SyntheticMarkerError) -> McpGuidedError {
+        McpGuidedError {
+            domain: Some("stable".into()),
+            code: Some("failure".into()),
+            message: "safe".into(),
+            enrichment: None,
+        }
+    }
+    static MARKER_OPERATIONS: [RequestOperationDescriptor<BusRpcContext, SyntheticMarkerError>; 1] =
+        [RequestOperationDescriptor {
+            domain: "marker",
+            operation: "read",
+            qualified_operation: "marker.read",
+            canonical_variant: "Marker::Read",
+            kind: RequestOperationKind::Query,
+            mcp_eligible: true,
+            input_type: "Input",
+            response_type: "Output",
+            response_variant: "Read",
+            input_schema,
+            output_schema: object_output_schema,
+            dispatch: marker_dispatch,
+        }];
+    static MARKER_PUBLICATIONS: [DomainPublication<BusRpcContext, SyntheticMarkerError>; 2] = [
+        DomainPublication {
+            server_name: "Marker",
+            route_slug: "marker",
+            operations: &MARKER_OPERATIONS,
+        },
+        DomainPublication {
+            server_name: "Sibling",
+            route_slug: "sibling",
+            operations: &MARKER_OPERATIONS,
+        },
+    ];
+    static MARKER_GUIDANCE: [McpOperationGuidance<SyntheticMarkerError>; 1] = [McpOperationGuidance {
+        operation: "read",
+        hint: safe_hint,
+        error: marker_error,
+    }];
+
+    #[tokio::test]
+    async fn synthetic_markers_are_denied_only_on_designated_route() {
+        let designation = McpGuidanceDesignation {
+            route_slug: "marker",
+            operations: &MARKER_GUIDANCE,
+        };
+        let domains = collate_mcp_specs_with_guidance(&MARKER_PUBLICATIONS, &[], &[designation]).unwrap();
+        for (index, domain) in domains.iter().enumerate() {
+            let service = ApplicationMcpService::new(
+                domain.spec.clone(),
+                BusRpcContext::unavailable(),
+                Jwt::from_opaque("worker".into()),
+                marker_details,
+                "test",
+            );
+            let request = serde_json::from_value(json!({"name":"read","arguments":{}})).unwrap();
+            let response = completed(service.call_tool_for(request, None).await.unwrap());
+            let serialized = response.to_string();
+            assert_eq!(serialized.contains("SYNTHETIC_DISPLAY_MARKER"), index == 1);
+            assert_eq!(serialized.contains("SYNTHETIC_DETAIL_MARKER"), index == 1);
+            if index == 0 {
+                assert_eq!(
+                    serde_json::from_str::<Value>(response["content"][0]["text"].as_str().unwrap()).unwrap(),
+                    json!({"_error":{"domain":"stable","code":"failure","message":"safe"}})
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guidance_collation_checks_route_and_operation() {
+        let valid = McpGuidanceDesignation {
+            route_slug: "synthetic",
+            operations: &GUIDANCE,
+        };
+        assert!(collate_mcp_specs_with_guidance(&SYNTHETIC_PUBLICATIONS, &[], &[valid]).is_ok());
+        assert!(matches!(
+            collate_mcp_specs_with_guidance(&SYNTHETIC_PUBLICATIONS, &[], &[valid, valid]),
+            Err(McpCollationError::DuplicateGuidanceDesignation { .. })
+        ));
+        let unknown = McpGuidanceDesignation {
+            route_slug: "missing",
+            operations: &GUIDANCE,
+        };
+        assert!(matches!(
+            collate_mcp_specs_with_guidance(&SYNTHETIC_PUBLICATIONS, &[], &[unknown]),
+            Err(McpCollationError::UnknownGuidanceRoute { .. })
+        ));
+        let wrong = McpGuidanceDesignation {
+            route_slug: "empty",
+            operations: &GUIDANCE,
+        };
+        assert!(matches!(
+            collate_mcp_specs_with_guidance(&SYNTHETIC_PUBLICATIONS, &[], &[wrong]),
+            Err(McpCollationError::MissingGuidanceOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn guided_errors_preserve_base_and_exclude_raw_markers() {
+        let raw = std::io::Error::other("DISPLAY_MARKER");
+        let legacy = mcp_tool_error(&raw, |_| json!({"marker":"DETAIL_MARKER"}));
+        let legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(legacy.contains("DISPLAY_MARKER") && legacy.contains("DETAIL_MARKER"));
+        let mut projected = safe_error(&raw);
+        projected.enrichment = Some(
+            json!({"domain":"bad", "code":"bad", "message":"bad", "recovery":"safe"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let guided = serde_json::to_value(mcp_guided_error(projected)).unwrap();
+        let text = guided["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            json!({"_error":{"domain":"domain","code":"code","message":"safe","recovery":"safe"}})
+        );
+        assert!(!guided.to_string().contains("DISPLAY_MARKER") && !guided.to_string().contains("DETAIL_MARKER"));
+        let no_identity = mcp_guided_error(McpGuidedError {
+            domain: None,
+            code: None,
+            message: "safe".into(),
+            enrichment: None,
+        });
+        let value = serde_json::to_value(no_identity).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(value["content"][0]["text"].as_str().unwrap()).unwrap(),
+            json!({"_error":{"message":"safe"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn guidance_is_scoped_to_the_designated_route() {
+        let designation = McpGuidanceDesignation {
+            route_slug: "synthetic",
+            operations: &GUIDANCE,
+        };
+        let domains = collate_mcp_specs_with_guidance(&SYNTHETIC_PUBLICATIONS, &[], &[designation]).unwrap();
+        let legacy = collate_mcp_specs_with_guidance(&SYNTHETIC_PUBLICATIONS, &[], &[]).unwrap();
+        for (index, domain) in domains.iter().take(2).enumerate() {
+            let service = ApplicationMcpService::new(
+                domain.spec.clone(),
+                BusRpcContext::unavailable(),
+                Jwt::from_opaque("worker".into()),
+                io_error_details,
+                "test",
+            );
+            let baseline = ApplicationMcpService::new(
+                legacy[index].spec.clone(),
+                BusRpcContext::unavailable(),
+                Jwt::from_opaque("worker".into()),
+                io_error_details,
+                "test",
+            );
+            for fail in [false, true] {
+                let request = || serde_json::from_value(json!({"name":"read", "arguments":{"fail":fail}})).unwrap();
+                let actual = completed(service.call_tool_for(request(), None).await.unwrap());
+                let original = completed(baseline.call_tool_for(request(), None).await.unwrap());
+                if index == 1 {
+                    assert_eq!(actual, original);
+                    continue;
+                }
+                if fail {
+                    let text = actual["content"][0]["text"].as_str().unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(text).unwrap(),
+                        json!({"_error":{"domain":"domain","code":"code","message":"safe"}})
+                    );
+                } else {
+                    assert_eq!(actual["structuredContent"], original["structuredContent"]);
+                    let blocks = actual["content"].as_array().unwrap();
+                    assert_eq!(blocks.len(), original["content"].as_array().unwrap().len() + 1);
+                    assert_eq!(
+                        serde_json::from_str::<Value>(blocks.last().unwrap()["text"].as_str().unwrap()).unwrap(),
+                        json!({"_hint":"safe follow-up"})
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn custom_descriptor_debug_redacts_secrets() {
@@ -1031,7 +1510,7 @@ mod tests {
     };
 
     fn resource_service(designations: &[McpResourceDesignation]) -> ApplicationMcpService<std::io::Error> {
-        let domains = collate_mcp_specs_with_resources(&RESOURCE_PUBLICATION, designations).unwrap();
+        let domains = collate_mcp_specs_with_guidance(&RESOURCE_PUBLICATION, designations, &[]).unwrap();
         ApplicationMcpService::new(
             domains[0].spec.clone(),
             BusRpcContext::unavailable(),
@@ -1429,7 +1908,7 @@ mod tests {
             list_operation: "read",
             read_operation: "read",
         };
-        let domains = collate_mcp_specs_with_resources(&SYNTHETIC_PUBLICATIONS, &[designation]).unwrap();
+        let domains = collate_mcp_specs_with_guidance(&SYNTHETIC_PUBLICATIONS, &[designation], &[]).unwrap();
         assert!(domains[0].spec.resources.is_some());
         assert!(resolve_mcp_tool(&domains[0].spec, "read").is_err());
         assert!(domains[1].spec.resources.is_none());
@@ -1439,7 +1918,7 @@ mod tests {
             ..designation
         };
         assert!(matches!(
-            collate_mcp_specs_with_resources(&SYNTHETIC_PUBLICATIONS, &[missing]),
+            collate_mcp_specs_with_guidance(&SYNTHETIC_PUBLICATIONS, &[missing], &[]),
             Err(McpCollationError::MissingResourceOperation { .. })
         ));
     }
@@ -1451,7 +1930,7 @@ mod tests {
             list_operation: "read",
             read_operation: "read",
         };
-        let domains = collate_mcp_specs_with_resources(&SYNTHETIC_PUBLICATIONS, &[designation]).unwrap();
+        let domains = collate_mcp_specs_with_guidance(&SYNTHETIC_PUBLICATIONS, &[designation], &[]).unwrap();
         for (index, domain) in domains.iter().enumerate() {
             let service = ApplicationMcpService::new(
                 domain.spec.clone(),

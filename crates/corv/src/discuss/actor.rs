@@ -277,16 +277,32 @@ impl Actor {
             }
             _ => return Ok(None),
         };
-        let Some(port) = self.policy_resolution.as_ref().and_then(ServiceReader::get) else {
+        self.resolve_team_policy(leader, provider, pending, None)
+            .await
+    }
+
+    pub(super) async fn resolve_team_policy(
+        &self,
+        leader: &str,
+        provider: String,
+        pending: Option<&Vec<String>>,
+        project_id: Option<String>,
+    ) -> Result<Option<PolicySnapshot>, DiscussError> {
+        if self
+            .policy_resolution
+            .as_ref()
+            .and_then(ServiceReader::get)
+            .is_none()
+        {
             let conn = self.persistence.acquire_connection().await?;
-            if load_policy_emission_state(&conn, leader).await?.is_some() {
+            if project_id.is_some() || load_policy_emission_state(&conn, leader).await?.is_some() {
                 return Err(DiscussError::UnsupportedCapability {
                     capability: "policy resolution unavailable".to_owned(),
                 });
             }
             return Ok(None);
-        };
-        let leader_id = AgentId::try_from(leader.clone())?;
+        }
+        let leader_id = AgentId::try_from(leader.to_owned())?;
         let team = self.resolve_team(&leader_id).await?;
         let followers = match pending {
             Some(followers) => followers
@@ -299,8 +315,26 @@ impl Actor {
                 ResolvedTeam::Custom(team) => team.followers.clone(),
             },
         };
+        let ids = std::iter::once(leader_id).chain(followers).collect();
+        self.resolve_policy_members(leader, provider, project_id, ids)
+            .await
+            .map(Some)
+    }
+
+    pub(super) async fn resolve_policy_members(
+        &self,
+        leader: &str,
+        provider: String,
+        project_id: Option<String>,
+        ids: Vec<AgentId>,
+    ) -> Result<PolicySnapshot, DiscussError> {
+        let Some(port) = self.policy_resolution.as_ref().and_then(ServiceReader::get) else {
+            return Err(DiscussError::UnsupportedCapability {
+                capability: "policy resolution unavailable".to_owned(),
+            });
+        };
         let mut members = Vec::new();
-        for id in std::iter::once(leader_id).chain(followers) {
+        for id in ids {
             let name = match self.resolve_agent(&id).await? {
                 ResolvedAgent::Builtin(agent) => agent.name.to_string(),
                 ResolvedAgent::Custom(agent) => agent.name.clone(),
@@ -311,12 +345,12 @@ impl Actor {
             });
         }
         port.resolve(PolicyResolutionRequest {
-            team_id: leader.clone(),
+            team_id: leader.to_owned(),
             provider,
             members,
+            project_id,
         })
         .await
-        .map(Some)
         .map_err(|error| DiscussError::Validation {
             message: error.to_string(),
         })
@@ -868,14 +902,18 @@ impl Actor {
                 member_overrides,
                 theme_color,
                 root,
+                project_id,
             } => match root {
                 Some(root) if self.agents.contains_key(&provider_name) => self
-                    .materialize_custom_team_at_root(&provider_name, &root, &leader_id, None)
+                    .materialize_custom_team_at_root(&provider_name, &root, &leader_id, None, project_id.as_deref())
                     .await
                     .map(|()| DiscussResponse::InstallTeam { warnings: Vec::new() }),
                 Some(_) => Err(DiscussError::WorkspaceInvalidAssetId {
                     asset_id: provider_name,
                     violation: "provider is not installed".to_string(),
+                }),
+                None if project_id.is_some() => Err(DiscussError::Validation {
+                    message: "A project Team install requires an explicit root".to_owned(),
                 }),
                 None => {
                     self.handle_install_team(leader_id, provider_name, member_overrides, theme_color, policy.as_ref())

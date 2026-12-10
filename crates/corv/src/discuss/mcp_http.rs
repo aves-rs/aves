@@ -17,7 +17,9 @@ use tokio_util::sync::CancellationToken;
 use aves::auth::Jwt;
 use aves::bus::{BusControlError, BusRpcContext, DomainPublication, OpaqueRequestEnvelope};
 
-use super::mcp::{ApplicationMcpService, HttpMcpBearer, McpResourceDesignation, collate_mcp_specs_with_resources};
+use super::mcp::{
+    ApplicationMcpService, HttpMcpBearer, McpDesignations, McpResourceDesignation, collate_mcp_specs_with_guidance,
+};
 
 fn mcp_session_manager() -> LocalSessionManager {
     let mut manager = LocalSessionManager::default();
@@ -56,9 +58,34 @@ pub async fn run_mcp_with_resources<E: Error + Send + Sync + 'static>(
     error_details: fn(&E) -> Value,
     application_name: &'static str,
 ) -> Result<(), BusControlError> {
+    run_mcp_with_guidance(
+        listener,
+        bus,
+        shutdown,
+        publications,
+        McpDesignations {
+            resources: designations,
+            guidance: &[],
+        },
+        error_details,
+        application_name,
+    )
+    .await
+}
+
+/// Serve application MCP publications with designated resources and guidance over HTTP.
+pub async fn run_mcp_with_guidance<E: Error + Send + Sync + 'static>(
+    listener: TcpListener,
+    bus: mpsc::Sender<OpaqueRequestEnvelope>,
+    shutdown: oneshot::Receiver<()>,
+    publications: fn() -> Vec<DomainPublication<BusRpcContext, E>>,
+    designations: McpDesignations<'_, E>,
+    error_details: fn(&E) -> Value,
+    application_name: &'static str,
+) -> Result<(), BusControlError> {
     let publications = publications();
-    let domains =
-        collate_mcp_specs_with_resources(&publications, designations).map_err(|error| BusControlError::Serve {
+    let domains = collate_mcp_specs_with_guidance(&publications, designations.resources, designations.guidance)
+        .map_err(|error| BusControlError::Serve {
             protocol: "MCP",
             source: Box::new(error),
         })?;
@@ -191,8 +218,58 @@ impl HttpMcpBearerError {
 mod tests {
     use tower::ServiceExt;
 
+    use super::super::mcp::McpGuidanceDesignation;
     use super::McpHeaderMap as HeaderMap;
     use super::*;
+
+    #[tokio::test]
+    async fn duplicate_guidance_designation_returns_mcp_serve_error() {
+        fn publications() -> Vec<DomainPublication<BusRpcContext, std::io::Error>> {
+            vec![DomainPublication {
+                server_name: "Test",
+                route_slug: "test",
+                operations: &[],
+            }]
+        }
+        fn error_details(_: &std::io::Error) -> Value {
+            Value::Null
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (bus, _receiver) = mpsc::channel(1);
+        let (_shutdown, shutdown_rx) = oneshot::channel();
+        let designation = McpGuidanceDesignation {
+            route_slug: "test",
+            operations: &[],
+        };
+        let result = run_mcp_with_guidance(
+            listener,
+            bus,
+            shutdown_rx,
+            publications,
+            McpDesignations {
+                resources: &[],
+                guidance: &[designation, designation],
+            },
+            error_details,
+            "test",
+        )
+        .await;
+
+        match result {
+            Err(BusControlError::Serve {
+                protocol: "MCP",
+                source,
+            }) => {
+                assert!(
+                    source
+                        .to_string()
+                        .contains("duplicate MCP guidance designation")
+                );
+            }
+            other => panic!("expected MCP collation error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn http_mcp_session_has_no_independent_idle_expiry() {

@@ -30,6 +30,9 @@ pub enum SessionCliLogin {
 /// Session-specific inputs for a future provider launch.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ::schemars::JsonSchema)]
 pub struct SessionLaunchConfig {
+    /// Application project whose pinned policy applies at the session root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     #[serde(default)]
     pub mcp_servers: Vec<McpServer>,
     #[serde(default)]

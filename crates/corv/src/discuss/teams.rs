@@ -16,7 +16,7 @@ use super::library::{
 use super::messages::DiscussResponse;
 use super::plugins;
 use super::policy::{EmissionScope, PolicyEmissionState, PolicyLevel, PolicySnapshot};
-use super::policy_emission::{CreatedProjectFiles, EmissionMember, PolicyEmitter, PolicyPlan};
+use super::policy_emission::{CreatedProjectFiles, EmissionMember, PolicyEmitter, PolicyPlan, ProjectPolicyStage};
 use super::storage::{
     CustomInstallationKind, CustomInstallationRow, CustomTeamRow, DiscussTeamInstallationRow, delete_custom_team,
     delete_discuss_team_installation, list_custom_installations, list_custom_teams, list_discuss_team_installations,
@@ -675,9 +675,38 @@ impl Actor {
         root: &Path,
         leader_id: &str,
         session_config: Option<&SessionLaunchConfig>,
+        project_id: Option<&str>,
+    ) -> Result<(), DiscussError> {
+        self.materialize_root_team(provider_name, root, leader_id, session_config, project_id, None)
+            .await
+    }
+
+    /// Refresh only the agent being selected; other members are not part of this switch.
+    pub(super) async fn refresh_project_team_member(
+        &self,
+        provider: &str,
+        root: &Path,
+        leader: &str,
+        config: Option<&SessionLaunchConfig>,
+        project: &str,
+        selected: &AgentId,
+    ) -> Result<(), DiscussError> {
+        self.materialize_root_team(provider, root, leader, config, Some(project), Some(selected))
+            .await
+    }
+
+    async fn materialize_root_team(
+        &self,
+        provider_name: &str,
+        root: &Path,
+        leader_id: &str,
+        session_config: Option<&SessionLaunchConfig>,
+        project_id: Option<&str>,
+        selected: Option<&AgentId>,
     ) -> Result<(), DiscussError> {
         let conn = self.persistence.acquire_connection().await?;
-        self.validate_policy_free_root(&conn, root).await?;
+        self.validate_policy_free_root(&conn, root, project_id)
+            .await?;
         let installation = load_discuss_team_installation(&conn, leader_id).await?;
         drop(conn);
         let overrides = installation
@@ -692,6 +721,64 @@ impl Actor {
                 violation: error.to_string(),
             })?;
         let resolved = self.resolve_team(&leader).await?;
+        if let (Some(project), Some(selected)) = (project_id, selected) {
+            if let Some(config) = session_config {
+                let merged =
+                    plugin.session_member_settings(settings.get(selected).unwrap_or(&Default::default()), config)?;
+                settings.insert(selected.clone(), merged);
+            }
+            let snapshot = self
+                .resolve_policy_members(
+                    leader_id,
+                    provider_name.to_owned(),
+                    Some(project.to_owned()),
+                    vec![selected.clone()],
+                )
+                .await?;
+            let role = if *selected == leader {
+                AgentRole::Leader
+            } else {
+                AgentRole::Follower
+            };
+            let stage = ProjectPolicyStage::new(plugin, &self.database_path)?;
+            let agent = self.resolve_agent(selected).await?;
+            let emission = Self::member_policy(plugin, &snapshot, selected);
+            let member_settings = settings
+                .get(selected)
+                .filter(|settings| !settings.is_empty());
+            match &agent {
+                ResolvedAgent::Builtin(agent) => plugin.install_team_member_with_policy(
+                    self.library,
+                    &stage.rendered,
+                    &agent.id,
+                    member_settings,
+                    Some(&emission),
+                )?,
+                ResolvedAgent::Custom(agent) => plugin.install_custom_agent_with_policy(
+                    &stage.rendered,
+                    agent,
+                    Some(role),
+                    member_settings,
+                    Some(&emission),
+                )?,
+            }
+            self.apply_asset_instructions(
+                plugin,
+                &stage.rendered,
+                CustomInstallationKind::Agent,
+                selected.as_ref(),
+            )
+            .await?;
+            self.materialize_member(plugin, &stage.legacy, &agent, Some(role), member_settings)
+                .await?;
+            return stage.publish(plugin, root);
+        }
+        let policy = if let Some(project_id) = project_id {
+            self.resolve_team_policy(leader_id, provider_name.to_owned(), None, Some(project_id.to_owned()))
+                .await?
+        } else {
+            None
+        };
         if let Some(config) = session_config {
             let members: Vec<_> = match &resolved {
                 ResolvedTeam::Builtin(team) => std::iter::once(&team.leader)
@@ -709,23 +796,82 @@ impl Actor {
                 settings.insert(id, merged);
             }
         }
-        if let Some(team) = self
-            .library
-            .teams_for()
-            .find(|team| team.leader.as_ref() == leader_id)
-        {
-            return self
-                .install_builtin_team(plugins::for_agent(provider_name), root, team, &settings, None)
-                .await;
+        if project_id.is_some() {
+            let stage = ProjectPolicyStage::new(plugin, &self.database_path)?;
+            self.write_root_team(plugin, &stage.rendered, &resolved, &settings, policy.as_ref())
+                .await?;
+            self.write_root_team(plugin, &stage.legacy, &resolved, &settings, None)
+                .await?;
+            return stage.publish(plugin, root);
         }
-        let ResolvedTeam::Custom(team) = resolved else {
-            return Ok(());
-        };
-        self.materialize_custom_team(plugins::for_agent(provider_name), root, &team, &settings, false, None)
-            .await
+        // Unscoped writes never touch a file a project-scoped write owns, so reconnecting older sessions
+        // cannot strip a project's policy.
+        let stage = ProjectPolicyStage::new(plugin, &self.database_path)?;
+        self.write_root_team(plugin, &stage.rendered, &resolved, &settings, None)
+            .await?;
+        stage.publish_unscoped(plugin, root)
     }
 
-    async fn validate_policy_free_root(&self, conn: &turso::Connection, root: &Path) -> Result<(), DiscussError> {
+    pub(super) async fn materialize_project_agent(
+        &self,
+        provider: &str,
+        root: &Path,
+        id: &AgentId,
+        project: &str,
+    ) -> Result<(), DiscussError> {
+        let conn = self.persistence.acquire_connection().await?;
+        self.validate_policy_free_root(&conn, root, Some(project))
+            .await?;
+        drop(conn);
+        let ResolvedAgent::Custom(agent) = self.resolve_agent(id).await? else {
+            return Err(DiscussError::UnknownCustomAsset);
+        };
+        let snapshot = self
+            .resolve_policy_members(
+                id.as_ref(),
+                provider.to_owned(),
+                Some(project.to_owned()),
+                vec![id.clone()],
+            )
+            .await?;
+        let plugin = plugins::for_agent(provider);
+        let emission = Self::member_policy(plugin, &snapshot, id);
+        let stage = ProjectPolicyStage::new(plugin, &self.database_path)?;
+        plugin.install_custom_agent_with_policy(&stage.rendered, &agent, None, None, Some(&emission))?;
+        plugin.install_custom_agent(&stage.legacy, &agent, None, None)?;
+        for staged in [&stage.rendered, &stage.legacy] {
+            self.apply_asset_instructions(plugin, staged, CustomInstallationKind::Agent, id.as_ref())
+                .await?;
+        }
+        stage.publish(plugin, root)
+    }
+
+    async fn write_root_team(
+        &self,
+        plugin: &dyn plugins::DiscussAgentPlugin,
+        root: &Path,
+        team: &ResolvedTeam,
+        settings: &BTreeMap<AgentId, plugins::ConfigSettings>,
+        policy: Option<&PolicySnapshot>,
+    ) -> Result<(), DiscussError> {
+        match team {
+            ResolvedTeam::Builtin(team) => {
+                self.install_builtin_team(plugin, root, team, settings, policy)
+                    .await
+            }
+            ResolvedTeam::Custom(team) => {
+                self.materialize_custom_team(plugin, root, team, settings, false, policy)
+                    .await
+            }
+        }
+    }
+
+    async fn validate_policy_free_root(
+        &self,
+        conn: &turso::Connection,
+        root: &Path,
+        project_id: Option<&str>,
+    ) -> Result<(), DiscussError> {
         let resolve = |path: &Path| -> Result<_, DiscussError> {
             let failure = |message: &str| DiscussError::WorkspaceIo {
                 plugin: "discuss".to_owned(),
@@ -769,7 +915,11 @@ impl Actor {
         }
         for (_, state) in super::storage::load_all_policy_emission_states(conn).await? {
             for target in state.emitted {
-                if let EmissionScope::Project { root: project_root, .. } = target.scope
+                if let EmissionScope::Project {
+                    root: project_root,
+                    project_id: owner,
+                } = target.scope
+                    && project_id != Some(owner.as_str())
                     && root == resolve(&project_root)?
                 {
                     return Err(DiscussError::Validation {

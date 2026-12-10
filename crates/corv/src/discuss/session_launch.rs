@@ -253,13 +253,19 @@ impl Actor {
             launch.launch_config.as_ref(),
         )
         .await?;
+        let explicit_tooling = launch.launch_config.as_ref().is_some_and(|config| {
+            config.project_id.is_none()
+                || !config.mcp_servers.is_empty()
+                || !config.plugin_references.is_empty()
+                || !config.cli_tools.is_empty()
+        });
         let prepared = self
             .prepare_session_launch(
                 key,
                 agent_spec.server(),
                 setup,
                 launch.session_cwd.as_ref(),
-                (composed_config.as_ref(), launch.launch_config.is_some()),
+                (composed_config.as_ref(), explicit_tooling),
             )
             .await?;
         let isolate_mcp = launch.requires_mcp_isolation && plugins::for_agent(key).needs_process_for_mcp_isolation();
@@ -644,6 +650,13 @@ impl Actor {
         session_cwd: Option<&PathBuf>,
         (launch_config, explicit_config): (Option<&SessionLaunchConfig>, bool),
     ) -> Result<SessionLaunchPreparation, DiscussError> {
+        let project = launch_config.and_then(|config| config.project_id.as_deref());
+        let setup = match setup {
+            Some(DiscussSessionSetup::Team { leader_id }) if project.is_some() => {
+                Some(DiscussSessionSetup::TeamAtRoot { leader_id })
+            }
+            setup => setup,
+        };
         let plugin = plugins::for_agent(key);
         let mut launch_server = plugin.launch_server(server);
         if let Some(provider) = self.agents.get(key) {
@@ -665,12 +678,21 @@ impl Actor {
             && session_root.is_some())
         .then_some(launch_config.unwrap_or(&root_default_config));
         if let Some(DiscussSessionSetup::TeamAtRoot { leader_id }) = setup.as_ref() {
-            self.materialize_custom_team_at_root(key, launch_workspace, leader_id, root_config)
+            self.materialize_custom_team_at_root(key, launch_workspace, leader_id, root_config, project)
                 .await?;
         }
         let restores_team_at_root = matches!(setup, Some(DiscussSessionSetup::TeamAtRoot { .. }));
         let persisted_setup_kind = Self::setup_kind_for(setup.as_ref());
         let (assigned_agent_name, setup_settings) = self.resolve_session_setup(key, setup.clone()).await?;
+        if let Some(DiscussSessionSetup::Agent { agent_id }) = setup.as_ref()
+            && let Some(project) = project
+        {
+            let root = session_root.ok_or_else(|| DiscussError::Validation {
+                message: "A project agent session requires a session root".to_owned(),
+            })?;
+            self.materialize_project_agent(key, root, &AgentId::new(agent_id.as_str())?, project)
+                .await?;
+        }
         let primary_agent = self
             .resolve_primary_agent(assigned_agent_name.as_deref())
             .await?;

@@ -60,6 +60,9 @@ pub struct PolicyResolutionRequest {
     pub team_id: String,
     pub provider: String,
     pub members: Vec<PolicyMemberRef>,
+    /// When present, resolve only this project's effective policy into `workspace_entries`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// Frozen resolved policies.

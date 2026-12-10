@@ -66,8 +66,11 @@ pub use library::{
     AgentDefinition, AgentId, AgentRole, AgentSummary, AssetLibrary, CommandDefinition, CommandId, CommandSummary,
     SkillBundleFile, SkillDefinition, SkillId, SkillSummary, TeamDefinition, TeamSummary,
 };
-pub use mcp::{McpResourceDesignation, discuss_mcp_domains, discuss_mcp_domains_with_resources};
-pub use mcp_http::{run_mcp, run_mcp_with_resources};
+pub use mcp::{
+    McpDesignations, McpGuidanceDesignation, McpGuidedError, McpOperationGuidance, McpResourceDesignation,
+    discuss_mcp_domains, discuss_mcp_domains_with_guidance, discuss_mcp_domains_with_resources,
+};
+pub use mcp_http::{run_mcp, run_mcp_with_guidance, run_mcp_with_resources};
 pub use messages::{
     AddProviderInput, AnswerElicitationInput, AnswerPermissionInput, ArchiveSessionInput, AssignMcpInput,
     AttachedSessionEnsuredOutput, CancelElicitationInput, CancelSessionInput, CancelTurnInput,

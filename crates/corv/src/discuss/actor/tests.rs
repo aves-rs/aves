@@ -795,6 +795,7 @@ async fn recorded_team_write_without_policy_port_and_prior_state_needs_no_snapsh
         member_overrides: BTreeMap::new(),
         theme_color: None,
         root: None,
+        project_id: None,
     };
 
     assert!(
@@ -836,6 +837,171 @@ async fn policy_request(actor: &mut Actor, payload: DiscussRequestPayload) -> Re
     reply.await.expect("actor reply")
 }
 
+#[tokio::test]
+async fn project_team_install_and_switch_share_the_guarded_writer() {
+    use super::super::database::persist_session_anchor_inner;
+    use super::super::launch_types::SessionLaunchConfig;
+    use super::super::policy::{MemberPolicy, PolicyEntry, PolicyLevel};
+    use super::super::session::SessionAnchorMetadata;
+    use super::super::storage::{update_session_launch_config, update_session_launch_context};
+
+    let (bus, _) = MockBus::new(8);
+    let (broadcast, _receiver) = mpsc::channel(8);
+    let (mut actor, _temp) = make_migrated_actor(bus, broadcast).await;
+    actor.agents.insert("opencode".to_owned(), provider());
+    let root = tempfile::tempdir().unwrap();
+    let team = actor
+        .library
+        .teams_for()
+        .find(|team| !team.followers.is_empty())
+        .unwrap();
+    let leader = team.leader.clone();
+    let follower = team.followers[0].clone();
+    let port = Arc::new(FixedPolicyPort {
+        result: Ok(PolicySnapshot {
+            team_id: leader.to_string(),
+            provider: "opencode".to_owned(),
+            members: vec![MemberPolicy {
+                agent_id: leader.to_string(),
+                agent_name: leader.to_string(),
+                workspace_entries: vec![
+                    PolicyEntry {
+                        set_id: "global".to_owned(),
+                        set_name: "Global".to_owned(),
+                        revision: 1,
+                        level: PolicyLevel::AgentGlobal,
+                        project_id: None,
+                        payload: json!([{"action":"edit","resource":"*","effect":"deny"}]),
+                    },
+                    PolicyEntry {
+                        set_id: "project".to_owned(),
+                        set_name: "Project".to_owned(),
+                        revision: 2,
+                        level: PolicyLevel::AgentProject,
+                        project_id: Some("project-1".to_owned()),
+                        payload: json!([{"action":"read","resource":"project-only.txt","effect":"ask"}]),
+                    },
+                ],
+                project_targets: Vec::new(),
+                report_entries: Vec::new(),
+            }],
+        }),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(port.clone()));
+    let mut request = policy_install(leader.as_ref());
+    if let DiscussRequestPayload::InstallTeam {
+        root: path, project_id, ..
+    } = &mut request
+    {
+        *path = Some(root.path().to_path_buf());
+        *project_id = Some("project-1".to_owned());
+    }
+    policy_request(&mut actor, request).await.unwrap();
+    assert_eq!(
+        port.requests.lock().unwrap()[0].project_id.as_deref(),
+        Some("project-1")
+    );
+    let plugin = plugins::for_agent("opencode");
+    let path = root.path().join(plugin.installed_agent_path(&leader));
+    let contents = fs::read_to_string(&path).unwrap();
+    assert!(contents.contains("permissions:"));
+    assert!(contents.contains("deny"));
+    assert!(contents.contains("project-only.txt"));
+
+    let session = DiscussSessionId::new();
+    let session_key = session.to_string();
+    persist_session_anchor_inner(
+        &actor.persistence,
+        &session_key,
+        SessionAnchorMetadata {
+            agent_name: Some("opencode"),
+            session_name: Some("project session"),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let conn = actor.persistence.acquire_connection().await.unwrap();
+    update_session_launch_context(
+        &conn,
+        &session_key,
+        Some(serde_json::to_string(root.path()).unwrap()),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    update_session_launch_config(
+        &conn,
+        &session_key,
+        Some(&SessionLaunchConfig {
+            project_id: Some("project-1".to_owned()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    let mut snapshot = port.result.clone().unwrap();
+    let project_rule = &mut snapshot.members[0].workspace_entries[1];
+    project_rule.revision = 3;
+    project_rule.payload = json!([{"action":"read","resource":"newly-approved.txt","effect":"ask"}]);
+    actor.policy_resolution = Some(ServiceReader::from_published_test_service(Arc::new(FixedPolicyPort {
+        result: Ok(snapshot),
+        requests: std::sync::Mutex::new(Vec::new()),
+    })));
+    let (command_tx, mut commands) = mpsc::channel(1);
+    let written = path.clone();
+    let join_handle = tokio::spawn(async move {
+        if let Some(WorkerCommand::SetConfigOption { reply, .. }) = commands.recv().await {
+            assert!(
+                fs::read_to_string(written)
+                    .unwrap()
+                    .contains("newly-approved.txt")
+            );
+            let _ = reply.send(Ok(()));
+        }
+    });
+    actor.worker_registry.insert(
+        session,
+        WorkerEntry {
+            active_agent: tokio::sync::watch::channel(None).1,
+            active_turn: false,
+            agent_name: "opencode".to_owned(),
+            worker_jti: None,
+            command_tx,
+            join_handle,
+            acp_session_id: None,
+            desktop_association_requested: false,
+        },
+    );
+    actor.worker_capabilities.insert(
+        session,
+        SessionCapabilitiesCache {
+            set_config_option: true,
+            ..Default::default()
+        },
+    );
+    let option = plugins::agent_config_option_id(plugin).unwrap();
+    fs::write(&path, "user edit").unwrap();
+    assert!(matches!(
+        actor
+            .handle_set_config_option(session, option.clone(), leader.to_string())
+            .await,
+        Err(DiscussError::WorkspaceIo { .. })
+    ));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "user edit");
+    fs::write(&path, contents).unwrap();
+    let follower_path = root.path().join(plugin.installed_agent_path(&follower));
+    fs::write(&follower_path, "unrelated user edit").unwrap();
+    actor
+        .handle_set_config_option(session, option, leader.to_string())
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(follower_path).unwrap(), "unrelated user edit");
+}
+
 fn policy_install(leader_id: &str) -> DiscussRequestPayload {
     DiscussRequestPayload::InstallTeam {
         leader_id: leader_id.to_owned(),
@@ -843,6 +1009,7 @@ fn policy_install(leader_id: &str) -> DiscussRequestPayload {
         member_overrides: BTreeMap::new(),
         theme_color: None,
         root: None,
+        project_id: None,
     }
 }
 
@@ -860,6 +1027,7 @@ async fn rooted_team_install_rejects_workspace_and_accepts_fresh_root() {
         member_overrides: BTreeMap::new(),
         theme_color: None,
         root: Some(root),
+        project_id: None,
     };
     let workspace = actor.agents_workspace.clone();
     assert!(
@@ -973,6 +1141,7 @@ async fn builtin_recorded_write_persists_and_reproduces_member_policy() {
         member_overrides: BTreeMap::new(),
         theme_color: None,
         root: Some(root),
+        project_id: None,
     };
     assert!(
         policy_request(&mut actor, project_install(project.path().to_path_buf()))
@@ -2130,7 +2299,7 @@ async fn session_team_root_materialization_never_resolves_or_copies_policy() {
     let root = tempfile::tempdir().unwrap();
 
     actor
-        .materialize_custom_team_at_root("opencode", root.path(), &leader, None)
+        .materialize_custom_team_at_root("opencode", root.path(), &leader, None, None)
         .await
         .unwrap();
     let contents = fs::read_to_string(
@@ -3304,7 +3473,7 @@ async fn team_at_root_materializes_saved_member_settings_without_central_install
     drop(conn);
 
     actor
-        .materialize_custom_team_at_root("opencode", root.path(), &leader, None)
+        .materialize_custom_team_at_root("opencode", root.path(), &leader, None, None)
         .await
         .expect("materialize Team");
     let output = fs::read_to_string(
@@ -7774,6 +7943,7 @@ fn discuss_team_requests_serde_roundtrip() {
             )]),
             theme_color: Some(AgentThemeColor::Warning),
             root: None,
+            project_id: None,
         },
         DiscussRequestPayload::EditTeam {
             leader_id: "chief-of-staff".to_string(),

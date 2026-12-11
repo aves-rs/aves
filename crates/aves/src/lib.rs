@@ -18,16 +18,15 @@ pub mod utils;
 pub use auth::{
     ApprovedIssuer, AuthAdmissionRegistry, AuthCapability, AuthProjection, AuthSudoService, AvesAuthError, Jwt,
     MachineIssuerId, PairingInvitation, PeerEndpoint, PeerRecord, PeerTrustState, messages,
-    messages::{AUTH_REQUEST_PAYLOAD_OPERATIONS as AUTH_OPERATIONS, AuthRequestPayload, rpc_router as auth_rpc_router},
+    messages::{AUTH_REQUEST_PAYLOAD_OPERATIONS as AUTH_OPERATIONS, AuthRequestPayload},
 };
 pub use aves_macros::{ErrorCode, bus_requests, bus_responses, domain};
 pub use bus::{
     BroadcastAdapter, BusControlError, BusIngress, BusMcpEndpoint, BusRpcContext, BusSudoService, CloseMcpInput,
-    CloseRpcInput, DispatchContextError, DomainPublication, EventBus, McpClosedOutput, McpOpenedOutput,
-    McpRouteMetadata, OpaqueRequestEnvelope, OpenMcpInput, OpenRpcInput, OperationDispatchFuture,
-    PeerConnectivitySetOutput, RemoteOperationError, RemoteOperationInstaller, RemoteOperationRejection,
-    RequestOperationDescriptor, RequestOperationKind, RpcClosedOutput, RpcOpenedOutput, SetPeerConnectivityInput,
-    TransportBindings,
+    DispatchContextError, DomainPublication, EventBus, McpClosedOutput, McpOpenedOutput, McpRouteMetadata,
+    OpaqueRequestEnvelope, OpenMcpInput, OperationDispatchFuture, PeerConnectivitySetOutput, RemoteOperationError,
+    RemoteOperationInstaller, RemoteOperationRejection, RequestOperationDescriptor, RequestOperationKind,
+    SetPeerConnectivityInput, TransportBindings,
 };
 /// Items generated domain handlers reference; not a public API.
 #[doc(hidden)]

@@ -591,17 +591,17 @@ impl From<DispatchContextError> for DiscussError {
     }
 }
 
-impl rspc::Error for DiscussError {
-    fn into_procedure_error(self) -> rspc::ProcedureError {
-        let safe_error = json!({
+impl DiscussError {
+    /// Return the client-visible structured error without its source object.
+    pub fn into_wire_error(self) -> serde_json::Value {
+        json!({
             "DomainError": {
                 "domain": "discuss",
                 "code": self.rpc_code(),
                 "message": self.to_string(),
                 "details": {},
             }
-        });
-        rspc::ProcedureError::Resolver(rspc::ResolverError::new(safe_error, None::<Self>))
+        })
     }
 }
 

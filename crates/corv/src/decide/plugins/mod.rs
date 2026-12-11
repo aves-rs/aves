@@ -188,7 +188,7 @@ pub(super) async fn post_json(
 
 #[cfg(test)]
 pub(super) mod test_server {
-    use axum08::Router;
+    use axum::Router;
     use reqwest::Url;
     use tokio::task::JoinHandle;
 
@@ -210,7 +210,7 @@ pub(super) mod test_server {
         let base =
             Url::parse(&format!("http://{}/", listener.local_addr().expect("listener address"))).expect("loopback URL");
         let task = tokio::spawn(async move {
-            axum08::serve(listener, router).await.expect("mock server");
+            axum::serve(listener, router).await.expect("mock server");
         });
         TestServer { base, task }
     }
@@ -219,7 +219,7 @@ pub(super) mod test_server {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum08::{
+    use axum::{
         Router,
         http::{StatusCode, header},
         routing::post,

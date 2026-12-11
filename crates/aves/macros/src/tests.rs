@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn parses_and_renders_markerless_infrastructure_service_registry() {
         let services = SudoServices::parse_tokens(parse_sudo_test_tokens(
-            "registry BUS_SUDO_SERVICES; request BusControlRequestPayload => BusControlResponse error = BusControlError transport = BusControlTransportError target = \"bus\"; pub service BusSudoService { OpenRpc => RpcOpened (operation = \"openRpc\"), }",
+            "registry BUS_SUDO_SERVICES; request BusControlRequestPayload => BusControlResponse error = BusControlError transport = BusControlTransportError target = \"bus\"; pub service BusSudoService { OpenMcp => McpOpened (operation = \"openMcp\"), }",
         ))
         .expect("markerless infrastructure service registry should parse");
 
@@ -608,7 +608,9 @@ mod tests {
         let rendered = request.render();
         let normalized = normalize_tokens(&rendered);
 
-        assert!(normalized.contains(&normalize_tokens("rspc::Router<custom::Context>")));
+        assert!(normalized.contains(&normalize_tokens(
+            "pub fn arbitrary_specta_operations(types: &mut ::specta::Types)"
+        )));
         assert!(normalized.contains(&normalize_tokens(
             "RequestOperationDescriptor::<custom::Context, custom::RootError>"
         )));
@@ -898,7 +900,6 @@ mod tests {
         };
 
         let public_clients = request.render_public_bus_clients();
-        let rpc = request.render_rpc_router();
         let descriptors = request.render_descriptors();
         let rendered = request.render();
 
@@ -907,9 +908,11 @@ mod tests {
         assert!(!public_clients.contains("RotateSignerInput"));
         assert!(!public_clients.contains("send_rotate_signer"));
 
-        assert!(rpc.contains("listOrders"));
-        assert!(rpc.contains("dispatch_list_orders(&ctx, input).await"));
-        assert!(!rpc.contains("rotateSigner"));
+        assert!(descriptors.contains("pub fn action_specta_operations"));
+        assert!(descriptors.contains("\"action.listOrders\", ::aves::RequestOperationKind::Query"));
+        assert!(descriptors.contains("<ListOrdersInput as ::specta::Type>::definition(types)"));
+        assert!(descriptors.contains("<OrdersOutput as ::specta::Type>::definition(types)"));
+        assert!(!descriptors.contains("action.rotateSigner"));
 
         assert!(descriptors.contains("listOrders"));
         assert!(descriptors.contains("::aves::RequestOperationDescriptor::<TestContext, TestError>"));
@@ -956,7 +959,8 @@ mod tests {
         assert!(rendered.contains("pub async fn dispatch_search_assets"));
         assert!(rendered.contains("pub(crate) fn dispatch_search_assets_json"));
         assert!(rendered.contains("dispatch: dispatch_search_assets_json"));
-        assert!(rendered.contains(".procedure(\n            \"searchAssets\""));
+        assert!(rendered.contains("pub fn market_specta_operations"));
+        assert!(rendered.contains("\"market.searchAssets\", ::aves::RequestOperationKind::Query"));
         assert!(rendered.contains("mcp_eligible: true"));
         assert!(rendered.contains("canonical_variant: \"MarketRequestPayload::SearchAssets\""));
     }
@@ -1011,7 +1015,8 @@ mod tests {
 
         assert!(!request_rendered.contains("pub async fn dispatch_rotate_signer"));
         assert!(!request_rendered.contains("dispatch_rotate_signer_json"));
-        assert!(!request_rendered.contains(".procedure("));
+        assert!(request_rendered.contains("pub fn enclave_specta_operations"));
+        assert!(request_rendered.contains("let _ = &types;\n    vec![]"));
         assert!(!request_rendered.contains("mcp_eligible"));
         assert!(!request_rendered.contains("\"rotate_signer\""));
         assert!(!request_rendered.contains("canonical_variant: \"EnclaveRequestPayload::RotateSigner\""));

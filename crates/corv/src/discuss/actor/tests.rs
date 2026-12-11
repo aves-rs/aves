@@ -18,8 +18,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use aves::auth::{AuthSudoService, AvesAuthError, Jwt};
 use aves::bus::{
-    BusControlError, CloseMcpInput, CloseRpcInput, McpClosedOutput, McpOpenedOutput, OpaqueRequestEnvelope,
-    OpenMcpInput, OpenRpcInput, PeerConnectivitySetOutput, RpcClosedOutput, RpcOpenedOutput, SetPeerConnectivityInput,
+    BusControlError, CloseMcpInput, McpClosedOutput, McpOpenedOutput, OpaqueRequestEnvelope, OpenMcpInput,
+    PeerConnectivitySetOutput, SetPeerConnectivityInput,
 };
 use aves::config::{ConfigDomain, ConfigError, ConfigRequest, ConfigRequestPayload, ConfigResponse};
 use aves::flow::{FlowExecutionId, FlowId, FlowNodeId, LifecycleCorrelation, NodeExecutionId, NodeKind};
@@ -2537,24 +2537,6 @@ struct TestBusSudoService;
 
 #[async_trait::async_trait]
 impl BusSudoService for TestBusSudoService {
-    async fn open_rpc(&self, input: OpenRpcInput) -> Result<RpcOpenedOutput, BusControlError> {
-        Err(BusControlError::ListenerNotFound {
-            protocol: "test",
-            host: input
-                .host
-                .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
-            port: input.port,
-        })
-    }
-
-    async fn close_rpc(&self, input: CloseRpcInput) -> Result<RpcClosedOutput, BusControlError> {
-        Err(BusControlError::ListenerNotFound {
-            protocol: "test",
-            host: input.host,
-            port: input.port,
-        })
-    }
-
     async fn open_mcp(&self, input: OpenMcpInput) -> Result<McpOpenedOutput, BusControlError> {
         Err(BusControlError::ListenerNotFound {
             protocol: "test",

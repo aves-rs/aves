@@ -13,7 +13,7 @@ pub type BusIngress = mpsc::Sender<OpaqueRequestEnvelope>;
 /// Opaque proof that a dispatch context was authenticated by its creator.
 struct AuthenticationProof;
 
-/// Context for bus-owned Specta/rspc procedures.
+/// Context for bus-owned operation dispatch.
 pub struct BusRpcContext {
     bus: Option<BusIngress>,
     proof: Option<Arc<AuthenticationProof>>,

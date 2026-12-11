@@ -1,4 +1,4 @@
-use axum08::{
+use axum::{
     extract::Request,
     http::{HeaderMap as McpHeaderMap, StatusCode, header::ToStrError},
     middleware::{self, Next},
@@ -90,7 +90,7 @@ pub async fn run_mcp_with_guidance<E: Error + Send + Sync + 'static>(
             source: Box::new(error),
         })?;
     let cancellation = CancellationToken::new();
-    let mut router = axum08::Router::new();
+    let mut router = axum::Router::new();
     for domain in domains {
         let route = format!("/mcp/{}", domain.route_slug);
         let spec = Arc::clone(&domain.spec);
@@ -115,7 +115,7 @@ pub async fn run_mcp_with_guidance<E: Error + Send + Sync + 'static>(
             .nest_service(&route, service)
             .layer(middleware::from_fn(require_http_mcp_bearer));
     }
-    axum08::serve(listener, router)
+    axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             let _ = shutdown.await;
             cancellation.cancel();
@@ -133,7 +133,7 @@ async fn require_http_mcp_bearer(request: Request, next: Next) -> Axum08Response
         Err(error) => {
             return (
                 StatusCode::UNAUTHORIZED,
-                axum08::Json(serde_json::json!({ "error": error.code() })),
+                axum::Json(serde_json::json!({ "error": error.code() })),
             )
                 .into_response();
         }
@@ -145,7 +145,7 @@ async fn require_http_mcp_bearer(request: Request, next: Next) -> Axum08Response
 }
 
 fn extract_http_mcp_bearer(headers: &McpHeaderMap) -> Result<Jwt, HttpMcpBearerError> {
-    let mut authorization = headers.get_all(axum08::http::header::AUTHORIZATION).iter();
+    let mut authorization = headers.get_all(axum::http::header::AUTHORIZATION).iter();
     let value = authorization
         .next()
         .ok_or(HttpMcpBearerError::MissingAuthorization)?;
@@ -286,17 +286,17 @@ mod tests {
             Err(HttpMcpBearerError::MissingAuthorization)
         );
 
-        headers.insert(axum08::http::header::AUTHORIZATION, "Basic token".parse().unwrap());
+        headers.insert(axum::http::header::AUTHORIZATION, "Basic token".parse().unwrap());
         assert_eq!(
             extract_http_mcp_bearer(&headers),
             Err(HttpMcpBearerError::MalformedScheme)
         );
 
-        headers.insert(axum08::http::header::AUTHORIZATION, "Bearer ".parse().unwrap());
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer ".parse().unwrap());
         assert_eq!(extract_http_mcp_bearer(&headers), Err(HttpMcpBearerError::EmptyBearer));
 
         headers.insert(
-            axum08::http::header::AUTHORIZATION,
+            axum::http::header::AUTHORIZATION,
             "Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.signature"
                 .parse()
                 .unwrap(),
@@ -309,7 +309,7 @@ mod tests {
         );
 
         headers.append(
-            axum08::http::header::AUTHORIZATION,
+            axum::http::header::AUTHORIZATION,
             "Bearer eyJhbGciOiJub25lIn0.eyJzdWIiOiJ0ZXN0In0.signature"
                 .parse()
                 .unwrap(),
@@ -323,10 +323,7 @@ mod tests {
     #[test]
     fn http_mcp_bearer_rejects_whitespace_inside_token() {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            axum08::http::header::AUTHORIZATION,
-            "Bearer opaque jwt".parse().unwrap(),
-        );
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer opaque jwt".parse().unwrap());
 
         assert_eq!(
             extract_http_mcp_bearer(&headers),
@@ -339,7 +336,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         for token in ["token", "a..c", "a.b.c.d", "a.b.c="] {
             headers.insert(
-                axum08::http::header::AUTHORIZATION,
+                axum::http::header::AUTHORIZATION,
                 format!("Bearer {token}").parse().unwrap(),
             );
             assert_eq!(
@@ -353,7 +350,7 @@ mod tests {
     #[test]
     fn malformed_http_bearer_is_rejected_before_a_bus_request_is_created() {
         let mut headers = HeaderMap::new();
-        headers.insert(axum08::http::header::AUTHORIZATION, "Basic not-a-jwt".parse().unwrap());
+        headers.insert(axum::http::header::AUTHORIZATION, "Basic not-a-jwt".parse().unwrap());
 
         let boundary_result = extract_http_mcp_bearer(&headers);
 
@@ -365,10 +362,10 @@ mod tests {
     async fn malformed_bearer_is_rejected_before_the_handler() {
         let handler_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = Arc::clone(&handler_calls);
-        let app = axum08::Router::new()
+        let app = axum::Router::new()
             .route(
                 "/",
-                axum08::routing::get(move |request: Request| {
+                axum::routing::get(move |request: Request| {
                     let calls = Arc::clone(&calls);
                     async move {
                         calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -389,17 +386,17 @@ mod tests {
             (&["Bearer "][..], "empty_bearer"),
             (&["Bearer a.b.c", "Bearer d.e.f"][..], "duplicate_authorization"),
         ] {
-            let mut request = axum08::http::Request::builder().uri("/");
+            let mut request = axum::http::Request::builder().uri("/");
             for &header in headers {
-                request = request.header(axum08::http::header::AUTHORIZATION, header);
+                request = request.header(axum::http::header::AUTHORIZATION, header);
             }
             let response = app
                 .clone()
-                .oneshot(request.body(axum08::body::Body::empty()).unwrap())
+                .oneshot(request.body(axum::body::Body::empty()).unwrap())
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            let body = axum08::body::to_bytes(response.into_body(), usize::MAX)
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
             assert_eq!(
@@ -412,10 +409,10 @@ mod tests {
 
     #[tokio::test]
     async fn valid_bearer_is_added_to_request_extensions_before_the_handler() {
-        let app = axum08::Router::new()
+        let app = axum::Router::new()
             .route(
                 "/",
-                axum08::routing::get(|request: Request| async move {
+                axum::routing::get(|request: Request| async move {
                     if request
                         .extensions()
                         .get::<HttpMcpBearer>()
@@ -433,10 +430,10 @@ mod tests {
             .layer(middleware::from_fn(require_http_mcp_bearer));
         let response = app
             .oneshot(
-                axum08::http::Request::builder()
+                axum::http::Request::builder()
                     .uri("/")
-                    .header(axum08::http::header::AUTHORIZATION, "Bearer a.b.c")
-                    .body(axum08::body::Body::empty())
+                    .header(axum::http::header::AUTHORIZATION, "Bearer a.b.c")
+                    .body(axum::body::Body::empty())
                     .unwrap(),
             )
             .await

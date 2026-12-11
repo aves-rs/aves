@@ -55,7 +55,7 @@ pub use messages::{
     dispatch_create_flow_trigger, dispatch_delete_flow, dispatch_delete_flow_trigger, dispatch_get_execution_detail,
     dispatch_get_flow, dispatch_list_active_executions, dispatch_list_flow_triggers, dispatch_list_flows,
     dispatch_list_terminal_executions, dispatch_set_enabled, dispatch_start, dispatch_update_flow,
-    dispatch_update_flow_trigger, flow_operation_descriptors_with_root_error, rpc_router,
+    dispatch_update_flow_trigger, flow_operation_descriptors_with_root_error, flow_specta_operations,
 };
 pub use mobility::{
     FlowActivationAcknowledgement, FlowAuthorityState, FlowExecutionNativeReferences,

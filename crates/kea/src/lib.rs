@@ -11,10 +11,8 @@ mod migrations;
 mod types;
 
 pub use domain::KnowledgeDomain;
-pub use messages::knowledge_operation_descriptors_with_root_error;
 pub use messages::{
     CreateKnowledgeInput, KnowledgeBroadcast, UpsertDataInput, dispatch_create_knowledge, dispatch_upsert_data,
-    rpc_router,
 };
 pub use messages::{
     DeleteKnowledgeInput, GetKnowledgeInput, GetVaultStatsInput, KnowledgeCreatedOutput, KnowledgeDeletedOutput,
@@ -26,6 +24,7 @@ pub use messages::{
 };
 pub use messages::{KnowledgeSearchedOutput, SearchKnowledgeInput, dispatch_search_knowledge};
 pub use messages::{RegisterVaultInput, UnregisterVaultInput};
+pub use messages::{knowledge_operation_descriptors_with_root_error, knowledge_specta_operations};
 pub use types::{CreateKnowledgeRequest, KnowledgeConfig, KnowledgeError, UpsertDataRequest};
 pub use types::{
     DeleteKnowledgeResult, KnowledgeContentType, VaultCreateKnowledgeRequest, VaultIndexState, VaultKnowledge,

@@ -2,7 +2,7 @@ use proc_macro2::{Delimiter, Group, TokenStream as TokenStream2, TokenTree};
 use quote::ToTokens;
 use syn::parse::Parser;
 
-use super::syntax::{compile_error, to_snake_case, to_upper_snake};
+use super::syntax::{to_snake_case, to_upper_snake};
 
 #[derive(Debug)]
 pub(super) struct RequestEnum {
@@ -45,13 +45,6 @@ impl OperationKind {
             other => Err(format!(
                 "operation metadata kind must be \"query\" or \"mutation\", found `{other}`"
             )),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Query => "query",
-            Self::Mutation => "mutation",
         }
     }
 }
@@ -143,7 +136,6 @@ impl RequestEnum {
         }
 
         rendered.push_str(&self.render_descriptors());
-        rendered.push_str(&self.render_rpc_router());
         rendered.push_str(&self.render_public_bus_clients());
         rendered
     }
@@ -154,28 +146,6 @@ impl RequestEnum {
             self.name
                 .strip_suffix("RequestPayload")
                 .unwrap_or(&self.name)
-        )
-    }
-
-    pub(super) fn render_rpc_router(&self) -> String {
-        let procedures = self
-            .variants
-            .iter()
-            .filter_map(|variant| {
-                if variant.privileged {
-                    return None;
-                }
-                variant
-                    .operation
-                    .as_ref()
-                    .map(|_| variant.render_rpc_procedure(&self.context_type, &self.root_error))
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        format!(
-            "#[doc = \"Generated typed RPC router for this bus domain.\"]\npub fn rpc_router() -> rspc::Router<{context_type}> {{\n    rspc::Router::<{context_type}>::new()\n{procedures}\n}}\n",
-            context_type = self.context_type,
         )
     }
 
@@ -253,8 +223,30 @@ impl RequestEnum {
             .collect::<Vec<_>>()
             .join("\n");
 
+        let specta_function = format!(
+            "{}_specta_operations",
+            to_snake_case(
+                self.name
+                    .strip_suffix("RequestPayload")
+                    .unwrap_or(&self.name)
+            )
+        );
+        let specta_operations = self.variants.iter().filter_map(|variant| {
+            if variant.privileged { return None; }
+            variant.operation.as_ref().map(|operation| {
+                let kind = match operation.kind {
+                    OperationKind::Query => "Query",
+                    OperationKind::Mutation => "Mutation",
+                };
+                format!(
+                    "(\"{}.{}\", ::aves::RequestOperationKind::{kind}, <{} as ::specta::Type>::definition(types), <{} as ::specta::Type>::definition(types))",
+                    self.domain, operation.name, variant.input_name(), operation.response
+                )
+            })
+        }).collect::<Vec<_>>().join(",\n");
+
         format!(
-            "#[doc = \"Generated operation metadata for canonical request variants.\"]\npub const {const_name}: &[::aves::RequestOperationDescriptor<{context_type}, {root_error}>] = &[\n{descriptors}\n];\n\n{root_error_dispatchers}\n\n#[doc = \"Generated operation metadata adapted to an embedding root error.\"]\npub fn {root_error_descriptor_function}<RootError>() -> ::std::vec::Vec<::aves::RequestOperationDescriptor<{context_type}, RootError>>\nwhere\n    RootError: ::core::convert::From<{root_error}> + Send + 'static,\n{{\n    vec![\n{root_error_descriptors}\n    ]\n}}\n{assertions}\n",
+            "#[doc = \"Generated operation metadata for canonical request variants.\"]\npub const {const_name}: &[::aves::RequestOperationDescriptor<{context_type}, {root_error}>] = &[\n{descriptors}\n];\n\n{root_error_dispatchers}\n\n#[doc = \"Generated operation metadata adapted to an embedding root error.\"]\npub fn {root_error_descriptor_function}<RootError>() -> ::std::vec::Vec<::aves::RequestOperationDescriptor<{context_type}, RootError>>\nwhere\n    RootError: ::core::convert::From<{root_error}> + Send + 'static,\n{{\n    vec![\n{root_error_descriptors}\n    ]\n}}\n{assertions}\n\n#[doc = \"Registers public operation types and returns their qualified names, kinds, input and output datatypes.\"]\npub fn {specta_function}(types: &mut ::specta::Types) -> ::std::vec::Vec<(&'static str, ::aves::RequestOperationKind, ::specta::datatype::DataType, ::specta::datatype::DataType)> {{\n    let _ = &types;\n    vec![{specta_operations}]\n}}\n",
             context_type = self.context_type,
             root_error = self.root_error,
         )
@@ -521,32 +513,6 @@ impl RequestVariant {
 
         format!(
             "impl ::core::convert::From<{input_name}> for {enum_name} {{\n    fn from(input: {input_name}) -> Self {{\n        {construction}\n    }}\n}}\n"
-        )
-    }
-
-    fn render_rpc_procedure(&self, context_type: &str, root_error: &str) -> String {
-        let Some(operation_metadata) = self.operation.as_ref() else {
-            return compile_error(format!(
-                "request variant `{}` has no operation metadata and cannot render an RPC procedure",
-                self.name
-            ))
-            .to_string();
-        };
-        let operation = &operation_metadata.name;
-        let procedure_kind = operation_metadata.kind.as_str();
-        let input_name = self.input_name();
-        let output_name = &operation_metadata.response;
-        let dispatcher = format!("dispatch_{}", to_snake_case(operation));
-
-        format!(
-            "        .procedure(\n            \"{operation}\",\n            rspc::Procedure::<{context_type}, {input_name}, {output_name}>::builder::<{root_error}>().{procedure_kind}(\n                |ctx, input| async move {{\n                    ctx.admit()?;\n                    {dispatcher}(&ctx, input).await\n                }},\n            ),\n        )",
-            context_type = context_type,
-            root_error = root_error,
-            dispatcher = dispatcher,
-            operation = operation,
-            input_name = input_name,
-            output_name = output_name,
-            procedure_kind = procedure_kind,
         )
     }
 }

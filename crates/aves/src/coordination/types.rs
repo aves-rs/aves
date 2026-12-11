@@ -1475,8 +1475,9 @@ impl From<GeneratedCallError<CoordinationError>> for CoordinationError {
     }
 }
 
-impl rspc::Error for CoordinationError {
-    fn into_procedure_error(self) -> rspc::ProcedureError {
-        rspc::ProcedureError::Resolver(rspc::ResolverError::new(self.to_string(), Some(self)))
+impl CoordinationError {
+    /// Return the client-visible error message without its source object.
+    pub fn into_wire_error(self) -> String {
+        self.to_string()
     }
 }

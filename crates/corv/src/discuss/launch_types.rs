@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use agent_client_protocol::v1::schema::McpServer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Error as JsonError, Value, to_value};
-use specta::{DataType, Generics, Type, TypeCollection};
+use specta::{Type, Types, datatype::DataType};
 
 use aves::flow::AgentNodeConfig;
 
@@ -51,8 +51,8 @@ impl SessionLaunchConfig {
 }
 
 impl Type for SessionLaunchConfig {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        Value::inline(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        Value::definition(types)
     }
 }
 
@@ -218,8 +218,8 @@ impl AcpProvider {
 }
 
 impl Type for AcpProvider {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        Value::inline(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        Value::definition(types)
     }
 }
 

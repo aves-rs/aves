@@ -720,18 +720,18 @@ impl From<serde_json::Error> for KnowledgeError {
     }
 }
 
-impl rspc::Error for KnowledgeError {
-    fn into_procedure_error(self) -> rspc::ProcedureError {
+impl KnowledgeError {
+    /// Return the client-visible structured error without its source object.
+    pub fn into_wire_error(self) -> serde_json::Value {
         let (code, details) = self.rpc_identity();
-        let safe_error = serde_json::json!({
+        serde_json::json!({
             "DomainError": {
                 "domain": "knowledge",
                 "code": code,
                 "message": self.to_string(),
                 "details": details,
             }
-        });
-        rspc::ProcedureError::Resolver(rspc::ResolverError::new(safe_error, None::<Self>))
+        })
     }
 }
 

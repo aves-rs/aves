@@ -7,8 +7,7 @@ use rust_decimal::Error as DecimalError;
 use rust_decimal::prelude::ToPrimitive;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use specta::datatype::reference::Reference;
-use specta::{DataType, Generics, Type, TypeCollection};
+use specta::{Type, Types, datatype::DataType};
 
 /// Scale a `Decimal` to an `i64`, truncating fractional remainders.
 ///
@@ -63,12 +62,8 @@ pub fn safe_decimal_from_f64(val: f64) -> Option<Decimal> {
 pub struct SpectaDecimal(#[schemars(with = "String")] pub Decimal);
 
 impl Type for SpectaDecimal {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        String::inline(type_map, generics)
-    }
-
-    fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-        String::reference(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        String::definition(types)
     }
 }
 
@@ -380,8 +375,8 @@ mod tests {
         let schema = schemars::schema_for!(SpectaDecimal);
         assert_eq!(schema.as_value()["type"], "string");
 
-        let projected = SpectaDecimal::inline(&mut TypeCollection::default(), Generics::NONE);
-        let string_type = String::inline(&mut TypeCollection::default(), Generics::NONE);
+        let projected = SpectaDecimal::definition(&mut Types::default());
+        let string_type = String::definition(&mut Types::default());
         assert_eq!(projected, string_type);
     }
 }

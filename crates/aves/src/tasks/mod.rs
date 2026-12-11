@@ -15,7 +15,7 @@ pub use messages::{
     CancelScriptExecutionInput, CancelShellExecutionInput, ScriptNodeTickedOutput, ShellNodeCancelledOutput,
     ShellNodeTickedOutput, StartRuntimeInput, StartScriptInput, StartShellInput, StartedOutput, StopRuntimeInput,
     SuccessOutput, TASKS_REQUEST_PAYLOAD_OPERATIONS, TasksBroadcast, TasksRequestPayload, TasksResponse,
-    TickScriptInput, TickShellInput, rpc_router,
+    TickScriptInput, TickShellInput, tasks_specta_operations,
 };
 pub use shell::run_shell;
 pub use types::{

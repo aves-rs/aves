@@ -6,7 +6,7 @@ pub use decide::{
     ChoiceQuestion, DecideAuth, DecideBroadcast, DecideContent, DecideCredential, DecideDomain, DecideError,
     DecideProviderDescriptor, DecideRuntimeService, RemoveCredentialInput, ScoreAnswer, ScoreOutput, ScoreQuestion,
     SuccessOutput as DecideSuccessOutput, SupplyCredentialInput, decide_operation_descriptors_with_root_error,
-    decide_providers, dispatch_ask_bool, dispatch_ask_choice, dispatch_ask_score, rpc_router as decide_rpc_router,
+    decide_providers, decide_specta_operations, dispatch_ask_bool, dispatch_ask_choice, dispatch_ask_score,
 };
 
 pub use discuss::{
@@ -49,13 +49,14 @@ pub use discuss::{
     StartProviderInput, StartServerInput, StopProviderInput, StopServerInput, SuccessOutput, TeamDefinition,
     TeamSummary, UnarchiveSessionInput, UnassignMcpInput, UpdateCustomMcpInput, discover_providers,
     discuss_mcp_domains, discuss_mcp_domains_with_guidance, discuss_mcp_domains_with_resources,
-    discuss_operation_descriptors_with_root_error, dispatch_add_provider, dispatch_archive_session,
-    dispatch_connect_provider_session, dispatch_get_config_options, dispatch_get_provider_auth_status,
-    dispatch_get_provider_managed_config, dispatch_get_provider_policy_schema, dispatch_get_server_status,
-    dispatch_get_session_modes, dispatch_install_team, dispatch_install_team_and_start_session,
-    dispatch_list_custom_mcps, dispatch_list_providers, dispatch_list_sessions, dispatch_load_session,
-    dispatch_record_allowance, dispatch_remove_provider, dispatch_remove_session, dispatch_rename_session,
-    dispatch_set_config_option, dispatch_set_session_mode, dispatch_start_provider, dispatch_start_server,
-    dispatch_stop_provider, dispatch_stop_server, dispatch_unarchive_session, install_team_at_root, rpc_router,
-    run_mcp, run_mcp_with_guidance, run_mcp_with_resources, send_new_session,
+    discuss_operation_descriptors_with_root_error, discuss_specta_operations, dispatch_add_provider,
+    dispatch_archive_session, dispatch_connect_provider_session, dispatch_get_config_options,
+    dispatch_get_provider_auth_status, dispatch_get_provider_managed_config, dispatch_get_provider_policy_schema,
+    dispatch_get_server_status, dispatch_get_session_modes, dispatch_install_team,
+    dispatch_install_team_and_start_session, dispatch_list_custom_mcps, dispatch_list_providers,
+    dispatch_list_sessions, dispatch_load_session, dispatch_record_allowance, dispatch_remove_provider,
+    dispatch_remove_session, dispatch_rename_session, dispatch_set_config_option, dispatch_set_session_mode,
+    dispatch_start_provider, dispatch_start_server, dispatch_stop_provider, dispatch_stop_server,
+    dispatch_unarchive_session, install_team_at_root, run_mcp, run_mcp_with_guidance, run_mcp_with_resources,
+    send_new_session,
 };

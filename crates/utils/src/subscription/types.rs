@@ -201,16 +201,16 @@ impl From<serde_json::Error> for SubscriptionError {
     }
 }
 
-impl rspc::Error for SubscriptionError {
-    fn into_procedure_error(self) -> rspc::ProcedureError {
-        let safe_error = serde_json::json!({
+impl SubscriptionError {
+    /// Return the client-visible structured error without its source object.
+    pub fn into_wire_error(self) -> serde_json::Value {
+        serde_json::json!({
             "DomainError": {
                 "domain": "subscription",
                 "code": self.rpc_code(),
                 "message": self.to_string(),
                 "details": {},
             }
-        });
-        rspc::ProcedureError::Resolver(rspc::ResolverError::new(safe_error, None::<Self>))
+        })
     }
 }

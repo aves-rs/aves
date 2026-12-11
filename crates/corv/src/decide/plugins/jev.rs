@@ -79,7 +79,7 @@ mod tests {
         time::Duration,
     };
 
-    use axum08::{
+    use axum::{
         Json, Router,
         extract::State,
         http::{HeaderMap, StatusCode, header},

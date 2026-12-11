@@ -59,20 +59,20 @@ pub enum GraphNode {
     /// Continue after the child completes, retaining the child's recorded outcome.
     AlwaysSucceed {
         /// The behavior whose failure does not stop its parent sequence.
-        child: Box<Self>,
+        child: Box<GraphNode>,
     },
     /// Ordered child execution.
-    Sequence { children: Vec<Self> },
+    Sequence { children: Vec<GraphNode> },
     /// Ordered success/failure fallback execution.
-    Selector { children: Vec<Self> },
+    Selector { children: Vec<GraphNode> },
     /// Explicit fallback spelling retained in the persisted AST.
-    Fallback { children: Vec<Self> },
+    Fallback { children: Vec<GraphNode> },
     /// Parallel execution under one Bonsai policy.
     Parallel {
         /// Supported Bonsai parallel policy.
         policy: ParallelPolicy,
         /// Child graph nodes.
-        children: Vec<Self>,
+        children: Vec<GraphNode>,
     },
     /// A typed Flow leaf node.
     Leaf {

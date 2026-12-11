@@ -17,12 +17,6 @@ fn test_bindings() -> TransportBindings {
                 Ok(())
             })
         },
-        |_, _, shutdown| {
-            Box::pin(async move {
-                let _ = shutdown.await;
-                Ok(())
-            })
-        },
         Vec::new(),
     )
 }

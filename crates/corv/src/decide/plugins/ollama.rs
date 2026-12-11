@@ -135,7 +135,7 @@ mod tests {
     use super::super::super::types::{BoolQuestion, ChoiceQuestion, DecideAnswer, ScoreQuestion};
     use super::super::test_server;
     use super::*;
-    use axum08::{
+    use axum::{
         Json, Router,
         extract::State,
         http::{HeaderMap, StatusCode},

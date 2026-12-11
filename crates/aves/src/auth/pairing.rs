@@ -8,8 +8,7 @@ use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::{Endpoint, EndpointAddr, PublicKey, endpoint::Connection};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use specta::datatype::reference::Reference;
-use specta::{DataType, Generics, Type, TypeCollection};
+use specta::{Type, Types, datatype::DataType};
 use zeroize::Zeroize;
 
 use super::peer::{PeerConfig, PeerEndpoint, PeerRecord, PeerTrustState};
@@ -41,12 +40,8 @@ impl PairingInvitation {
 }
 
 impl Type for PairingInvitation {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        String::inline(type_map, generics)
-    }
-
-    fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-        String::reference(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        String::definition(types)
     }
 }
 

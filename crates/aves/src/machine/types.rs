@@ -392,8 +392,9 @@ impl From<GeneratedCallError<MachineError>> for MachineError {
     }
 }
 
-impl rspc::Error for MachineError {
-    fn into_procedure_error(self) -> rspc::ProcedureError {
-        rspc::ProcedureError::Resolver(rspc::ResolverError::new(self.to_string(), Some(self)))
+impl MachineError {
+    /// Return the client-visible error message without its source object.
+    pub fn into_wire_error(self) -> String {
+        self.to_string()
     }
 }

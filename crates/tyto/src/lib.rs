@@ -22,7 +22,7 @@ pub use messages::{
     ListenerType, MessagingBroadcast, RemoveCredentialInput, SetConnectionEnabledInput, SuccessOutput,
     SupplyCredentialInput, TestConnectionInput, UpdateConnectionInput, dispatch_create_connection,
     dispatch_delete_connection, dispatch_list_connections, dispatch_set_connection_enabled, dispatch_test_connection,
-    dispatch_update_connection, messaging_operation_descriptors_with_root_error, rpc_router,
+    dispatch_update_connection, messaging_operation_descriptors_with_root_error, messaging_specta_operations,
 };
 pub use types::{
     ConnectionRecord, ConnectionTransport, EditConnection, EmailConfig, MessagingCredentials, MessagingError,

@@ -91,11 +91,7 @@ async fn runtime_rejects_an_empty_keyring_namespace_before_auth_construction() {
         RuntimeOptions {
             keyring_service_namespace: String::new(),
             construction_inputs: Box::new(()),
-            transport_bindings: TransportBindings::new(
-                |_, _, _| Box::pin(async { Ok(()) }),
-                |_, _, _| Box::pin(async { Ok(()) }),
-                Vec::new(),
-            ),
+            transport_bindings: TransportBindings::new(|_, _, _| Box::pin(async { Ok(()) }), Vec::new()),
             data_root: std::env::temp_dir().join(format!("aves-auth-lifecycle-{}", Uuid::new_v4())),
             remote_operation_installer: None,
         },

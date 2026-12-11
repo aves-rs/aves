@@ -87,14 +87,15 @@ pub use messages::{
     SessionIdentityResolvedOutput, SessionListOutput, SessionLoadOutput, SetConfigOptionInput,
     SetProviderManagedConfigInput, SetSessionModeInput, StartInspectorInput, StartProviderInput, StartServerInput,
     StopProviderInput, StopServerInput, SuccessOutput, UnarchiveSessionInput, UnassignMcpInput, UpdateCustomMcpInput,
-    discuss_operation_descriptors_with_root_error, dispatch_add_provider, dispatch_archive_session,
-    dispatch_connect_provider_session, dispatch_get_config_options, dispatch_get_provider_auth_status,
-    dispatch_get_provider_managed_config, dispatch_get_provider_policy_schema, dispatch_get_server_status,
-    dispatch_get_session_modes, dispatch_install_team, dispatch_install_team_and_start_session,
-    dispatch_list_custom_mcps, dispatch_list_providers, dispatch_list_sessions, dispatch_load_session,
-    dispatch_record_allowance, dispatch_remove_provider, dispatch_remove_session, dispatch_rename_session,
-    dispatch_set_config_option, dispatch_set_session_mode, dispatch_start_provider, dispatch_start_server,
-    dispatch_stop_provider, dispatch_stop_server, dispatch_unarchive_session, rpc_router, send_new_session,
+    discuss_operation_descriptors_with_root_error, discuss_specta_operations, dispatch_add_provider,
+    dispatch_archive_session, dispatch_connect_provider_session, dispatch_get_config_options,
+    dispatch_get_provider_auth_status, dispatch_get_provider_managed_config, dispatch_get_provider_policy_schema,
+    dispatch_get_server_status, dispatch_get_session_modes, dispatch_install_team,
+    dispatch_install_team_and_start_session, dispatch_list_custom_mcps, dispatch_list_providers,
+    dispatch_list_sessions, dispatch_load_session, dispatch_record_allowance, dispatch_remove_provider,
+    dispatch_remove_session, dispatch_rename_session, dispatch_set_config_option, dispatch_set_session_mode,
+    dispatch_start_provider, dispatch_start_server, dispatch_stop_provider, dispatch_stop_server,
+    dispatch_unarchive_session, send_new_session,
 };
 pub use plugins::install_team_at_root;
 pub use policy::{

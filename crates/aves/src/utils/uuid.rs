@@ -5,8 +5,7 @@ use std::str::FromStr;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use specta::datatype::reference::Reference;
-use specta::{DataType, Generics, Type, TypeCollection};
+use specta::{Type, Types, datatype::DataType};
 use uuid::{Builder, Error as UuidError, Uuid, Variant, Version};
 
 /// A Specta-compatible wrapper around `uuid::Uuid` that maps to a string in TypeScript.
@@ -15,12 +14,8 @@ use uuid::{Builder, Error as UuidError, Uuid, Variant, Version};
 pub struct SpectaUuid(#[schemars(with = "String")] pub Uuid);
 
 impl Type for SpectaUuid {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        String::inline(type_map, generics)
-    }
-
-    fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-        String::reference(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        String::definition(types)
     }
 }
 
@@ -151,8 +146,8 @@ mod tests {
         let schema = schemars::schema_for!(SpectaUuid);
         assert_eq!(schema.as_value()["type"], "string");
 
-        let projected = SpectaUuid::inline(&mut TypeCollection::default(), Generics::NONE);
-        let string_type = String::inline(&mut TypeCollection::default(), Generics::NONE);
+        let projected = SpectaUuid::definition(&mut Types::default());
+        let string_type = String::definition(&mut Types::default());
         assert_eq!(projected, string_type);
     }
 }

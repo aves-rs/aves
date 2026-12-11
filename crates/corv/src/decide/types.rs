@@ -193,17 +193,17 @@ impl From<serde_json::Error> for DecideError {
     }
 }
 
-impl rspc::Error for DecideError {
-    fn into_procedure_error(self) -> rspc::ProcedureError {
-        let safe_error = serde_json::json!({
+impl DecideError {
+    /// Return the client-visible structured error without its source object.
+    pub fn into_wire_error(self) -> serde_json::Value {
+        serde_json::json!({
             "DomainError": {
                 "domain": "decide",
                 "code": self.rpc_code(),
                 "message": self.to_string(),
                 "details": {},
             }
-        });
-        rspc::ProcedureError::Resolver(rspc::ResolverError::new(safe_error, None::<Self>))
+        })
     }
 }
 

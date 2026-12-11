@@ -6,8 +6,7 @@ use std::sync::{Arc, RwLock};
 use chrono::{DateTime, Utc};
 use iroh::PublicKey;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use specta::datatype::reference::Reference;
-use specta::{DataType, Generics, Type, TypeCollection};
+use specta::{Type, Types, datatype::DataType};
 use thiserror::Error;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -72,12 +71,8 @@ impl<'de> Deserialize<'de> for MachineIssuerId {
 }
 
 impl Type for MachineIssuerId {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        String::inline(type_map, generics)
-    }
-
-    fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-        String::reference(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        String::definition(types)
     }
 }
 
@@ -506,9 +501,10 @@ impl From<keyring::Error> for AvesAuthError {
     }
 }
 
-impl rspc::Error for AvesAuthError {
-    fn into_procedure_error(self) -> rspc::ProcedureError {
-        rspc::ProcedureError::Resolver(rspc::ResolverError::new(self, None::<AvesAuthError>))
+impl AvesAuthError {
+    /// Return the serializable authentication error projection.
+    pub fn into_wire_error(self) -> Self {
+        self
     }
 }
 

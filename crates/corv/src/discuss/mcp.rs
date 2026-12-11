@@ -5,7 +5,7 @@ use std::{collections::HashSet, error::Error, fmt::Debug, future::Future, pin::P
 
 use agent_client_protocol::v1::schema::McpServer;
 use async_trait::async_trait;
-use axum08::http::request::Parts;
+use axum::http::request::Parts;
 use base64::Engine;
 use rmcp::ServiceExt;
 use rmcp::handler::server::ServerHandler;

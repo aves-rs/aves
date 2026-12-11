@@ -3,7 +3,6 @@ use std::io::Error as IoError;
 use std::sync::Arc;
 
 use chrono::Utc;
-use rspc::{Error as RspcError, ProcedureError, ResolverError};
 use schemars::JsonSchema;
 use serde::de::Error as SerdeDeError;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -1001,12 +1000,12 @@ impl From<StoreError> for MessagingError {
     }
 }
 
-impl RspcError for MessagingError {
-    fn into_procedure_error(self) -> ProcedureError {
+impl MessagingError {
+    /// Return the client-visible structured error without its source object.
+    pub fn into_wire_error(self) -> Value {
         let (domain, code, details) = self.rpc_identity();
-        let safe_error = json!({ "DomainError": {
+        json!({ "DomainError": {
             "domain": domain, "code": code, "message": self.to_string(), "details": details,
-        }});
-        ProcedureError::Resolver(ResolverError::new(safe_error, None::<Self>))
+        }})
     }
 }

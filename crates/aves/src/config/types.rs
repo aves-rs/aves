@@ -255,8 +255,12 @@ impl From<GeneratedCallError<ConfigError>> for ConfigError {
     }
 }
 
-impl rspc::Error for ConfigError {
-    fn into_procedure_error(self) -> rspc::ProcedureError {
-        rspc::ProcedureError::Resolver(rspc::ResolverError::new(self.to_string(), Some(self)))
+impl ConfigError {
+    /// Return the client-visible error message without its source object.
+    pub fn into_wire_error(self) -> String {
+        match self {
+            Self::Io(_) => "Config I/O operation failed".to_owned(),
+            error => error.to_string(),
+        }
     }
 }

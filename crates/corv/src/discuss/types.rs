@@ -9,7 +9,7 @@ use agent_client_protocol::v1::schema::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use specta::{DataType, Generics, Type, TypeCollection, datatype::reference::Reference};
+use specta::{Type, Types, datatype::DataType};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -33,8 +33,8 @@ impl Debug for SensitiveMcpDescriptor {
 }
 
 impl Type for SensitiveMcpDescriptor {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        Value::inline(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        Value::definition(types)
     }
 }
 
@@ -105,12 +105,8 @@ pub struct DiscussSessionId(
 );
 
 impl Type for DiscussSessionId {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        SpectaUuid::inline(type_map, generics)
-    }
-
-    fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-        SpectaUuid::reference(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        SpectaUuid::definition(types)
     }
 }
 
@@ -182,12 +178,8 @@ pub struct PermissionRequestId(
 );
 
 impl Type for PermissionRequestId {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        String::inline(type_map, generics)
-    }
-
-    fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-        String::reference(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        String::definition(types)
     }
 }
 
@@ -220,12 +212,8 @@ pub struct ElicitationRequestId(
 );
 
 impl Type for ElicitationRequestId {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        String::inline(type_map, generics)
-    }
-
-    fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-        String::reference(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        String::definition(types)
     }
 }
 

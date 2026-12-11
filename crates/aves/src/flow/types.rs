@@ -7,12 +7,10 @@ use std::path::{Component, Path, PathBuf};
 
 use chrono::{DateTime, ParseError, Utc};
 use croner::errors::CronError;
-use rspc::{Error as RspcError, ProcedureError, ResolverError};
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use serde_json::{Error as JsonError, Map, Value, json};
-use specta::datatype::reference::Reference;
-use specta::{DataType, Generics, Type, TypeCollection};
+use specta::{Type, Types, datatype::DataType};
 use thiserror::Error;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -376,11 +374,8 @@ impl FlowTimestamp {
 }
 
 impl Type for FlowTimestamp {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        String::inline(type_map, generics)
-    }
-    fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-        String::reference(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        String::definition(types)
     }
 }
 
@@ -528,12 +523,8 @@ macro_rules! flow_id {
         pub struct $name(pub Uuid);
 
         impl Type for $name {
-            fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-                String::inline(type_map, generics)
-            }
-
-            fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-                String::reference(type_map, generics)
+            fn definition(types: &mut Types) -> DataType {
+                String::definition(types)
             }
         }
 
@@ -845,12 +836,8 @@ impl FlowError {
 }
 
 impl Type for FlowError {
-    fn inline(type_map: &mut TypeCollection, generics: Generics<'_>) -> DataType {
-        FlowFailure::inline(type_map, generics)
-    }
-
-    fn reference(type_map: &mut TypeCollection, generics: &[DataType]) -> Reference {
-        FlowFailure::reference(type_map, generics)
+    fn definition(types: &mut Types) -> DataType {
+        FlowFailure::definition(types)
     }
 }
 
@@ -895,13 +882,18 @@ impl From<TickError> for FlowError {
     }
 }
 
-impl RspcError for FlowError {
-    fn into_procedure_error(self) -> ProcedureError {
-        let failure = FlowFailure {
+impl FlowError {
+    /// Return the client-visible Flow failure without its source object.
+    pub fn into_wire_error(self) -> FlowFailure {
+        FlowFailure {
             code: self.rpc_code().to_owned(),
-            message: self.to_string(),
-        };
-        ProcedureError::Resolver(ResolverError::new(failure, Some(self)))
+            message: match &self {
+                Self::ExecutionDirectory { path, .. } => {
+                    format!("Flow execution directory {} could not be created", path.display())
+                }
+                _ => self.to_string(),
+            },
+        }
     }
 }
 

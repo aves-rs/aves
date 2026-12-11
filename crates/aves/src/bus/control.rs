@@ -34,8 +34,6 @@ aves::domain! {
     transport = SharedInfraError
     target = "bus";
     pub service BusSudoService {
-        OpenRpc => RpcOpened (operation = "openRpc"),
-        CloseRpc => RpcClosed (operation = "closeRpc"),
         OpenMcp => McpOpened (operation = "openMcp"),
         CloseMcp => McpClosed (operation = "closeMcp"),
         SetPeerConnectivity => PeerConnectivitySet (operation = "setPeerConnectivity"),
@@ -64,18 +62,13 @@ pub struct McpRouteMetadata {
 /// Application-provided serving adapters. The bus owns only their lifecycle.
 #[derive(Clone)]
 pub struct TransportBindings {
-    rpc_factory: ListenerFactory,
     mcp_factory: ListenerFactory,
     mcp_routes: Vec<McpRouteMetadata>,
 }
 
 impl TransportBindings {
-    /// Creates generic factories and the fixed MCP route catalog supplied by the application.
+    /// Creates the MCP factory and fixed route catalog supplied by the application.
     pub fn new(
-        rpc_factory: impl Fn(TcpListener, mpsc::Sender<OpaqueRequestEnvelope>, oneshot::Receiver<()>) -> ListenerFuture
-        + Send
-        + Sync
-        + 'static,
         mcp_factory: impl Fn(TcpListener, mpsc::Sender<OpaqueRequestEnvelope>, oneshot::Receiver<()>) -> ListenerFuture
         + Send
         + Sync
@@ -83,7 +76,6 @@ impl TransportBindings {
         mcp_routes: Vec<McpRouteMetadata>,
     ) -> Self {
         Self {
-            rpc_factory: Arc::new(rpc_factory),
             mcp_factory: Arc::new(mcp_factory),
             mcp_routes,
         }
@@ -99,10 +91,6 @@ impl TransportBindings {
 )]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BusControlRequestPayload {
-    #[privileged(reason = "Listener control is internal bus-only infrastructure")]
-    OpenRpc { host: Option<IpAddr>, port: u16 },
-    #[privileged(reason = "Listener control is internal bus-only infrastructure")]
-    CloseRpc { host: IpAddr, port: u16 },
     #[privileged(reason = "Listener control is internal bus-only infrastructure")]
     OpenMcp { host: Option<IpAddr>, port: u16 },
     #[privileged(reason = "Listener control is internal bus-only infrastructure")]
@@ -144,11 +132,6 @@ impl Drop for ListenerEntry {
 #[aves::bus_responses]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BusControlResponse {
-    RpcOpened {
-        host: IpAddr,
-        port: u16,
-    },
-    RpcClosed,
     McpOpened {
         host: IpAddr,
         port: u16,
@@ -295,14 +278,6 @@ async fn run_control_actor(
         _ = async {
             while let Some(request) = requests.recv().await {
                 let result = match request.payload {
-                    BusControlRequestPayload::OpenRpc { host, port } => ListenerManager::open(
-                        &mut manager.rpc, "RPC", host, port, bindings.rpc_factory.clone(), sender.clone(), None,
-                    ).await.map(|(address, _)| BusControlResponse::RpcOpened {
-                        host: address.ip(),
-                        port: address.port(),
-                    }),
-                    BusControlRequestPayload::CloseRpc { host, port } => ListenerManager::close(&mut manager.rpc, "RPC", host, port)
-                        .await.map(|_| BusControlResponse::RpcClosed),
                     BusControlRequestPayload::OpenMcp { host, port } => ListenerManager::open(
                         &mut manager.mcp, "MCP", host, port, bindings.mcp_factory.clone(), sender.clone(), Some(&bindings.mcp_routes),
                     ).await.map(|(address, endpoints)| BusControlResponse::McpOpened {

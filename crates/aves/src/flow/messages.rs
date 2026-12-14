@@ -181,6 +181,17 @@ pub enum FlowRequestPayload {
         pulse: Value,
     },
 
+    /// Fire an event trigger only if its source configuration still matches.
+    #[privileged(reason = "Source-domain checked event admission")]
+    FireCheckedSourceTrigger {
+        #[specta(type = String)]
+        #[schemars(with = "String")]
+        trigger_id: uuid::Uuid,
+        expected_adapter_kind: String,
+        expected_adapter_config: serde_json::Value,
+        pulse: Value,
+    },
+
     /// Aborts an active Flow execution through its public runtime operation.
     #[operation(name = "abort", kind = "mutation", response = AbortedOutput, response_variant = "Aborted")]
     Abort { execution_id: FlowExecutionId },

@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 
+use aves::utils::net::global_address;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use reqwest::{StatusCode, Url};
@@ -338,36 +339,6 @@ async fn fetch(url: &Url, limit: usize, accept: Option<&str>) -> Result<(StatusC
         body.extend_from_slice(&chunk);
     }
     Ok((status, body))
-}
-
-/// Fail closed for special-purpose ranges, including mapped and transition IPv6 addresses.
-fn global_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(ip) => global_v4(ip),
-        IpAddr::V6(ip) => global_v6(ip),
-    }
-}
-
-fn global_v4(ip: Ipv4Addr) -> bool {
-    let [a, b, c, _] = ip.octets();
-    !matches!(a, 0 | 10 | 127 | 224..=255)
-        && !(a == 100 && (64..=127).contains(&b))
-        && !(a == 169 && b == 254)
-        && !(a == 172 && (16..=31).contains(&b))
-        && !(a == 192 && (b == 168 || b == 0 || (b == 88 && c == 99)))
-        && !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-        && !(a == 203 && b == 0 && c == 113)
-}
-
-fn global_v6(ip: Ipv6Addr) -> bool {
-    if let Some(mapped) = ip.to_ipv4_mapped() {
-        return global_v4(mapped);
-    }
-    let segments = ip.segments();
-    (segments[0] & 0xe000) == 0x2000
-        && !(segments[0] == 0x2001 && (segments[1] < 0x0200 || segments[1] == 0x0db8))
-        && segments[0] != 0x2002
-        && !(segments[0] == 0x3fff && segments[1] < 0x1000)
 }
 
 fn import_error(stage: &str, cause: impl std::fmt::Display) -> DiscussError {

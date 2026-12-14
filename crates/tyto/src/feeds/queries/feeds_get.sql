@@ -1,0 +1,1 @@
+SELECT id, url, interval_seconds, enabled, full_text, markdown, raw_retention_kind, raw_retention_days, html_retention_kind, html_retention_days, markdown_retention_kind, markdown_retention_days, generation, initialized, next_poll_at, consecutive_failures, backoff_until, last_outcome, etag, last_modified, last_body_digest, created_at, updated_at FROM feeds WHERE id = ?1;

@@ -1,7 +1,7 @@
 ---
 title: Decide Domain Architecture
 type: architecture
-updated: 2026-11-14
+updated: 2026-12-14
 references:
   - crates/corv/AGENTS.md
   - crates/corv/src/lib.rs
@@ -16,7 +16,8 @@ references:
   - crates/corv/src/decide/plugins/systemone.rs
   - crates/corv/src/decide/plugins/jev.rs
   - crates/corv/src/decide/plugins/ollama.rs
-  - crates/tyto/src/domain.rs
+  - crates/tyto/src/messaging/domain.rs
+  - crates/tyto/src/feeds/domain.rs
   - docs/external/typesafe-jev/decision-api.md
   - docs/external/ollama/systemone-decision-api.md
 ---

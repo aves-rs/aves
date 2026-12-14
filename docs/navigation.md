@@ -1,7 +1,7 @@
 ---
 title: Aves Engineering Navigation
 type: reference
-updated: 2026-11-21
+updated: 2026-12-14
 references:
   - AGENTS.md
   - crates/aves/AGENTS.md
@@ -9,6 +9,8 @@ references:
   - crates/corv/AGENTS.md
   - crates/kea/AGENTS.md
   - crates/tyto/AGENTS.md
+  - docs/architecture/tyto/feeds.md
+  - docs/guides/using-feeds.md
 ---
 
 # Aves Engineering Navigation
@@ -43,6 +45,7 @@ Start with the nearest `AGENTS.md`; use this index to load only the relevant sup
 | [Tyto Connection](architecture/tyto/connection.md) | Provider connections and inflows |
 | [Tyto Subscriptions](architecture/tyto/subscriptions.md) | Inbound triggers and reconciliation |
 | [Tyto Send](architecture/tyto/send.md) | Outbound provider delivery |
+| [Tyto Feeds](architecture/tyto/feeds.md) | RSS/Atom polling, fetch policy, identity, enrichment, retention and Flow dispatch |
 
 ## Concepts
 
@@ -78,6 +81,7 @@ Start with the nearest `AGENTS.md`; use this index to load only the relevant sup
 | [Using the Decide Domain](guides/using-the-decide-domain.md) | Installing Decide, supplying credentials, asking questions, Decide nodes |
 | [Using Shell Nodes](guides/using-shell-nodes.md) | Running host shell commands from a Flow node |
 | [Stale Named References](guides/stale-named-references.md) | Diagnosing missing Tyto connections |
+| [Using Feeds](guides/using-feeds.md) | Registering feeds, reading items, Feeds Flow triggers and troubleshooting |
 
 ## External Documentation Cache
 

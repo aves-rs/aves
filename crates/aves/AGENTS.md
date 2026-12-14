@@ -11,11 +11,12 @@ Aves owns the application-neutral runtime supervisor, generic bus, Auth, Config,
 
 ## Shared utilities
 
-Import helpers from concrete `aves::utils` modules; there are no root utility re-exports. `utils::transport` owns generic RPC serving, while Corv owns MCP serving. `utils::database` owns generic connection and maintenance mechanisms, not an application's schemas or policies. Generic time lives in `utils::time`; `SharedInfraError` is public for cross-package conversion, never a wire type.
+Import helpers from concrete `aves::utils` modules; there are no root utility re-exports. `utils::net::global_address` is the shared public-destination classifier for outbound fetches (Corv `asset_sources` and Tyto Feeds). It fails closed on special-purpose ranges and rejects every IPv4-mapped IPv6 address, even when the embedded IPv4 is public. Do not fork it per crate. `utils::transport` owns generic RPC serving, while Corv owns MCP serving. `utils::database` owns generic connection and maintenance mechanisms, not an application's schemas or policies. Generic time lives in `utils::time`; `SharedInfraError` is public for cross-package conversion, never a wire type.
 
 ## Config, Flow, and Tasks
 
 - Config (`src/config/`) registers typed sections before sealing. Public `getConfigSection` and `saveConfigSection` operate on one section; saves validate merged values and broadcast `ConfigChanged`.
+- Source trigger configurations (`src/flow/triggers.rs`): `TriggerRegistry::register_configuration::<T>` requires `T: PartialEq`. Checked fires compare the stored and expected configurations as `T` through `configurations_match`, never as raw JSON, and fail closed.
 - Flow (`src/flow/`) owns the open `NodeKind` + opaque `configuration` envelope. Owners push `NodeKindRegistration` into the shared `NodeRegistrationSupply` before Flow drains it at boot. Tasks registers ScriptNode and ShellNode; Corv registers AgentNode. New kinds require no Flow-core dispatch changes.
 - Unregistered kinds load as definitions, but START/ENABLE reject them. Interrupted executions with missing kinds become persisted FAILED at recovery without preventing boot.
 - Each execution has one writable directory under `{data_root}/executions/{execution_id}`. Disk is the live projection; Iroh blobs, per-execution docs, and immutable checkpoint collections are durable. Restore uses `materialize_clean`, never a crash-surviving directory.

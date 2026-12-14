@@ -37,7 +37,7 @@ pub use ast::{
 pub use blackboard::{BoundInputs, BoundOutputs};
 pub use cron::{CronExpression, CronTriggerConfig, FlowTriggerRecord};
 pub use database::{ExecutionDocumentLink, FlowStore};
-pub use domain::{FlowControlService, FlowDomain, FlowTriggerSourceService};
+pub use domain::{FlowCheckedTriggerSourceService, FlowControlService, FlowDomain, FlowTriggerSourceService};
 pub use graph::{FlowGraph, FlowGraphAst, GraphNode};
 pub use hook::{
     FlowAppCheckpointCommittedContext, FlowAppCheckpointContext, FlowAppCheckpointFuture, FlowAppCheckpointResult,
@@ -47,14 +47,14 @@ pub use hook::{
 };
 pub use messages::{
     AbortInput, CreateFlowInput, CreateFlowTriggerInput, DeleteFlowInput, DeleteFlowTriggerInput,
-    ErasedLifecycleMessage, FireSourceTriggerInput, FlowBroadcast, FlowTriggerDeletedOutput, FlowTriggersListedOutput,
-    FlowsListedOutput, GetExecutionDetailInput, GetFlowInput, LifecycleCorrelation, LifecycleError, LifecycleStart,
-    LifecycleSuccess, LifecycleTick, ListActiveExecutionsInput, ListFlowTriggersInput, ListFlowsInput,
-    ListSourceTriggersInput, ListTerminalExecutionsInput, SetEnabledInput, SourceTriggersListedOutput, StartInput,
-    StartedOutput, UpdateFlowInput, UpdateFlowTriggerInput, dispatch_abort, dispatch_create_flow,
-    dispatch_create_flow_trigger, dispatch_delete_flow, dispatch_delete_flow_trigger, dispatch_get_execution_detail,
-    dispatch_get_flow, dispatch_list_active_executions, dispatch_list_flow_triggers, dispatch_list_flows,
-    dispatch_list_terminal_executions, dispatch_set_enabled, dispatch_start, dispatch_update_flow,
+    ErasedLifecycleMessage, FireCheckedSourceTriggerInput, FireSourceTriggerInput, FlowBroadcast,
+    FlowTriggerDeletedOutput, FlowTriggersListedOutput, FlowsListedOutput, GetExecutionDetailInput, GetFlowInput,
+    LifecycleCorrelation, LifecycleError, LifecycleStart, LifecycleSuccess, LifecycleTick, ListActiveExecutionsInput,
+    ListFlowTriggersInput, ListFlowsInput, ListSourceTriggersInput, ListTerminalExecutionsInput, SetEnabledInput,
+    SourceTriggersListedOutput, StartInput, StartedOutput, UpdateFlowInput, UpdateFlowTriggerInput, dispatch_abort,
+    dispatch_create_flow, dispatch_create_flow_trigger, dispatch_delete_flow, dispatch_delete_flow_trigger,
+    dispatch_get_execution_detail, dispatch_get_flow, dispatch_list_active_executions, dispatch_list_flow_triggers,
+    dispatch_list_flows, dispatch_list_terminal_executions, dispatch_set_enabled, dispatch_start, dispatch_update_flow,
     dispatch_update_flow_trigger, flow_operation_descriptors_with_root_error, flow_specta_operations,
 };
 pub use mobility::{

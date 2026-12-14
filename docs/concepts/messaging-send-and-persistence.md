@@ -1,21 +1,23 @@
 ---
 title: Messaging Send and Persistence
 type: concept
-updated: 2026-10-23
+updated: 2026-12-14
 references:
   - crates/tyto/AGENTS.md
-  - crates/tyto/src/messages.rs
-  - crates/tyto/src/types.rs
-  - crates/tyto/src/actor.rs
-  - crates/tyto/src/delivery.rs
-  - crates/tyto/src/database.rs
-  - crates/tyto/src/registrations.rs
-  - crates/tyto/src/queries/prune_expired.sql
+  - crates/tyto/src/messaging/messages.rs
+  - crates/tyto/src/messaging/types.rs
+  - crates/tyto/src/messaging/actor.rs
+  - crates/tyto/src/messaging/delivery.rs
+  - crates/tyto/src/messaging/database.rs
+  - crates/tyto/src/messaging/registrations.rs
+  - crates/tyto/src/messaging/queries/prune_expired.sql
   - crates/kea/src/messages.rs
   - crates/kea/src/types.rs
 ---
 
 # Messaging Send and Persistence
+
+> Module paths below are relative to `crates/tyto/src/messaging/` unless shown in full.
 
 Tyto sends outbound Email, Slack, and Telegram messages through a persisted
 `messaging_connections` row, and retains accepted inbound / outbound history in

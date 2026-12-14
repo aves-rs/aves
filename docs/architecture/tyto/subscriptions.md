@@ -1,24 +1,26 @@
 ---
 title: Tyto Subscription Architecture
 type: architecture
-updated: 2026-10-23
+updated: 2026-12-14
 references:
   - crates/tyto/AGENTS.md
-  - crates/tyto/src/domain.rs
-  - crates/tyto/src/actor.rs
-  - crates/tyto/src/reconciliation.rs
-  - crates/tyto/src/types.rs
-  - crates/tyto/src/messages.rs
-  - crates/tyto/src/database.rs
-  - crates/tyto/src/channels/mod.rs
-  - crates/tyto/src/channels/email/filter.rs
-  - crates/tyto/src/channels/slack/filter.rs
-  - crates/tyto/src/channels/telegram/filter.rs
+  - crates/tyto/src/messaging/domain.rs
+  - crates/tyto/src/messaging/actor.rs
+  - crates/tyto/src/messaging/reconciliation.rs
+  - crates/tyto/src/messaging/types.rs
+  - crates/tyto/src/messaging/messages.rs
+  - crates/tyto/src/messaging/database.rs
+  - crates/tyto/src/messaging/channels/mod.rs
+  - crates/tyto/src/messaging/channels/email/filter.rs
+  - crates/tyto/src/messaging/channels/slack/filter.rs
+  - crates/tyto/src/messaging/channels/telegram/filter.rs
   - crates/aves/src/flow/triggers.rs
   - crates/aves/src/flow/catalog.rs
 ---
 
 # Tyto Subscription Architecture
+
+> Module paths below are relative to `crates/tyto/src/messaging/` unless shown in full.
 
 Tyto owns inbound listeners and reconciles them against Aves Flow's
 persisted trigger table. Trigger config lives in Flow; Tyto validates it
@@ -29,12 +31,10 @@ without Flow importing Tyto.
 - **Aves Flow** owns `flow_triggers` persistence and the
   `FlowTriggerSourceService::ListSourceTriggers` / `FireSourceTriggerInput`
   surface.
-- **Tyto** owns `SubscriptionTriggerConfig` (adapter kind `"subscription"`),
+- **Tyto** owns `SubscriptionTriggerConfig` (registered adapter kind `messaging`, constant `SUBSCRIPTION_TRIGGER_ADAPTER_KIND`),
    the `messaging_trigger_registry()` validator in `domain.rs`, and the
     reconcile loop in `reconciliation.rs` (a private sibling module of `actor.rs`).
-- There is no Tyto-consumable live trigger-change seam — Tyto re-lists
-  at startup, credential seams, and connection mutations only (accepted
-   limitation; no polling or application-side trigger-inspection loop).
+- Messaging does not subscribe to Flow's `TriggersChanged` broadcast. It re-lists triggers at startup, credential seams, and connection mutations only, and it does not poll (accepted limitation). Feeds subscribes to that broadcast in its own domain; this limitation is Messaging-specific.
 
 ## Trigger config shape
 
@@ -66,6 +66,8 @@ without Flow importing Tyto.
 It calls `flows.list_source_triggers(ListSourceTriggersInput { adapter_kind: "subscription" })`
 and walks the returned records. `ReloadSettings` is retired.
 
+> **Open discrepancy (pre-existing, not introduced by the Feeds reorganization):** the inventory call above and the connection-delete walk in `connections.rs` filter on the literal `"subscription"`, while the registered adapter kind is `messaging`. Do not assume triggers created with the registered kind are inventoried or cleaned up until the two values are reconciled.
+
 ## Data flow
 
 1. Each returned `FlowTriggerRecord.adapter_config` is deserialized into
@@ -89,7 +91,7 @@ and walks the returned records. `ReloadSettings` is retired.
    `spawn_knowledge_handoff`; it never gates Flow triggering and never
    writes files or DB directly.
 - Deleting a connection cascades best-effort: the actor walks Flow and
-   removes every subscription trigger whose `adapter_config.connection_id`
+   removes every trigger whose `adapter_kind` is the literal `"subscription"` and whose `adapter_config.connection_id` (triggers of the registered `messaging` kind are not matched; see the open discrepancy above)
    matches; list/delete failures warn and continue, then
    `mark_deleted_for_connection` finalizes pending `permission_requests`,
    `delete_connection` removes the row, and reconcile tears the listener

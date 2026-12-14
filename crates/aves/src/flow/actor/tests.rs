@@ -2277,6 +2277,344 @@ fn saw_triggers_changed(broadcasts: &mut mpsc::Receiver<super::super::messages::
     seen
 }
 
+// These source-trigger tests never construct a native peer endpoint.
+struct NoPeerTransport;
+
+impl MachinePeerService for NoPeerTransport {
+    fn transport(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = (iroh::Endpoint, Option<iroh_gossip::net::Gossip>)> + Send + '_>,
+    > {
+        panic!("peer transport is not used by source-trigger tests")
+    }
+
+    fn subscribe_native_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        panic!("peer notifications are not used by source-trigger tests")
+    }
+}
+
+async fn source_trigger_actor(path: &std::path::Path) -> (Actor, mpsc::Receiver<FlowBroadcast>, FlowTriggerRecord) {
+    let options = FlowBootOptions::open(path.to_path_buf(), Arc::new(recording_workspace_hook))
+        .await
+        .unwrap();
+    let (_, receiver) = mpsc::channel(16);
+    let (broadcast_tx, broadcasts) = mpsc::channel(64);
+    let tasks = Arc::new(TestTasks {
+        starts: AtomicUsize::new(0),
+        fail_tick: false,
+        last_source: Mutex::new(None),
+    });
+    let mut nodes = FlowNodeRegistry::new();
+    for registration in options.node_registrations {
+        nodes.register(registration).unwrap();
+    }
+    nodes.register(script_registration(tasks)).unwrap();
+    let mut triggers = TriggerRegistry::new();
+    triggers
+        .register_configuration::<Value, _>("feeds", |_| Ok(()))
+        .unwrap();
+    let hook = Arc::new(RecordingWorkspaceHook::default());
+    *hook.fallback_root.lock().unwrap() = options.data_root.clone();
+    let mut actor = Actor::new(
+        receiver,
+        ActorDependencies {
+            trigger_registry: triggers,
+            broadcast_tx,
+            auth_service: ServiceReader::from_published_test_service(Arc::new(TestAuth)),
+            mcp_bus_service: None,
+            database_path: options.data_root.with_extension("db"),
+            database: options.database,
+            node_registry: Arc::new(nodes),
+            bus_context: BusRpcContext::unavailable(),
+            workspace_hook: hook,
+            sync_services: ServiceReader::from_published_test_service(Arc::new(NoPeerTransport)),
+            mobility_service: None,
+            retention_completed_runs: 10,
+        },
+    )
+    .await
+    .unwrap();
+    actor.running = true;
+    let flow_id = FlowId(Uuid::new_v4());
+    actor.create_flow(definition(flow_id, 1)).await.unwrap();
+    actor.set_flow_enabled(flow_id, true).await.unwrap();
+    let trigger = FlowTriggerRecord {
+        trigger_id: Uuid::new_v4(),
+        flow_id,
+        revision: 1,
+        adapter_kind: "feeds".to_owned(),
+        adapter_config: json!({"feed_id": "A"}),
+        state: json!({}),
+        enabled: true,
+        next_fire_at: None,
+        last_fired_at: None,
+    };
+    actor.create_trigger(trigger.clone()).await.unwrap();
+    (actor, broadcasts, trigger)
+}
+
+async fn source_request(actor: &mut Actor, payload: FlowRequestPayload) -> Result<FlowResponse, FlowError> {
+    let (reply_to, reply) = oneshot::channel();
+    actor
+        .handle_message(FlowRequest { payload, reply_to })
+        .await;
+    reply.await.unwrap()
+}
+
+fn checked_source(trigger_id: Uuid, kind: &str, config: Value) -> FlowRequestPayload {
+    FlowRequestPayload::FireCheckedSourceTrigger {
+        trigger_id,
+        expected_adapter_kind: kind.to_owned(),
+        expected_adapter_config: config,
+        pulse: json!({"item": 1}),
+    }
+}
+
+fn assert_event_started(actor: &Actor, response: FlowResponse) {
+    let FlowResponse::Started { execution_id } = response else {
+        panic!("expected a started execution")
+    };
+    assert_eq!(
+        actor
+            .execution
+            .get(&execution_id)
+            .unwrap()
+            .active
+            .invocation_kind(),
+        FlowInvocationKind::Event
+    );
+}
+
+#[derive(Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct UuidSourceConfiguration {
+    feed_id: crate::utils::uuid::SpectaUuid,
+}
+
+#[tokio::test]
+async fn checked_source_compares_registered_uuid_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _broadcasts, mut trigger) = source_trigger_actor(dir.path()).await;
+    actor
+        .trigger_registry
+        .register_configuration::<UuidSourceConfiguration, _>("uuid-feed", |_| Ok(()))
+        .unwrap();
+    trigger.adapter_kind = "uuid-feed".to_owned();
+    trigger.adapter_config = json!({"feed_id": "ABCDEF12-1234-4234-8234-123456789ABC"});
+    source_request(
+        &mut actor,
+        FlowRequestPayload::UpdateFlowTrigger {
+            trigger: trigger.clone(),
+        },
+    )
+    .await
+    .unwrap();
+
+    for (kind, config) in [
+        ("uuid-feed", json!({"feed_id": "abcdef12-1234-4234-8234-123456789abd"})),
+        ("other", json!({"feed_id": "abcdef12-1234-4234-8234-123456789abc"})),
+        ("uuid-feed", json!({"feed_id": "not-a-uuid"})),
+    ] {
+        assert!(matches!(
+            source_request(&mut actor, checked_source(trigger.trigger_id, kind, config)).await,
+            Err(FlowError::TriggerNotFound)
+        ));
+    }
+    assert!(actor.execution.is_empty());
+    let result = source_request(
+        &mut actor,
+        checked_source(
+            trigger.trigger_id,
+            "uuid-feed",
+            json!({"feed_id": "abcdef12-1234-4234-8234-123456789abc"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_event_started(&actor, result);
+}
+
+#[tokio::test]
+async fn checked_source_matching_config_starts_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _broadcasts, trigger) = source_trigger_actor(dir.path()).await;
+    let result = source_request(
+        &mut actor,
+        checked_source(trigger.trigger_id, "feeds", trigger.adapter_config),
+    )
+    .await
+    .unwrap();
+    assert_event_started(&actor, result);
+    assert_eq!(actor.execution.len(), 1);
+}
+
+#[tokio::test]
+async fn checked_source_rejects_old_config_after_update_and_accepts_new_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _broadcasts, mut trigger) = source_trigger_actor(dir.path()).await;
+    let old = trigger.adapter_config.clone();
+    trigger.adapter_config = json!({"feed_id": "B"});
+    source_request(
+        &mut actor,
+        FlowRequestPayload::UpdateFlowTrigger {
+            trigger: trigger.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        source_request(&mut actor, checked_source(trigger.trigger_id, "feeds", old)).await,
+        Err(FlowError::TriggerNotFound)
+    ));
+    assert!(actor.execution.is_empty());
+    let result = source_request(
+        &mut actor,
+        checked_source(trigger.trigger_id, "feeds", trigger.adapter_config),
+    )
+    .await
+    .unwrap();
+    assert_event_started(&actor, result);
+}
+
+#[tokio::test]
+async fn checked_source_rejects_kind_mismatch_disabled_deleted_and_cron() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _broadcasts, mut trigger) = source_trigger_actor(dir.path()).await;
+    assert!(matches!(
+        source_request(
+            &mut actor,
+            checked_source(trigger.trigger_id, "other", trigger.adapter_config.clone())
+        )
+        .await,
+        Err(FlowError::TriggerNotFound)
+    ));
+    trigger.enabled = false;
+    source_request(
+        &mut actor,
+        FlowRequestPayload::UpdateFlowTrigger {
+            trigger: trigger.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        source_request(
+            &mut actor,
+            checked_source(trigger.trigger_id, "feeds", trigger.adapter_config.clone())
+        )
+        .await,
+        Err(FlowError::TriggerNotFound)
+    ));
+    source_request(
+        &mut actor,
+        FlowRequestPayload::DeleteFlowTrigger {
+            trigger_id: trigger.trigger_id,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        source_request(
+            &mut actor,
+            checked_source(trigger.trigger_id, "feeds", trigger.adapter_config.clone())
+        )
+        .await,
+        Err(FlowError::TriggerNotFound)
+    ));
+    let cron = due_trigger(trigger.flow_id, 1);
+    actor.create_trigger(cron.clone()).await.unwrap();
+    assert!(matches!(
+        source_request(&mut actor, checked_source(cron.trigger_id, "cron", cron.adapter_config)).await,
+        Err(FlowError::TriggerNotFound)
+    ));
+    assert!(actor.execution.is_empty());
+}
+
+#[tokio::test]
+async fn unchecked_source_fire_still_starts_after_config_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _broadcasts, mut trigger) = source_trigger_actor(dir.path()).await;
+    trigger.adapter_config = json!({"feed_id": "B"});
+    source_request(
+        &mut actor,
+        FlowRequestPayload::UpdateFlowTrigger {
+            trigger: trigger.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let result = source_request(
+        &mut actor,
+        FlowRequestPayload::FireSourceTrigger {
+            trigger_id: trigger.trigger_id,
+            pulse: json!({"feed_id": "A"}),
+        },
+    )
+    .await
+    .unwrap();
+    assert_event_started(&actor, result);
+}
+
+#[tokio::test]
+async fn checked_source_sequential_updates_are_observed_each_actor_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _broadcasts, mut trigger) = source_trigger_actor(dir.path()).await;
+    for (current, stale) in [("B", "A"), ("C", "B"), ("A", "C")] {
+        trigger.adapter_config = json!({"feed_id": current});
+        source_request(
+            &mut actor,
+            FlowRequestPayload::UpdateFlowTrigger {
+                trigger: trigger.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let count = actor.execution.len();
+        assert!(matches!(
+            source_request(
+                &mut actor,
+                checked_source(trigger.trigger_id, "feeds", json!({"feed_id": stale}))
+            )
+            .await,
+            Err(FlowError::TriggerNotFound)
+        ));
+        assert_eq!(actor.execution.len(), count);
+        let result = source_request(
+            &mut actor,
+            checked_source(trigger.trigger_id, "feeds", trigger.adapter_config.clone()),
+        )
+        .await
+        .unwrap();
+        assert_event_started(&actor, result);
+        assert_eq!(actor.execution.len(), count + 1);
+    }
+}
+
+#[tokio::test]
+async fn checked_source_fire_does_not_broadcast_trigger_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, mut broadcasts, trigger) = source_trigger_actor(dir.path()).await;
+    while broadcasts.try_recv().is_ok() {}
+    let result = source_request(
+        &mut actor,
+        checked_source(trigger.trigger_id, "feeds", trigger.adapter_config.clone()),
+    )
+    .await
+    .unwrap();
+    assert_event_started(&actor, result);
+    assert!(!saw_triggers_changed(&mut broadcasts));
+    assert!(matches!(
+        source_request(
+            &mut actor,
+            checked_source(trigger.trigger_id, "feeds", json!({"feed_id": "wrong"}))
+        )
+        .await,
+        Err(FlowError::TriggerNotFound)
+    ));
+    assert!(!saw_triggers_changed(&mut broadcasts));
+}
+
 #[tokio::test]
 async fn due_cron_notifies_triggers_changed_when_active_start_is_skipped() {
     let directory = tempfile::tempdir().unwrap();

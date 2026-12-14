@@ -1,13 +1,13 @@
 ---
 title: Stale Named References
 type: error
-updated: 2026-10-14
+updated: 2026-12-14
 references:
-  - crates/tyto/src/actor.rs
-  - crates/tyto/src/connections.rs
-  - crates/tyto/src/reconciliation.rs
-  - crates/tyto/src/database.rs
-  - crates/tyto/src/types.rs
+  - crates/tyto/src/messaging/actor.rs
+  - crates/tyto/src/messaging/connections.rs
+  - crates/tyto/src/messaging/reconciliation.rs
+  - crates/tyto/src/messaging/database.rs
+  - crates/tyto/src/messaging/types.rs
 ---
 
 # Stale Named References

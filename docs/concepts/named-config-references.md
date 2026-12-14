@@ -1,12 +1,12 @@
 ---
 title: Named Config References
 type: concept
-updated: 2026-10-14
+updated: 2026-12-14
 references:
-  - crates/tyto/src/types.rs
-  - crates/tyto/src/database.rs
-  - crates/tyto/src/actor.rs
-  - crates/tyto/src/connections.rs
+  - crates/tyto/src/messaging/types.rs
+  - crates/tyto/src/messaging/database.rs
+  - crates/tyto/src/messaging/actor.rs
+  - crates/tyto/src/messaging/connections.rs
 ---
 
 # Named Config References

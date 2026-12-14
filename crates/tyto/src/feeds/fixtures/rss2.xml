@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<rss version="2.0"><channel><title>RSS</title><link>https://example.org/</link><description>Example</description>
+ <item><guid>urn:uuid:00000000-0000-0000-0000-000000000000</guid><title>RSS one</title><link>../one</link><pubDate>Sat, 03 Feb 2024 04:05:06 GMT</pubDate></item>
+ <item><guid>urn:example:a&amp;b</guid><title>RSS two</title><link>/two</link></item>
+ <item><guid>5d78407428872d6090eeca4c90a5e228</guid><title>RSS opaque</title><link>/opaque</link></item>
+ <item><guid></guid><title>RSS empty</title><link>/empty</link></item>
+ <item><title>RSS absent</title><link>/absent</link></item>
+ <item><guid></guid><title>RSS empty linkless</title></item>
+ <item><title>RSS linkless</title></item>
+</channel></rss>

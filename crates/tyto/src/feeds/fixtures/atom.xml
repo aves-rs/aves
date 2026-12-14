@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom</title><id>urn:example:feed</id><updated>2024-02-03T04:05:06Z</updated>
+ <entry><id>urn:uuid:00000000-0000-0000-0000-000000000000</id><title>Atom one</title><link href="../one"/><published>2024-02-03T04:05:06Z</published></entry>
+ <entry><id>urn:example:a&amp;b</id><title>Atom two</title><link href="/two"/></entry>
+ <entry><id>5d78407428872d6090eeca4c90a5e228</id><title>Atom opaque</title><link href="/opaque"/></entry>
+ <entry><id></id><title>Atom empty</title><link href="/empty"/></entry>
+ <entry><title>Atom absent</title><link href="/absent"/></entry>
+ <entry><id></id><title>Atom empty linkless</title></entry>
+ <entry><title>Atom linkless</title></entry>
+</feed>

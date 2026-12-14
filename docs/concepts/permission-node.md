@@ -1,16 +1,16 @@
 ---
 title: PermissionNode
 type: concept
-updated: 2026-10-14
+updated: 2026-12-14
 references:
-  - crates/tyto/src/registrations.rs
-  - crates/tyto/src/actor.rs
-  - crates/tyto/src/permission_node.rs
-  - crates/tyto/src/permission_callbacks.rs
-  - crates/tyto/src/database.rs
+  - crates/tyto/src/messaging/registrations.rs
+  - crates/tyto/src/messaging/actor.rs
+  - crates/tyto/src/messaging/permission_node.rs
+  - crates/tyto/src/messaging/permission_callbacks.rs
+  - crates/tyto/src/messaging/database.rs
   - crates/tyto/migrations/0001_messaging_store.sql
-  - crates/tyto/src/channels/mod.rs
-  - crates/tyto/src/types.rs
+  - crates/tyto/src/messaging/channels/mod.rs
+  - crates/tyto/src/messaging/types.rs
 ---
 
 # PermissionNode

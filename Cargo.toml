@@ -55,11 +55,14 @@ cbc = { version = "=0.2.1" }
 chacha20poly1305 = { version = "=0.11.0" }
 chrono = { version = "=0.4.46", features = ["serde"] }
 croner = { version = "=5.0.2" }
+dom_smoothie = { version = "=0.20.0" }
 ed25519-dalek = { version = "=3.0.0" }
+feed-rs = { version = "=3.1.0" }
 futures-util = { version = "=0.3.34" }
 gethostname = { version = "=1.1.0" }
 getrandom = { version = "=0.4.4" }
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
+htmd = { version = "=0.7.0" }
 iroh = { version = "=1.7.0" }
 iroh-blobs = { version = "=0.103.1", default-features = false, features = ["fs-store"] } # required by iroh-docs
 iroh-docs = { version = "=0.101.0", default-features = false, features = ["fs-store"] }
@@ -85,6 +88,7 @@ oxc = { version = "=0.162.0", features = [
 ] }
 pkcs8 = { version = "=0.11.0", features = ["alloc"] }
 proc-macro2 = { version = "=1.0.107" }
+quick-xml = { version = "=0.41.0" }
 quota-core = { git = "https://github.com/cortexkit/insula", tag = "v0.6.0" }
 quote = { version = "=1.0.47" }
 ractor = { version = "=0.15.10", features = ["async-trait"] } # exact version required by malachite

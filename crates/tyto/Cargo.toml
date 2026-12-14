@@ -28,6 +28,7 @@ aves = { path = "../aves", version = "=0.43.0", features = ["test-support"] }
 
 # external
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [dependencies]
 # internal
@@ -38,12 +39,18 @@ aves-kea = { path = "../kea", version = "=0.43.0" }  # needed for "save to" func
 async-imap = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
+dom_smoothie = { workspace = true }
+feed-rs = { workspace = true }
+htmd = { workspace = true }
 lettre = { workspace = true }
 mail-parser = { workspace = true }
+quick-xml = { workspace = true, features = ["encoding"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 rustls = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 slack-morphism = { workspace = true }
 specta = { workspace = true }
 teloxide-core = { workspace = true }

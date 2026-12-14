@@ -8,7 +8,8 @@ use crate::utils::buffers::DEFAULT_BUFFER_SIZE;
 
 use super::actor::{Actor, ActorDependencies, run_actor};
 use super::domain::{
-    FlowControlServiceImpl, FlowDomain, FlowGeneratedHandler, FlowKernelServices, FlowTriggerSourceServiceImpl,
+    FlowCheckedTriggerSourceServiceImpl, FlowControlServiceImpl, FlowDomain, FlowGeneratedHandler, FlowKernelServices,
+    FlowTriggerSourceServiceImpl,
 };
 use super::hook::FlowWorkspaceHookBoot;
 use super::messages::{FlowBroadcast, FlowRequest, FlowRequestPayload};
@@ -42,6 +43,8 @@ where
     let (actor_broadcast_tx, actor_broadcast_rx) = mpsc::channel::<FlowBroadcast>(DEFAULT_BUFFER_SIZE);
     let (service_impl, service_rx) = FlowControlServiceImpl::channel(DEFAULT_BUFFER_SIZE);
     let (trigger_source_impl, trigger_source_rx) = FlowTriggerSourceServiceImpl::channel(DEFAULT_BUFFER_SIZE);
+    let (checked_trigger_source_impl, checked_trigger_source_rx) =
+        FlowCheckedTriggerSourceServiceImpl::channel(DEFAULT_BUFFER_SIZE);
 
     let mut registry = FlowNodeRegistry::new();
     for registration in options
@@ -105,6 +108,13 @@ where
             .is_ok(),
         "Flow trigger source service must publish once"
     );
+    assert!(
+        services
+            .checked_trigger_source_service
+            .publish(checked_trigger_source_impl)
+            .is_ok(),
+        "Flow checked trigger source service must publish once"
+    );
 
     FlowGeneratedHandler::new(
         channels.requests_rx,
@@ -113,6 +123,7 @@ where
         actor_broadcast_rx,
         service_rx,
         trigger_source_rx,
+        checked_trigger_source_rx,
     )
 }
 

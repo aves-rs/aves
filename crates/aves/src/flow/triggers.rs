@@ -79,10 +79,17 @@ impl TriggerAdapterRegistration {
 #[derive(Clone, Default)]
 pub struct TriggerRegistry {
     adapters: HashMap<String, Arc<dyn TriggerAdapter>>,
-    configurations: HashMap<String, ConfigurationValidator>,
+    configurations: HashMap<String, ConfigurationRegistration>,
 }
 
 type ConfigurationValidator = Arc<dyn Fn(&serde_json::Value) -> Result<(), TriggerRegistrationError> + Send + Sync>;
+type ConfigurationComparator = Arc<dyn Fn(&Value, &Value) -> bool + Send + Sync>;
+
+#[derive(Clone)]
+struct ConfigurationRegistration {
+    validate: ConfigurationValidator,
+    matches: ConfigurationComparator,
+}
 
 impl TriggerRegistry {
     /// Creates an empty registry for source-domain adapters.
@@ -97,7 +104,7 @@ impl TriggerRegistry {
         validate: F,
     ) -> Result<(), TriggerRegistrationError>
     where
-        T: DeserializeOwned + Send + Sync + 'static,
+        T: DeserializeOwned + PartialEq + Send + Sync + 'static,
         F: Fn(&T) -> Result<(), TriggerRegistrationError> + Send + Sync + 'static,
     {
         let kind = kind.into();
@@ -106,10 +113,21 @@ impl TriggerRegistry {
         }
         self.configurations.insert(
             kind,
-            Arc::new(move |configuration| {
-                let configuration: T = serde_json::from_value(configuration.clone())?;
-                validate(&configuration)
-            }),
+            ConfigurationRegistration {
+                validate: Arc::new(move |configuration| {
+                    let configuration: T = serde_json::from_value(configuration.clone())?;
+                    validate(&configuration)
+                }),
+                matches: Arc::new(|stored, expected| {
+                    match (
+                        serde_json::from_value::<T>(stored.clone()),
+                        serde_json::from_value::<T>(expected.clone()),
+                    ) {
+                        (Ok(stored), Ok(expected)) => stored == expected,
+                        _ => false,
+                    }
+                }),
+            },
         );
         Ok(())
     }
@@ -120,9 +138,18 @@ impl TriggerRegistry {
             let _: CronTriggerConfig = serde_json::from_value(trigger.adapter_config.clone())?;
             return Ok(());
         }
-        self.configurations
+        (self
+            .configurations
             .get(&trigger.adapter_kind)
-            .ok_or(TriggerRegistrationError::UnknownAdapter)?(&trigger.adapter_config)
+            .ok_or(TriggerRegistrationError::UnknownAdapter)?
+            .validate)(&trigger.adapter_config)
+    }
+
+    /// Compare configurations as the registered source-owned type, failing closed on invalid input.
+    pub fn configurations_match(&self, kind: &str, stored: &Value, expected: &Value) -> bool {
+        self.configurations
+            .get(kind)
+            .is_some_and(|registration| (registration.matches)(stored, expected))
     }
 
     pub fn register(&mut self, registration: TriggerAdapterRegistration) -> Result<(), TriggerRegistrationError> {
@@ -152,7 +179,7 @@ impl TriggerRegistry {
 mod test {
     use super::*;
 
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, PartialEq)]
     #[serde(deny_unknown_fields)]
     struct SourceConfiguration {
         target: String,
@@ -206,5 +233,20 @@ mod test {
             registry.register_configuration::<SourceConfiguration, _>("example", |_| Ok(())),
             Err(TriggerRegistrationError::DuplicateAdapter)
         ));
+    }
+
+    #[test]
+    fn comparison_rejects_unknown_kinds_and_invalid_configurations() {
+        let mut registry = TriggerRegistry::new();
+        registry
+            .register_configuration::<SourceConfiguration, _>("example", |_| Ok(()))
+            .unwrap();
+        let valid = serde_json::json!({"target": "inbox"});
+        let invalid = serde_json::json!({"target": 42});
+        assert!(registry.configurations_match("example", &valid, &valid));
+        assert!(!registry.configurations_match("example", &invalid, &valid));
+        assert!(!registry.configurations_match("example", &valid, &invalid));
+        assert!(!registry.configurations_match("unknown", &valid, &valid));
+        assert!(!registry.configurations_match("cron", &valid, &valid));
     }
 }

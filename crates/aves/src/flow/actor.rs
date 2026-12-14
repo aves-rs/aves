@@ -349,34 +349,6 @@ impl Actor {
                     _ => Err(FlowError::TriggerNotFound),
                 }
             }
-            FlowRequestPayload::FireCheckedSourceTrigger {
-                trigger_id,
-                expected_adapter_kind,
-                expected_adapter_config,
-                pulse,
-            } => match self.triggers.get(&trigger_id).cloned() {
-                Some(trigger)
-                    if trigger.enabled
-                        && trigger.adapter_kind != "cron"
-                        && trigger.adapter_kind == expected_adapter_kind
-                        && self.trigger_registry.configurations_match(
-                            &trigger.adapter_kind,
-                            &trigger.adapter_config,
-                            &expected_adapter_config,
-                        ) =>
-                {
-                    self.begin_start(
-                        trigger.flow_id,
-                        Some(trigger.revision),
-                        pulse,
-                        true,
-                        FlowInvocationKind::Event,
-                    )
-                    .await
-                    .map(|execution_id| FlowResponse::Started { execution_id })
-                }
-                _ => Err(FlowError::TriggerNotFound),
-            },
             FlowRequestPayload::StartRuntime => self.start_runtime().await,
             FlowRequestPayload::StopRuntime => {
                 let result = self.shutdown_runtime().await;

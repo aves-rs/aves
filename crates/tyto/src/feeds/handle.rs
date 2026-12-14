@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aves::bus::{BusRpcContext, EventBus};
+use aves::bus::EventBus;
 use aves::flow::FlowBroadcast;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -26,7 +26,6 @@ pub(super) async fn new<Root>(
     bus: &mut EventBus<Root>,
     config_dir: PathBuf,
     services: FeedsKernelServices,
-    _context: BusRpcContext,
 ) -> Handle<Root>
 where
     Root: Clone + Send + 'static,
@@ -36,16 +35,21 @@ where
     let channels = bus.register::<FeedsDomain, FeedsRequest, FeedsBroadcast>();
     let flow_rx = channels.broadcasts_tx.subscribe();
     let (actor_tasks, actor_rx) = mpsc::channel(REQUEST_BUFFER_SIZE);
-    let generated_handler =
-        FeedsGeneratedHandler::new(channels.requests_rx, actor_tasks.clone(), channels.broadcasts_tx);
+    let (broadcast_tx, broadcast_rx) = mpsc::channel(REQUEST_BUFFER_SIZE);
+    let generated_handler = FeedsGeneratedHandler::new(
+        channels.requests_rx,
+        actor_tasks.clone(),
+        channels.broadcasts_tx,
+        broadcast_rx,
+    );
     let clock: Clock = Arc::new(|| chrono::Utc::now().timestamp());
     let actor = Actor::new(
         actor_rx,
+        broadcast_tx,
         config_dir,
         Arc::new(HttpsFetcher::new()),
         clock,
         services.flows,
-        services.checked_flows,
     )
     .await
     .expect("Feeds store opens");

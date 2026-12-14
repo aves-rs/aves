@@ -120,7 +120,7 @@ fn validate_format(bytes: &[u8]) -> Result<bool, IngestError> {
             .read_resolved_event_into(&mut buffer)
             .map_err(|e| IngestError::Unparseable(e.to_string()))?;
         let ns = match ns {
-            ResolveResult::Bound(ns) => Some(ns.as_ref().to_vec()),
+            ResolveResult::Bound(ns) => Some(ns.as_ref().to_owned()),
             ResolveResult::Unbound => None,
             _ => return Err(IngestError::Unparseable("unbound XML namespace".into())),
         };
@@ -138,21 +138,21 @@ fn validate_format(bytes: &[u8]) -> Result<bool, IngestError> {
                     if closed {
                         return Err(IngestError::Unparseable("multiple XML roots".into()));
                     }
-                    let name = e.local_name().as_ref().to_vec();
+                    let name = e.local_name();
                     let is_rdf =
-                        name == b"RDF" && ns.as_deref() == Some(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#");
-                    let is_atom = name == b"feed" && ns.as_deref() == Some(b"http://www.w3.org/2005/Atom");
+                        name.as_ref() == "RDF" && ns.as_deref() == Some("http://www.w3.org/1999/02/22-rdf-syntax-ns#");
+                    let is_atom = name.as_ref() == "feed" && ns.as_deref() == Some("http://www.w3.org/2005/Atom");
                     let mut rss2 = false;
                     for attr in e.attributes() {
                         let attr = attr.map_err(|e| IngestError::Unparseable(e.to_string()))?;
-                        if attr.key.as_ref() == b"version" {
+                        if attr.key.as_ref() == "version" {
                             rss2 = attr
-                                .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
+                                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                                 .map_err(|e| IngestError::Unparseable(e.to_string()))?
                                 == "2.0";
                         }
                     }
-                    let is_rss2 = name == b"rss" && ns.is_none() && rss2;
+                    let is_rss2 = name.as_ref() == "rss" && ns.is_none() && rss2;
                     if !is_rdf && !is_atom && !is_rss2 {
                         return Err(IngestError::Unparseable("unsupported feed format".into()));
                     }
@@ -169,7 +169,7 @@ fn validate_format(bytes: &[u8]) -> Result<bool, IngestError> {
                 }
             }
             Event::Eof => break,
-            Event::Text(text) if depth == 0 && !text.iter().all(u8::is_ascii_whitespace) => {
+            Event::Text(text) if depth == 0 && !text.bytes().all(|byte| byte.is_ascii_whitespace()) => {
                 return Err(IngestError::Unparseable("text outside XML root".into()));
             }
             _ => {}
@@ -187,9 +187,9 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
     use quick_xml::{encoding::DecodingReader, events::Event, name::ResolveResult, reader::NsReader};
     use std::io::BufReader;
     type RdfItem = (String, Option<String>, Option<String>, Option<i64>);
-    const RDF: &[u8] = b"http://www.w3.org/1999/02/22-rdf-syntax-ns#";
-    const RSS: &[u8] = b"http://purl.org/rss/1.0/";
-    const DC: &[u8] = b"http://purl.org/dc/elements/1.1/";
+    const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    const RSS: &str = "http://purl.org/rss/1.0/";
+    const DC: &str = "http://purl.org/dc/elements/1.1/";
     let mut reader = NsReader::from_reader(DecodingReader::new(BufReader::new(bytes)));
     reader.config_mut().expand_empty_elements = true;
     let mut buffer = Vec::new();
@@ -209,7 +209,7 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
             .read_resolved_event_into(&mut buffer)
             .map_err(|e| IngestError::Unparseable(e.to_string()))?;
         let ns = match namespace {
-            ResolveResult::Bound(ns) => Some(ns.as_ref().to_vec()),
+            ResolveResult::Bound(ns) => Some(ns.as_ref().to_owned()),
             _ => None,
         };
         match event {
@@ -223,14 +223,15 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
                     return Err(IngestError::Unparseable("XML depth limit exceeded".into()));
                 }
                 depth += 1;
-                let local = e.local_name().as_ref().to_vec();
+                let name = e.local_name();
+                let local = name.as_ref();
                 if depth == 1 {
-                    if ns.as_deref() != Some(RDF) || local != b"RDF" {
+                    if ns.as_deref() != Some(RDF) || local != "RDF" {
                         return Err(IngestError::Unparseable("invalid RDF root".into()));
                     }
                     root = true;
                 }
-                if depth == 2 && ns.as_deref() == Some(RSS) && (local == b"channel" || local == b"item") {
+                if depth == 2 && ns.as_deref() == Some(RSS) && (local == "channel" || local == "item") {
                     rss_content = true;
                 }
                 let parent = bases.last().expect("document base is always present");
@@ -238,14 +239,14 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
                 let mut id = String::new();
                 for attr in e.attributes() {
                     let attr = attr.map_err(|e| IngestError::Unparseable(e.to_string()))?;
-                    if attr.key.as_ref() == b"xml:base" && attr.value.len() > MAX_BASE_URI_BYTES {
+                    if attr.key.as_ref() == "xml:base" && attr.value.len() > MAX_BASE_URI_BYTES {
                         return Err(IngestError::Unparseable("base URI limit exceeded".into()));
                     }
                     let value = attr
-                        .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
+                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .map_err(|e| IngestError::Unparseable(e.to_string()))?
                         .into_owned();
-                    if attr.key.as_ref() == b"xml:base" {
+                    if attr.key.as_ref() == "xml:base" {
                         let resolved = parent
                             .join(&value)
                             .map_err(|e| IngestError::Unparseable(e.to_string()))?;
@@ -253,10 +254,9 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
                             return Err(IngestError::Unparseable("base URI limit exceeded".into()));
                         }
                         base = Some(resolved);
-                    } else if depth == 2 && ns.as_deref() == Some(RSS) && local == b"item" {
+                    } else if depth == 2 && ns.as_deref() == Some(RSS) && local == "item" {
                         let (attr_ns, name) = reader.resolver().resolve_attribute(attr.key);
-                        if matches!(attr_ns, ResolveResult::Bound(n) if n.as_ref() == RDF) && name.as_ref() == b"about"
-                        {
+                        if matches!(attr_ns, ResolveResult::Bound(n) if n.as_ref() == RDF) && name.as_ref() == "about" {
                             id = value;
                         }
                     }
@@ -267,13 +267,13 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
                 }
                 base_bytes += base_len;
                 bases.push(base.unwrap_or_else(|| parent.clone()));
-                if depth == 2 && ns.as_deref() == Some(RSS) && local == b"item" {
+                if depth == 2 && ns.as_deref() == Some(RSS) && local == "item" {
                     current = Some((id, None, None, None));
                 } else if depth == 3 && current.is_some() {
-                    let kind = match (ns.as_deref(), local.as_slice()) {
-                        (Some(RSS), b"title") => Some(0),
-                        (Some(RSS), b"link") => Some(1),
-                        (Some(DC), b"date") => Some(2),
+                    let kind = match (ns.as_deref(), local) {
+                        (Some(RSS), "title") => Some(0),
+                        (Some(RSS), "link") => Some(1),
+                        (Some(DC), "date") => Some(2),
                         _ => None,
                     };
                     field = kind.map(|kind| (depth, kind, String::new()));
@@ -281,18 +281,12 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
             }
             Event::Text(t) => {
                 if let Some((_, _, text)) = &mut field {
-                    text.push_str(
-                        &t.decode()
-                            .map_err(|e| IngestError::Unparseable(e.to_string()))?,
-                    );
+                    text.push_str(t.as_ref());
                 }
             }
             Event::CData(t) => {
                 if let Some((_, _, text)) = &mut field {
-                    text.push_str(
-                        &t.decode()
-                            .map_err(|e| IngestError::Unparseable(e.to_string()))?,
-                    );
+                    text.push_str(t.as_ref());
                 }
             }
             Event::GeneralRef(r) => {
@@ -302,10 +296,7 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
                         .map_err(|e| IngestError::Unparseable(e.to_string()))?
                     {
                         text.push(ch);
-                    } else if let Some(s) = quick_xml::escape::resolve_predefined_entity(
-                        &r.decode()
-                            .map_err(|e| IngestError::Unparseable(e.to_string()))?,
-                    ) {
+                    } else if let Some(s) = quick_xml::escape::resolve_predefined_entity(r.as_ref()) {
                         text.push_str(s);
                     } else {
                         return Err(IngestError::Unparseable("unknown XML entity".into()));
@@ -359,4 +350,60 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    fn nested_rdf(depth: usize, root_base: &str, child_base: &str) -> String {
+        let mut xml = format!(
+            r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" {root_base}><channel/>"#
+        );
+        for _ in 1..depth {
+            xml.push_str(&format!("<node {child_base}>"));
+        }
+        for _ in 1..depth {
+            xml.push_str("</node>");
+        }
+        xml.push_str("</rdf:RDF>");
+        xml
+    }
+
+    #[test]
+    fn xml_depth_budget_is_inclusive() {
+        let base = Url::parse("https://example.org/").unwrap();
+        let at_limit = nested_rdf(MAX_XML_DEPTH, "", "");
+        let over_limit = nested_rdf(MAX_XML_DEPTH + 1, "", "");
+        assert!(parse_feed(at_limit.as_bytes(), &base).is_ok());
+        assert!(matches!(
+            parse_feed(over_limit.as_bytes(), &base),
+            Err(IngestError::Unparseable(_))
+        ));
+    }
+
+    #[test]
+    fn nested_relative_base_uri_budget_is_inclusive() {
+        let base = Url::parse("https://example.org/").unwrap();
+        let segment = format!("{}/", "a".repeat(MAX_BASE_URI_BYTES - base.as_str().len() - 1));
+        let root = format!(r#"xml:base="{segment}""#);
+        let at_limit = nested_rdf(1, &root, "");
+        let over_limit = nested_rdf(2, &root, r#"xml:base="b""#);
+        assert!(parse_feed(at_limit.as_bytes(), &base).is_ok());
+        assert!(matches!(
+            parse_feed(over_limit.as_bytes(), &base),
+            Err(IngestError::Unparseable(_))
+        ));
+    }
+
+    #[test]
+    fn cumulative_base_stack_budget_is_inclusive() {
+        let prefix = "https://example.org/";
+        let base = Url::parse(&format!("{}{}", prefix, "a".repeat(1024 - prefix.len()))).unwrap();
+        let max_depth = MAX_BASE_STACK_BYTES / base.as_str().len() - 1;
+        let at_limit = nested_rdf(max_depth, "", "");
+        let over_limit = nested_rdf(max_depth + 1, "", "");
+        assert!(parse_feed(at_limit.as_bytes(), &base).is_ok());
+        assert!(matches!(
+            parse_feed(over_limit.as_bytes(), &base),
+            Err(IngestError::Unparseable(_))
+        ));
+    }
+}

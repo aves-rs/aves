@@ -9,6 +9,7 @@ references:
   - crates/tyto/src/feeds/domain.rs
   - crates/tyto/src/feeds/handle.rs
   - crates/tyto/src/feeds/actor.rs
+  - crates/tyto/src/feeds/actor/tests.rs
   - crates/tyto/src/feeds/pipeline.rs
   - crates/tyto/src/feeds/poll.rs
   - crates/tyto/src/feeds/fetch.rs
@@ -35,10 +36,11 @@ Feeds is a private sibling domain in `aves-tyto` beside Messaging. It polls one 
 
 ## Composition
 
-- `src/lib.rs` is the only export boundary. Feeds exports typed DTOs, `FeedsDomain`, `FeedsBroadcast` (uninhabited), `FeedsError`, `FeedsTriggerConfig`, and `register_feeds_triggers`.
+- `src/lib.rs` is the only export boundary. Feeds exports typed DTOs, `FeedsDomain`, `FeedsBroadcast`, `FeedsError`, `FeedsTriggerConfig`, and `register_feeds_triggers`.
 - `register_feeds_triggers(&mut TriggerRegistry)` adds the `feeds` kind to a registry the application owns. `TriggerRegistry` has no merge. An application that uses Feeds triggers only starts from `TriggerRegistry::new()`; one that also uses Messaging triggers starts from `messaging_trigger_registry()`. Either then calls this helper on that registry. Register the kind in the registry Flow is constructed with before creating feeds triggers. Applications that create no Feeds triggers do not need the helper.
 - The embedding application installs `FeedsDomain` in its root context. The domain requires `FeedsBroadcast: Into<Root>` and `FlowBroadcast: TryFrom<Root>`.
-- Feeds declares `aves::domain!` with **no `service` block**: no privileged operations, no sudo services, no Config section, and no broadcasts. Its only lifecycle hooks are the public `startServer`/`stopServer` operations. The macro's public-only form is described in [Declaration-Driven Handler Routing](../../concepts/declaration-driven-handler-routing.md#public-only-declarations).
+- Feeds declares `aves::domain!` with outbound routing and no privileged services or Config section. Its lifecycle hooks call the public `startServer`/`stopServer` operations. See [Declaration-Driven Handler Routing](../../concepts/declaration-driven-handler-routing.md#routing-only-declarations).
+- `FeedItemReceived` is emitted for newly stored items (including the first poll) after any requested enrichment settles. `FeedItemEnrichmentFailed` identifies the failure stage without exposing remote error text. Neither broadcast depends on Flow.
 
 ## Storage
 
@@ -85,9 +87,9 @@ Every asynchronous stage re-checks: runtime running state, runtime epoch, feed e
 ## Flow dispatch
 
 - Trigger configuration is `FeedsTriggerConfig { feed_id }` with `deny_unknown_fields`. The adapter kind is `feeds`.
-- Dispatch uses only `FireCheckedSourceTrigger`. In one Flow actor turn it checks enabled, non-cron, `adapter_kind == feeds`, and typed configuration equality, then starts the Event admission. A reassigned or reconfigured trigger receives nothing.
+- Dispatch uses the existing `FireSourceTrigger` operation. Flow owns start admission; Feeds matches candidates using the latest inventory it has received.
 - Inventory comes from `ListSourceTriggers` and refreshes on `TriggersChanged`. Dispatch is held until the startup inventory read settles.
-- For each new non-baseline item, after enrichment settles (even if it failed), Feeds makes one checked attempt per candidate trigger. A rejected or failed attempt is logged and not retried. An attempt is not confirmation that an execution started.
+- For each new non-baseline item, after enrichment settles (even if it failed), Feeds makes one attempt per matching trigger. A rejected or failed attempt is logged and not retried.
 - The pulse is JSON: `source`, `trigger_id`, `feed_id`, `item_id`, `title`, `url`, `published_at`, `html`, `markdown`. Raw XML stays in Tyto. Copies inside Flow are governed by Flow.
 
 ## Enrichment
@@ -117,7 +119,7 @@ Feed bodies, extracted HTML and Markdown are stored and forwarded as data. Feeds
 - Enrichment lost to a stop or crash is not retried.
 - Server backoff is not capped by design.
 - A crash between commit and fire can miss a Flow start. A restart does not replay it.
-- Trigger changes racing discovery are best effort, though the checked fire rejects mismatches.
+- Trigger changes racing dispatch are best effort. A dispatch can use an inventory entry from before a trigger was reassigned.
 - Three formats only. No URL discovery, authenticated feeds, publishing, backfill, or browser-rendered assets.
 
 ## Related

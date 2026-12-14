@@ -24,13 +24,13 @@ pub use domain::FeedsDomain;
 pub use error::FeedsError;
 pub use flow::register_feeds_triggers;
 pub use messages::{
-    CreateFeedInput, DeleteFeedInput, EditFeedInput, FeedOutput, FeedsBroadcast, FeedsOutput, ItemOutput, ItemsOutput,
-    ListFeedItemsInput, ListFeedsInput, MarkFeedItemReadInput, MarkFeedItemUnreadInput, ReadFeedItemInput,
-    RefreshFeedInput, SetFeedEnabledInput, StartServerInput, StopServerInput, SuccessOutput as FeedsSuccessOutput,
-    dispatch_create_feed, dispatch_delete_feed, dispatch_edit_feed, dispatch_list_feed_items, dispatch_list_feeds,
-    dispatch_mark_feed_item_read, dispatch_mark_feed_item_unread, dispatch_read_feed_item, dispatch_refresh_feed,
-    dispatch_set_feed_enabled, dispatch_start_server, dispatch_stop_server,
-    feeds_operation_descriptors_with_root_error, feeds_specta_operations,
+    CreateFeedInput, DeleteFeedInput, EditFeedInput, FeedItemEnrichmentFailure, FeedOutput, FeedsBroadcast,
+    FeedsOutput, ItemOutput, ItemsOutput, ListFeedItemsInput, ListFeedsInput, MarkFeedItemReadInput,
+    MarkFeedItemUnreadInput, ReadFeedItemInput, RefreshFeedInput, SetFeedEnabledInput, StartServerInput,
+    StopServerInput, SuccessOutput as FeedsSuccessOutput, dispatch_create_feed, dispatch_delete_feed,
+    dispatch_edit_feed, dispatch_list_feed_items, dispatch_list_feeds, dispatch_mark_feed_item_read,
+    dispatch_mark_feed_item_unread, dispatch_read_feed_item, dispatch_refresh_feed, dispatch_set_feed_enabled,
+    dispatch_start_server, dispatch_stop_server, feeds_operation_descriptors_with_root_error, feeds_specta_operations,
 };
 pub use types::{
     EditFeed, FeedEnrichment, FeedItemDetail, FeedItemSummary, FeedRecord, FeedRetention, FeedsTriggerConfig, NewFeed,

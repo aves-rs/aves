@@ -218,6 +218,10 @@ fn parse_declaration_body(parser: &mut SudoParser) -> Result<DeclarationBody, St
         services.push(SudoService { name, mappings });
     }
 
+    if services.is_empty() && inbound.is_empty() && outbound.is_empty() {
+        return Err("domain declaration must declare a service or routing block".to_string());
+    }
+
     Ok((services, inbound, outbound))
 }
 

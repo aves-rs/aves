@@ -16,7 +16,7 @@ Import helpers from concrete `aves::utils` modules; there are no root utility re
 ## Config, Flow, and Tasks
 
 - Config (`src/config/`) registers typed sections before sealing. Public `getConfigSection` and `saveConfigSection` operate on one section; saves validate merged values and broadcast `ConfigChanged`.
-- Source trigger configurations (`src/flow/triggers.rs`): `TriggerRegistry::register_configuration::<T>` requires `T: PartialEq`. Checked fires compare the stored and expected configurations as `T` through `configurations_match`, never as raw JSON, and fail closed.
+- Source domains register typed trigger configuration validators with `TriggerRegistry::register_configuration` (`src/flow/triggers.rs`).
 - Flow (`src/flow/`) owns the open `NodeKind` + opaque `configuration` envelope. Owners push `NodeKindRegistration` into the shared `NodeRegistrationSupply` before Flow drains it at boot. Tasks registers ScriptNode and ShellNode; Corv registers AgentNode. New kinds require no Flow-core dispatch changes.
 - Unregistered kinds load as definitions, but START/ENABLE reject them. Interrupted executions with missing kinds become persisted FAILED at recovery without preventing boot.
 - Each execution has one writable directory under `{data_root}/executions/{execution_id}`. Disk is the live projection; Iroh blobs, per-execution docs, and immutable checkpoint collections are durable. Restore uses `materialize_clean`, never a crash-surviving directory.

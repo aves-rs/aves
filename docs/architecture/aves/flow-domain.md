@@ -40,14 +40,9 @@ Terminal `landing` runs after the durable terminal snapshot and before terminal 
 
 ## Source triggers
 
-Source-domain adapters (`messaging`, `feeds`) register typed configuration with `TriggerRegistry::register_configuration::<T>`. `T` must implement `PartialEq`, and comparisons use the registered type, not raw JSON: `configurations_match` deserializes both sides as `T` and fails closed when either side is invalid or the kind is unknown. `cron` is reserved.
+Source-domain adapters (`messaging`, `feeds`) register typed configuration with `TriggerRegistry::register_configuration`. `cron` is reserved.
 
-Two privileged, bus-only services fire source triggers:
-
-- `FlowTriggerSourceService` — `ListSourceTriggers` (running, enabled, locally workable, automatic flows only) and the unchecked `FireSourceTrigger`, which Messaging still calls and which is unchanged.
-- `FlowCheckedTriggerSourceService` — `FireCheckedSourceTrigger`. In one actor turn it checks the trigger is enabled and not cron, that its current `adapter_kind` equals `expected_adapter_kind`, and that its stored configuration matches `expected_adapter_config` under the registered type; only then does it run the existing `begin_start` admission with `FlowInvocationKind::Event`. Otherwise it returns `TriggerNotFound` and starts nothing.
-
-`FlowBroadcast::TriggersChanged` is published on every trigger-affecting write so subscribers can refresh their inventory. It is a candidate hint only; the checked fire is the correctness boundary.
+The privileged `FlowTriggerSourceService` lists eligible source triggers by adapter kind and fires a trigger by ID. `FireSourceTrigger` requires an enabled, non-cron trigger and applies normal Flow start admission. `FlowBroadcast::TriggersChanged` lets subscribers refresh their inventory.
 
 ## Related
 

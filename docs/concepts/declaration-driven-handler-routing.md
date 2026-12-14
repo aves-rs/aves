@@ -48,9 +48,9 @@ Both public requests and sudo requests use generated `forward_request`: send to 
 
 The generated `check_authenticated_subject_and_capabilities(_projection: &AuthProjection) -> Result<(), ()>` currently returns `Ok(())` and the public branch discards its result. It is intentionally a no-op foundation for future capability policy; future enforcement requires propagating checker failure before this can be called an authorization enforcement point.
 
-## Public-only declarations
+## Routing-only declarations
 
-A domain may declare only `marker`, `request`, `error`, `transport` and `target` with no `service` block (Feeds in `crates/tyto/src/feeds/domain.rs`). The macro then renders the public routing handler with an empty provider set (`type ProviderSet = ();`) and no privilege mapping. The domain's broadcast type (`FeedsBroadcast`, uninhabited) is still declared in `domain.rs`. Macro coverage: `public_only_domain_renders_handler_and_empty_provider_set` in `crates/aves/macros/src/tests.rs`.
+A domain without privileged services still declares at least one routing block. Feeds uses `outbound` for item notifications. The generated handler has an empty provider set (`type ProviderSet = ();`).
 
 ## Known pitfalls
 

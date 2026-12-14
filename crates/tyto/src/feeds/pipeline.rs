@@ -1,3 +1,4 @@
+use aves::utils::uuid::SpectaUuid;
 use uuid::Uuid;
 
 use super::actor::{Actor, EnrichmentResult, PendingDispatch};
@@ -5,6 +6,7 @@ use super::enrichment::{self, EnrichedArtifacts, EnrichmentOptions};
 use super::error::FeedsError;
 use super::flow::{self, DispatchItem};
 use super::ingest;
+use super::messages::{FeedItemEnrichmentFailure, FeedsBroadcast};
 use super::store_feeds::FeedRow;
 use super::store_items::{IngestRequest, NewItem};
 
@@ -128,8 +130,11 @@ impl Actor {
                         })
                         .await;
                 });
-            } else if !baseline {
-                self.dispatch_pending(&item_id).await;
+            } else {
+                self.publish_item_received(feed_id, &item_id, None).await;
+                if !baseline {
+                    self.dispatch_pending(&item_id).await;
+                }
             }
         }
         Ok(())
@@ -169,14 +174,31 @@ impl Actor {
             }
             Err(error) => {
                 tracing::warn!(%error, %feed_id, "Could not open Feeds store for enrichment");
+                self.publish_item_received(
+                    result.feed_id,
+                    &result.item_id,
+                    Some(FeedItemEnrichmentFailure::StorageFailed),
+                )
+                .await;
                 self.pending_dispatch.remove(&result.item_id);
                 return;
             }
         };
         match stored {
-            Ok(true) => {}
+            Ok(true) => {
+                self.publish_item_received(result.feed_id, &result.item_id, result.artifacts.failure)
+                    .await
+            }
             Ok(false) => tracing::debug!(item_id = %result.item_id, "Enrichment item no longer exists"),
-            Err(error) => tracing::warn!(%error, item_id = %result.item_id, "Could not store enrichment"),
+            Err(error) => {
+                tracing::warn!(%error, item_id = %result.item_id, "Could not store enrichment");
+                self.publish_item_received(
+                    result.feed_id,
+                    &result.item_id,
+                    Some(FeedItemEnrichmentFailure::StorageFailed),
+                )
+                .await;
+            }
         }
         if let Some(pending) = self.pending_dispatch.get_mut(&result.item_id) {
             if pending.feed_id != result.feed_id
@@ -190,6 +212,34 @@ impl Actor {
             pending.awaiting_enrichment = false;
         }
         self.dispatch_pending(&result.item_id).await;
+    }
+
+    async fn publish_item_received(
+        &mut self,
+        feed_id: Uuid,
+        item_id: &str,
+        failure: Option<FeedItemEnrichmentFailure>,
+    ) {
+        let Ok(id) = Uuid::parse_str(item_id) else {
+            tracing::warn!(%item_id, "Invalid stored Feeds item ID");
+            return;
+        };
+        let feed_id = SpectaUuid(feed_id);
+        let item_id = SpectaUuid(id);
+        let _ = self
+            .broadcast_tx
+            .send(FeedsBroadcast::FeedItemReceived { feed_id, item_id })
+            .await;
+        if let Some(reason) = failure {
+            let _ = self
+                .broadcast_tx
+                .send(FeedsBroadcast::FeedItemEnrichmentFailed {
+                    feed_id,
+                    item_id,
+                    reason,
+                })
+                .await;
+        }
     }
 
     pub(super) async fn dispatch_pending(&mut self, item_id: &str) {
@@ -211,14 +261,13 @@ impl Actor {
                     .filter_map(|(&trigger, &feed)| (feed == pending.feed_id).then_some(trigger))
                     .collect();
                 for trigger in triggers {
-                    let flows = self.checked_flows.clone();
-                    let inventory = std::collections::HashMap::from([(trigger, pending.feed_id)]);
+                    let flows = self.flows.clone();
                     let item = pending.item.clone();
                     let feed_id = pending.feed_id;
                     let cancel = self.feed_cancellation(feed_id);
                     self.tasks.spawn(async move {
                         if !*cancel.borrow() {
-                            flow::fire_triggers(&flows, &inventory, feed_id, &item).await;
+                            flow::fire_trigger(&flows, trigger, feed_id, &item).await;
                         }
                     });
                 }

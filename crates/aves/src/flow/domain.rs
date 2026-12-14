@@ -12,12 +12,11 @@ use crate::runtime::{
 
 use super::handle::{ensure_caller_has_capabilities, new as construct_flow_domain};
 use super::messages::{
-    FireCheckedSourceTriggerInput, FireSourceTriggerInput, FlowBroadcast, FlowPrivilegedFireCheckedSourceTrigger,
-    FlowPrivilegedFireSourceTrigger, FlowPrivilegedListSourceTriggers, FlowPrivilegedStartRuntime,
-    FlowPrivilegedStopRuntime, FlowPrivilegedUpdateRetention, FlowRequest, FlowRequestPayload,
-    FlowSudoServicePrivilegeMapping, ListSourceTriggersInput, RetentionUpdatedOutput, RuntimeStartedOutput,
-    RuntimeStoppedOutput, SourceTriggersListedOutput, StartRuntimeInput, StartedOutput, StopRuntimeInput,
-    UpdateRetentionInput,
+    FireSourceTriggerInput, FlowBroadcast, FlowPrivilegedFireSourceTrigger, FlowPrivilegedListSourceTriggers,
+    FlowPrivilegedStartRuntime, FlowPrivilegedStopRuntime, FlowPrivilegedUpdateRetention, FlowRequest,
+    FlowRequestPayload, FlowSudoServicePrivilegeMapping, ListSourceTriggersInput, RetentionUpdatedOutput,
+    RuntimeStartedOutput, RuntimeStoppedOutput, SourceTriggersListedOutput, StartRuntimeInput, StartedOutput,
+    StopRuntimeInput, UpdateRetentionInput,
 };
 use super::registration::NodeRegistrationSupply;
 use super::triggers::TriggerRegistry;
@@ -34,7 +33,6 @@ impl FlowDomain {
 /// Published and late-bound kernel services used by Flow.
 pub(super) struct FlowKernelServices {
     pub(super) trigger_source_service: ServicePublisher<dyn FlowTriggerSourceService>,
-    pub(super) checked_trigger_source_service: ServicePublisher<dyn FlowCheckedTriggerSourceService>,
     pub(super) service: ServicePublisher<dyn FlowControlService>,
     pub(super) auth_service: ServiceReader<dyn AuthSudoService>,
     pub(super) mcp_bus_service: ServiceReader<dyn BusSudoService>,
@@ -61,10 +59,6 @@ aves::domain! {
     pub service FlowTriggerSourceService {
       ListSourceTriggers => SourceTriggersListed,
         FireSourceTrigger => Started,
-    }
-
-    pub service FlowCheckedTriggerSourceService {
-        FireCheckedSourceTrigger => Started,
     }
 
     outbound FlowBroadcast => FlowBroadcast {
@@ -109,7 +103,6 @@ where
                 .unwrap_or_default();
 
             let trigger_source_service = facade.publisher();
-            let checked_trigger_source_service = facade.publisher();
             let service = facade.publisher();
 
             let auth_service = facade.reader::<dyn AuthSudoService>();
@@ -119,7 +112,6 @@ where
 
             let services = FlowKernelServices {
                 trigger_source_service,
-                checked_trigger_source_service,
                 service,
                 auth_service,
                 mcp_bus_service,

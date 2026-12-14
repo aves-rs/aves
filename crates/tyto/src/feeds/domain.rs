@@ -1,6 +1,6 @@
 use aves::bus::{BusRpcContext, EventBus};
 use aves::config::BootDirectories;
-use aves::flow::{FlowBroadcast, FlowCheckedTriggerSourceService, FlowTriggerSourceService};
+use aves::flow::{FlowBroadcast, FlowTriggerSourceService};
 use aves::runtime::{
     ConstructionFacade, DomainCallbacks, DomainDescriptorFactory, DomainFuture, ServiceReader,
     dispatch_lifecycle_request,
@@ -13,10 +13,9 @@ use super::messages::{FeedsBroadcast, FeedsRequest, FeedsRequestPayload};
 /// Feeds lifecycle marker; runtime state belongs to the domain handle.
 pub struct FeedsDomain;
 
-/// Flow services used to list candidates and fire them with an atomic check.
+/// Flow service used to list and fire source triggers.
 pub(super) struct FeedsKernelServices {
     pub(super) flows: ServiceReader<dyn FlowTriggerSourceService>,
-    pub(super) checked_flows: ServiceReader<dyn FlowCheckedTriggerSourceService>,
 }
 
 aves::domain! {
@@ -26,6 +25,11 @@ aves::domain! {
     error = FeedsError
     transport = FeedsError
     target = "feeds";
+
+    outbound FeedsBroadcast => FeedsBroadcast {
+        FeedItemReceived { feed_id, item_id } => FeedItemReceived { feed_id, item_id },
+        FeedItemEnrichmentFailed { feed_id, item_id, reason } => FeedItemEnrichmentFailed { feed_id, item_id, reason },
+    }
 }
 
 pub(super) use __Feeds_generated_routing::FeedsGeneratedHandler;
@@ -45,12 +49,8 @@ where
             FeedsBroadcast: Into<Root> + Clone + Send + 'static,
             FlowBroadcast: TryFrom<Root>,
         {
-            let context = facade.root_context().clone();
             let directories = facade.reader::<BootDirectories>();
-            let services = FeedsKernelServices {
-                flows: facade.reader(),
-                checked_flows: facade.reader(),
-            };
+            let services = FeedsKernelServices { flows: facade.reader() };
             let bus = facade.bus_mut();
             Box::pin(async move {
                 let data_dir = directories
@@ -58,7 +58,7 @@ where
                     .expect("Config boot directories must be published first")
                     .data_dir
                     .clone();
-                let handler = new_handle(bus, data_dir, services, context).await;
+                let handler = new_handle(bus, data_dir, services).await;
                 tokio::spawn(async move { handler.run().await });
             })
         }

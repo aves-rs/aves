@@ -76,6 +76,25 @@ pub enum FeedsResponse {
     Success,
 }
 
-/// Uninhabited bus registration marker; Feeds emits no broadcasts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum FeedsBroadcast {}
+/// Notifications for newly stored feed items, independent of Flow dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FeedsBroadcast {
+    /// The new item is readable and any requested enrichment has settled.
+    FeedItemReceived { feed_id: SpectaUuid, item_id: SpectaUuid },
+    /// Requested enrichment failed; the raw item remains available.
+    FeedItemEnrichmentFailed {
+        feed_id: SpectaUuid,
+        item_id: SpectaUuid,
+        reason: FeedItemEnrichmentFailure,
+    },
+}
+
+/// Stage at which requested article enrichment failed, without remote error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FeedItemEnrichmentFailure {
+    ArticleUrlUnavailable,
+    ArticleFetchFailed,
+    ArticleExtractionFailed,
+    MarkdownConversionFailed,
+    StorageFailed,
+}

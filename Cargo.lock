@@ -109,9 +109,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol"
-version = "5.8.0"
+version = "5.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cbfafb9b8f8dd1ede37a3af9438a30b6a271ba19084b896af902776f1a3270a"
+checksum = "850c00c4b4b8c11da040463d1ccffa079e2714e19179c3d859a4fdb9c662e186"
 dependencies = [
  "agent-client-protocol-derive",
  "agent-client-protocol-schema",
@@ -133,9 +133,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-derive"
-version = "5.8.0"
+version = "5.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7b829362098a1394a28407c40b59d2aa450ab6187e27feed5e51824a4c9071f"
+checksum = "4449c5848f8e9145d027ec92f4bd88dd37c4861dce46c873cb693a9acdfa1669"
 dependencies = [
  "quote",
  "syn 3.0.10",
@@ -143,9 +143,9 @@ dependencies = [
 
 [[package]]
 name = "agent-client-protocol-schema"
-version = "1.24.0"
+version = "1.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87b4dcc5bf5a91ad51d429747c370eb310866a9a5bc4512b8c61f57c08c4b6f9"
+checksum = "8da5b5b7c498fc876f75aa003443fb4b54874685079833a92917e99815ffafb7"
 dependencies = [
  "anyhow",
  "derive_more 2.1.1",
@@ -877,7 +877,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "aves"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
@@ -936,7 +936,7 @@ dependencies = [
 
 [[package]]
 name = "aves-corv"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "aves-kea"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "aves",
  "chrono",
@@ -990,7 +990,7 @@ dependencies = [
 
 [[package]]
 name = "aves-tyto"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "async-imap",
  "async-trait",
@@ -1002,7 +1002,7 @@ dependencies = [
  "htmd",
  "lettre",
  "mail-parser",
- "quick-xml 0.41.0",
+ "quick-xml 0.42.0",
  "reqwest 0.13.5",
  "rustls",
  "schemars 1.2.3",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "aves-utils"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "aes 0.9.4",
  "async-trait",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "aves_macros"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3914,9 +3914,9 @@ dependencies = [
 
 [[package]]
 name = "hpke"
-version = "0.15.2"
+version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34d620bb85b79e01a3447fa82ac496a7b8e1c4e63d961c18593f0a80f2f4741b"
+checksum = "3b4701beb608543585b5bfe6bb8e8b3cad9ed9164146917f438d40bd02878b38"
 dependencies = [
  "aead 0.6.1",
  "chacha20poly1305 0.11.0",
@@ -5764,9 +5764,9 @@ checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
 name = "mail-parser"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8327f86a65209fd5f54006de983f5ee116135a85e6e529442c069adc098ae21"
+checksum = "7cf90f9a98c022f60db5c29f57aad3c844136cfd850dff03ddf4ddc692fea06d"
 dependencies = [
  "encodify",
  "hashify",
@@ -7802,7 +7802,6 @@ version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
 dependencies = [
- "encoding_rs",
  "memchr",
 ]
 
@@ -7877,8 +7876,8 @@ dependencies = [
 
 [[package]]
 name = "quota-core"
-version = "0.6.0"
-source = "git+https://github.com/cortexkit/insula?tag=v0.6.0#7c057426321b1fd43dd8354d7b6348615a681299"
+version = "0.7.0"
+source = "git+https://github.com/cortexkit/insula?tag=v0.7.0#d57ad2a12c375f94c5c29db98cd38e8bd44b95f7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -8603,9 +8602,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -10173,9 +10172,9 @@ checksum = "1f3ccbac311fea05f86f61904b462b55fb3df8837a366dfc601a0161d0532f20"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",

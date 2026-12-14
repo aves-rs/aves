@@ -108,25 +108,6 @@ mod tests {
     }
 
     #[test]
-    fn public_only_domain_renders_handler_and_empty_provider_set() {
-        let services = SudoServices::parse_tokens(parse_sudo_test_tokens(
-            r#"marker FeedsDomain; request FeedsRequestPayload => FeedsResponse error = FeedsError transport = FeedsError target = "feeds";"#,
-        ))
-        .expect("public-only domain should parse");
-
-        assert!(services.services.is_empty());
-        assert!(services.inbound.is_empty());
-        assert!(services.outbound.is_empty());
-        let rendered = services.render();
-        syn::parse_file(&rendered)
-            .unwrap_or_else(|error| panic!("public-only output should be valid Rust: {error}\n{rendered}"));
-        assert!(rendered.contains("pub(crate) mod __Feeds_generated_routing"));
-        assert!(rendered.contains("pub(crate) struct FeedsGeneratedHandler"));
-        assert!(rendered.contains("type ProviderSet = ();"));
-        assert!(!rendered.contains("SudoServicePrivilegeMapping for"));
-    }
-
-    #[test]
     fn empty_service_routing_domain_renders_typed_empty_aggregate() {
         let services = SudoServices::parse_tokens(parse_sudo_test_tokens(
             r#"marker ActionDomain; request ActionRequestPayload => ActionResponse error = ActionError transport = SharedInfraError target = "action"; inbound TestBroadcast => Option<ActionRequestPayload> { TestBroadcast::Enclave(event) => action_request_from_enclave_broadcast(event), }"#,

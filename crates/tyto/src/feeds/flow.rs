@@ -1,11 +1,10 @@
 use std::collections::HashMap;
 
 use aves::flow::{
-    FireCheckedSourceTriggerInput, FlowCheckedTriggerSourceService, FlowTriggerSourceService, ListSourceTriggersInput,
-    TriggerRegistrationError, TriggerRegistry,
+    FireSourceTriggerInput, FlowTriggerSourceService, ListSourceTriggersInput, TriggerRegistrationError,
+    TriggerRegistry,
 };
 use aves::runtime::ServiceReader;
-use aves::utils::uuid::SpectaUuid;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -35,7 +34,7 @@ pub(super) struct DispatchItem {
     pub(super) markdown: Option<String>,
 }
 
-/// Inventory nominates candidates only; Flow checks their current configuration at fire time.
+/// Read Flow's current Feeds trigger inventory for best-effort dispatch.
 pub(super) async fn read_inventory(flows: &ServiceReader<dyn FlowTriggerSourceService>) -> Option<HashMap<Uuid, Uuid>> {
     let Some(service) = flows.get() else {
         tracing::warn!("Flow source service unavailable; preserving Feeds trigger inventory");
@@ -82,53 +81,35 @@ pub(super) fn feed_pulse(trigger_id: Uuid, feed_id: Uuid, item: &DispatchItem) -
     })
 }
 
-pub(super) async fn fire_triggers(
-    flows: &ServiceReader<dyn FlowCheckedTriggerSourceService>,
-    inventory: &HashMap<Uuid, Uuid>,
+pub(super) async fn fire_trigger(
+    flows: &ServiceReader<dyn FlowTriggerSourceService>,
+    trigger_id: Uuid,
     feed_id: Uuid,
     item: &DispatchItem,
 ) {
     let Some(service) = flows.get() else {
-        tracing::warn!(%feed_id, "Flow checked source service unavailable");
+        tracing::warn!(%feed_id, "Flow source service unavailable");
         return;
     };
-    let expected_adapter_config = match serde_json::to_value(FeedsTriggerConfig {
-        feed_id: SpectaUuid(feed_id),
-    }) {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::warn!(%error, %feed_id, "Could not serialize Feeds trigger configuration");
-            return;
-        }
+    let input = FireSourceTriggerInput {
+        trigger_id,
+        pulse: feed_pulse(trigger_id, feed_id, item),
     };
-    for (&trigger_id, _) in inventory
-        .iter()
-        .filter(|(_, candidate)| **candidate == feed_id)
-    {
-        let input = FireCheckedSourceTriggerInput {
-            trigger_id,
-            expected_adapter_kind: FEEDS_TRIGGER_ADAPTER_KIND.to_owned(),
-            expected_adapter_config: expected_adapter_config.clone(),
-            pulse: feed_pulse(trigger_id, feed_id, item),
-        };
-        if let Err(error) = service.fire_checked_source_trigger(input).await {
-            tracing::warn!(%error, %trigger_id, %feed_id, "Feeds Flow trigger rejected");
-        }
+    if let Err(error) = service.fire_source_trigger(input).await {
+        tracing::warn!(%error, %trigger_id, %feed_id, "Feeds Flow trigger rejected");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aves::flow::{
-        FireSourceTriggerInput, FlowError, FlowId, FlowTriggerRecord, SourceTriggersListedOutput, StartedOutput,
-    };
+    use aves::flow::{FlowError, FlowId, FlowTriggerRecord, SourceTriggersListedOutput, StartedOutput};
     use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
     struct Sources {
         records: Mutex<Vec<FlowTriggerRecord>>,
-        calls: Mutex<Vec<FireCheckedSourceTriggerInput>>,
+        calls: Mutex<Vec<FireSourceTriggerInput>>,
         fail_list: bool,
     }
 
@@ -146,17 +127,7 @@ mod tests {
                 triggers: self.records.lock().unwrap().clone(),
             })
         }
-        async fn fire_source_trigger(&self, _: FireSourceTriggerInput) -> Result<StartedOutput, FlowError> {
-            panic!("unchecked fire must not be used")
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl FlowCheckedTriggerSourceService for Sources {
-        async fn fire_checked_source_trigger(
-            &self,
-            input: FireCheckedSourceTriggerInput,
-        ) -> Result<StartedOutput, FlowError> {
+        async fn fire_source_trigger(&self, input: FireSourceTriggerInput) -> Result<StartedOutput, FlowError> {
             self.calls.lock().unwrap().push(input);
             Err(FlowError::TriggerNotFound)
         }
@@ -254,24 +225,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_checks_each_matching_candidate_once_without_retry() {
+    async fn dispatch_sends_a_pulse_once_without_retry() {
         let sources = Arc::new(Sources::default());
-        let reader: ServiceReader<dyn FlowCheckedTriggerSourceService> =
+        let reader: ServiceReader<dyn FlowTriggerSourceService> =
             ServiceReader::from_published_test_service(sources.clone());
         let feed_id = Uuid::new_v4();
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-        let other = Uuid::new_v4();
-        let inventory = HashMap::from([(first, feed_id), (second, feed_id), (other, Uuid::new_v4())]);
-        fire_triggers(&reader, &inventory, feed_id, &item()).await;
+        let trigger_id = Uuid::new_v4();
+        fire_trigger(&reader, trigger_id, feed_id, &item()).await;
         let calls = sources.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        for id in [first, second] {
-            let matching: Vec<_> = calls.iter().filter(|call| call.trigger_id == id).collect();
-            assert_eq!(matching.len(), 1);
-            assert_eq!(matching[0].expected_adapter_kind, "feeds");
-            assert_eq!(matching[0].expected_adapter_config, json!({"feed_id": feed_id}));
-            assert_eq!(matching[0].pulse, feed_pulse(id, feed_id, &item()));
-        }
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].trigger_id, trigger_id);
+        assert_eq!(calls[0].pulse, feed_pulse(trigger_id, feed_id, &item()));
     }
 }

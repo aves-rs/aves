@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aves::flow::{FlowCheckedTriggerSourceService, FlowTriggerSourceService};
+use aves::flow::FlowTriggerSourceService;
 use aves::runtime::ServiceReader;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -15,7 +15,7 @@ use super::enrichment::EnrichedArtifacts;
 use super::error::FeedsError;
 use super::fetch::{FeedFetcher, FetchError, FetchOutcome};
 use super::flow::{self, DispatchItem};
-use super::messages::{FeedsRequest, FeedsRequestPayload, FeedsResponse};
+use super::messages::{FeedsBroadcast, FeedsRequest, FeedsRequestPayload, FeedsResponse};
 use super::retention;
 
 pub(super) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -53,12 +53,12 @@ pub(super) struct PendingDispatch {
 
 pub(super) struct Actor {
     pub(super) receiver: mpsc::Receiver<FeedsRequest>,
+    pub(super) broadcast_tx: mpsc::Sender<FeedsBroadcast>,
     pub(super) config_dir: PathBuf,
     pub(super) store: Option<FeedsStore>,
     pub(super) fetcher: Arc<dyn FeedFetcher>,
     pub(super) clock: Clock,
     pub(super) flows: ServiceReader<dyn FlowTriggerSourceService>,
-    pub(super) checked_flows: ServiceReader<dyn FlowCheckedTriggerSourceService>,
     pub(super) running: bool,
     pub(super) epoch: u64,
     pub(super) tasks: JoinSet<()>,
@@ -89,11 +89,11 @@ impl From<FeedsStoreError> for FeedsError {
 impl Actor {
     pub(super) async fn new(
         receiver: mpsc::Receiver<FeedsRequest>,
+        broadcast_tx: mpsc::Sender<FeedsBroadcast>,
         config_dir: PathBuf,
         fetcher: Arc<dyn FeedFetcher>,
         clock: Clock,
         flows: ServiceReader<dyn FlowTriggerSourceService>,
-        checked_flows: ServiceReader<dyn FlowCheckedTriggerSourceService>,
     ) -> Result<Self, FeedsError> {
         let store = Some(FeedsStore::open(&config_dir).await?);
         let (fetch_tx, fetch_rx) = mpsc::channel(64);
@@ -101,12 +101,12 @@ impl Actor {
         let (inventory_tx, inventory_rx) = mpsc::channel(64);
         Ok(Self {
             receiver,
+            broadcast_tx,
             config_dir,
             store,
             fetcher,
             clock,
             flows,
-            checked_flows,
             running: false,
             epoch: 0,
             tasks: JoinSet::new(),
@@ -125,6 +125,66 @@ impl Actor {
             inventory_version: 0,
             startup_inventory_version: None,
         })
+    }
+
+    async fn handle_message(&mut self, request: FeedsRequest) {
+        let result = match request.payload {
+            FeedsRequestPayload::StartServer => self.start_server().await,
+            FeedsRequestPayload::StopServer => self.stop_server().await,
+            FeedsRequestPayload::TriggersChanged => {
+                self.refresh_inventory();
+                Ok(FeedsResponse::Success)
+            }
+            FeedsRequestPayload::CreateFeed { input } => self.create_feed(input).await,
+            FeedsRequestPayload::ListFeeds => self.list_feeds().await,
+            FeedsRequestPayload::EditFeed { id, input } => self.edit_feed(id.0, input).await,
+            FeedsRequestPayload::SetFeedEnabled { id, enabled } => self.set_feed_enabled(id.0, enabled).await,
+            FeedsRequestPayload::DeleteFeed { id } => self.delete_feed(id.0).await,
+            FeedsRequestPayload::RefreshFeed { id } => {
+                self.request_refresh(id.0, request.reply_to).await;
+                return;
+            }
+            FeedsRequestPayload::ListFeedItems { feed_id, offset, limit } => {
+                self.list_feed_items(feed_id.0, offset, limit).await
+            }
+            FeedsRequestPayload::ReadFeedItem { item_id } => self.read_feed_item(item_id.0).await,
+            FeedsRequestPayload::MarkFeedItemRead { item_id } => self.mark_feed_item_read(item_id.0).await,
+            FeedsRequestPayload::MarkFeedItemUnread { item_id } => self.mark_feed_item_unread(item_id.0).await,
+        };
+        let _ = request.reply_to.send(result);
+    }
+
+    async fn start_server(&mut self) -> Result<FeedsResponse, FeedsError> {
+        self.store().await?;
+        self.running = true;
+        self.refresh_inventory();
+        self.startup_inventory_version = Some(self.inventory_version);
+        Ok(FeedsResponse::Success)
+    }
+
+    async fn stop_server(&mut self) -> Result<FeedsResponse, FeedsError> {
+        self.running = false;
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .expect("feeds runtime epoch exhausted");
+        self.tasks.abort_all();
+        while self.tasks.join_next().await.is_some() {}
+        for (_, poll) in self.inflight.drain() {
+            for waiter in poll.waiters {
+                let _ = waiter.send(Err(FeedsError::Internal {
+                    reason: "feeds server stopped".into(),
+                }));
+            }
+        }
+        self.pending_dispatch.clear();
+        self.startup_inventory_version = None;
+        self.enriching.clear();
+        self.cancellations.clear();
+        if let Some(store) = self.store.take() {
+            store.maintain().await;
+        }
+        Ok(FeedsResponse::Success)
     }
 
     pub(super) async fn store(&mut self) -> Result<&FeedsStore, FeedsError> {
@@ -189,64 +249,6 @@ impl Actor {
         // The task still owns its retention exclusion until its result settles.
         self.pending_dispatch
             .retain(|_, pending| pending.feed_id != id);
-    }
-
-    async fn handle_message(&mut self, request: FeedsRequest) {
-        let result = match request.payload {
-            FeedsRequestPayload::StartServer => match self.store().await {
-                Ok(_) => {
-                    self.running = true;
-                    self.refresh_inventory();
-                    self.startup_inventory_version = Some(self.inventory_version);
-                    Ok(FeedsResponse::Success)
-                }
-                Err(error) => Err(error),
-            },
-            FeedsRequestPayload::StopServer => {
-                self.running = false;
-                self.epoch = self
-                    .epoch
-                    .checked_add(1)
-                    .expect("feeds runtime epoch exhausted");
-                self.tasks.abort_all();
-                while self.tasks.join_next().await.is_some() {}
-                for (_, poll) in self.inflight.drain() {
-                    for waiter in poll.waiters {
-                        let _ = waiter.send(Err(FeedsError::Internal {
-                            reason: "feeds server stopped".into(),
-                        }));
-                    }
-                }
-                self.pending_dispatch.clear();
-                self.startup_inventory_version = None;
-                self.enriching.clear();
-                self.cancellations.clear();
-                if let Some(store) = self.store.take() {
-                    store.maintain().await;
-                }
-                Ok(FeedsResponse::Success)
-            }
-            FeedsRequestPayload::TriggersChanged => {
-                self.refresh_inventory();
-                Ok(FeedsResponse::Success)
-            }
-            FeedsRequestPayload::CreateFeed { input } => self.create_feed(input).await,
-            FeedsRequestPayload::ListFeeds => self.list_feeds().await,
-            FeedsRequestPayload::EditFeed { id, input } => self.edit_feed(id.0, input).await,
-            FeedsRequestPayload::SetFeedEnabled { id, enabled } => self.set_feed_enabled(id.0, enabled).await,
-            FeedsRequestPayload::DeleteFeed { id } => self.delete_feed(id.0).await,
-            FeedsRequestPayload::RefreshFeed { id } => {
-                self.request_refresh(id.0, request.reply_to).await;
-                return;
-            }
-            FeedsRequestPayload::ListFeedItems { feed_id, offset, limit } => {
-                self.list_feed_items(feed_id.0, offset, limit).await
-            }
-            FeedsRequestPayload::ReadFeedItem { item_id } => self.read_feed_item(item_id.0).await,
-            FeedsRequestPayload::MarkFeedItemRead { item_id } => self.mark_feed_item_read(item_id.0).await,
-            FeedsRequestPayload::MarkFeedItemUnread { item_id } => self.mark_feed_item_unread(item_id.0).await,
-        };
-        let _ = request.reply_to.send(result);
     }
 }
 

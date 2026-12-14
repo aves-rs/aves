@@ -121,16 +121,16 @@ Implementation modules (`actor`, `channels`, `connections`, `database`, ...) sta
 
 ### Ownership
 
-- `domain.rs`: `aves::domain!` with `marker FeedsDomain`, target `feeds`, and **no `service` block**. No privileged operations, no sudo services, no Config section, and an uninhabited `FeedsBroadcast`. Start/stop dispatch the public `startServer`/`stopServer` ops. `FEEDS_TRIGGER_ADAPTER_KIND = "feeds"` lives in `flow.rs`.
+- `domain.rs`: `aves::domain!` with `marker FeedsDomain`, target `feeds`, no `service` block, and outbound item received and enrichment failure broadcasts. No privileged operations, sudo services, or Config section. Start/stop dispatch the public `startServer`/`stopServer` ops. `FEEDS_TRIGGER_ADAPTER_KIND = "feeds"` lives in `flow.rs`.
 - `handle.rs`: generated routing and the `FlowBroadcast::TriggersChanged` subscription that refreshes the trigger inventory.
 - `actor.rs`, `pipeline.rs`, `poll.rs`, `management.rs`: the Feeds actor is the sole writer of Feeds' own tables (the Messaging actor writes only Messaging's tables). The 60 s poll tick, 300 s retention sweep, and fetch/enrichment result channels run in one select loop. `StopServer` bumps the runtime epoch and cancels owned tasks.
 - `fetch.rs`: the single outbound HTTP seam for feed and article URLs. Scheme must be HTTPS, no userinfo. Every resolved address must pass `aves::utils::net::global_address`. The transport connects only to the validated addresses for that hop. Redirects are manual (max 3 hops), with a 10 s fetch deadline and a 4 MiB streaming cap. Four fetch slots bound concurrency across feed and article fetches. The transport is an injected trait for mock tests.
 - `ingest.rs`: format validation and parsing. Format validation runs first over the whole document: one root, RSS 1.0/RSS 2.0/Atom only, XML depth at most 64. The base-URI budgets (4096 bytes per URI, 16 KiB base stack) apply to the RSS 1.0 (RDF) path only. RSS 1.0 uses the direct RDF path. RSS 2.0 and Atom use `feed-rs =3.1.0` with an empty-return id generator, so absence stays absence. Seen keys: non-empty id, then canonical article URL, then SHA-256 digest of title, publication time and link.
 - `enrichment.rs`: Readability extraction (HTML only) and `htmd` Markdown from that extracted HTML. Failures are absence, with no retry.
 - `retention.rs`, `store_retention.rs`, `queries/retention_*.sql`: anchor-derived expiry per slot and reference, set-based purge with in-flight exclusions. SQL filters candidates by policy kind and anchors; Rust `is_expired` decides due-ness.
-- `flow.rs`: `register_feeds_triggers(&mut TriggerRegistry)` (the only trigger-registration helper Feeds adds), `FeedsTriggerConfig` validation, inventory reads, and checked fires through `FlowCheckedTriggerSourceService`.
+- `flow.rs`: `register_feeds_triggers(&mut TriggerRegistry)`, `FeedsTriggerConfig` validation, inventory reads, and best-effort dispatch through `FlowTriggerSourceService`.
 - `database.rs`, `migrations.rs`, `store_*.rs`, `queries/`: opens `<BootDirectories.data_dir>/messages.db` through `MigrationRunner::new("__feeds_migrations", FEEDS_MIGRATIONS)` and registers `crates/tyto/migrations/0002_feeds_store.sql`. The same `messages.db` holds Messaging's ledger and tables; they are disjoint.
-- Tests: `actor/tests.rs` (plus `actor/tests/*`), `enrichment/tests.rs`, `fetch/tests.rs`, `ingest/tests.rs`; fixtures in `fixtures/` (RDF, RSS 2.0, Atom).
+- Tests and shared RDF, RSS 2.0, and Atom fixtures live in `actor/tests.rs`. Unit tests that exercise private helpers stay inline with their owners.
 
 ### Crate exports
 
@@ -139,7 +139,6 @@ Feeds reexports from `src/lib.rs`: `FeedsDomain`, `FeedsBroadcast`, `FeedsError`
 ## Scope-local rules
 
 - **Flow registration.** A Messaging `messaging` kind and a Feeds `feeds` kind are registered through `register_configuration`. The Flow registry an application constructs must contain every kind its triggers use; Feeds triggers need `register_feeds_triggers` applied to that registry.
-- **Checked fire.** Feeds dispatches only through `FireCheckedSourceTrigger`, which compares expected kind and typed configuration in the same actor turn. Messaging keeps the unchanged `FireSourceTrigger`.
 - **Identity.** Seen keys carry no source-kind tag. A publisher id equal to another item's article URL collides and is deduplicated as one item. This is accepted (noFix). A publisher id equal to its own permalink is intentionally keyed by that URL.
 - **Silent baseline.** The first successfully ingested body is stored silently and never fires Flows; a `304` does not initialize. Later polls trigger only genuinely new items.
 - **Fencing.** Every asynchronous stage re-checks running state, epoch, enabled state and generation. Stale results are dropped with a warning.

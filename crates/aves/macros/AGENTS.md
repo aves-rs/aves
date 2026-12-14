@@ -69,7 +69,7 @@ generation:
 #[privileged(reason = "Listener control is internal bus-only infrastructure")]
 ```
 
-`aves::domain!` may omit the `service` block for a public-only domain (no privileged operations, no sudo services). It then renders the routing handler with an empty provider set; the privilege-mapping assertions are skipped. Covered by `public_only_domain_renders_handler_and_empty_provider_set` in `tests.rs`.
+`aves::domain!` requires at least one service or routing block. A routing-only domain has an empty provider set.
 
 Privileged variants must be mapped through the Aves domain surface:
 

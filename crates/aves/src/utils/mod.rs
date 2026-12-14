@@ -6,6 +6,7 @@ pub mod database;
 pub mod decimals;
 pub mod errors;
 pub mod integers;
+pub mod net;
 pub mod retry;
 pub mod rolling;
 pub mod series;

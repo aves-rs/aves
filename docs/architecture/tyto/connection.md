@@ -1,31 +1,33 @@
 ---
 title: Tyto Connection Architecture
 type: architecture
-updated: 2026-10-29
+updated: 2026-12-14
 references:
   - crates/tyto/AGENTS.md
   - crates/tyto/src/lib.rs
-  - crates/tyto/src/database.rs
-  - crates/tyto/src/actor.rs
-  - crates/tyto/src/connections.rs
-  - crates/tyto/src/reconciliation.rs
-  - crates/tyto/src/types.rs
+  - crates/tyto/src/messaging/database.rs
+  - crates/tyto/src/messaging/actor.rs
+  - crates/tyto/src/messaging/connections.rs
+  - crates/tyto/src/messaging/reconciliation.rs
+  - crates/tyto/src/messaging/types.rs
   - crates/tyto/migrations/0001_messaging_store.sql
-  - crates/tyto/src/queries/list_connections.sql
-  - crates/tyto/src/queries/create_connection.sql
-  - crates/tyto/src/queries/update_connection.sql
-  - crates/tyto/src/queries/set_connection_enabled.sql
-  - crates/tyto/src/queries/delete_connection.sql
-  - crates/tyto/src/queries/mark_deleted_for_connection.sql
-  - crates/tyto/src/channels/mod.rs
-  - crates/tyto/src/channels/email/plugin.rs
-  - crates/tyto/src/channels/email/connection.rs
-  - crates/tyto/src/channels/email/send.rs
-  - crates/tyto/src/channels/slack/connection.rs
-  - crates/tyto/src/channels/telegram/connection.rs
+  - crates/tyto/src/messaging/queries/list_connections.sql
+  - crates/tyto/src/messaging/queries/create_connection.sql
+  - crates/tyto/src/messaging/queries/update_connection.sql
+  - crates/tyto/src/messaging/queries/set_connection_enabled.sql
+  - crates/tyto/src/messaging/queries/delete_connection.sql
+  - crates/tyto/src/messaging/queries/mark_deleted_for_connection.sql
+  - crates/tyto/src/messaging/channels/mod.rs
+  - crates/tyto/src/messaging/channels/email/plugin.rs
+  - crates/tyto/src/messaging/channels/email/connection.rs
+  - crates/tyto/src/messaging/channels/email/send.rs
+  - crates/tyto/src/messaging/channels/slack/connection.rs
+  - crates/tyto/src/messaging/channels/telegram/connection.rs
 ---
 
 # Tyto Connection Architecture
+
+> Module paths below are relative to `crates/tyto/src/messaging/` unless shown in full.
 
 One stateful `MessagingPlugin` trait owns connect/listen/subscribe/send per
 provider. Each provider module follows the same internal layout. One inflow
@@ -51,7 +53,7 @@ the retired `(listener_type, credential_id, config_key)` tuple is gone.
 
 ## `messages.db` as connection authority
 
-`config_dir/messages.db` (opened by `MessageStore::open` via
+`messages.db` in the Tyto boot data directory (`BootDirectories.data_dir`; opened by `MessageStore::open` via
 `aves::MigrationRunner`, `__peitho_migrations`) owns the
 `messaging_connections` table:
 

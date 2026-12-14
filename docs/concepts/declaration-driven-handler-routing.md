@@ -1,7 +1,7 @@
 ---
 title: Declaration-Driven Handler Routing
 type: concept
-updated: 2026-10-23
+updated: 2026-12-14
 references:
   - crates/aves/macros/src/lib.rs
   - crates/aves/macros/src/domain.rs
@@ -9,7 +9,8 @@ references:
   - crates/aves/macros/src/tests.rs
   - crates/aves/src/config/domain.rs
   - crates/corv/src/discuss/domain.rs
-  - crates/tyto/src/domain.rs
+  - crates/tyto/src/messaging/domain.rs
+  - crates/tyto/src/feeds/domain.rs
   - crates/aves/src/flow/domain.rs
   - crates/kea/src/domain.rs
   - crates/kea/src/handle.rs
@@ -46,6 +47,10 @@ Both public requests and sudo requests use generated `forward_request`: send to 
 ## Projection checker foundation
 
 The generated `check_authenticated_subject_and_capabilities(_projection: &AuthProjection) -> Result<(), ()>` currently returns `Ok(())` and the public branch discards its result. It is intentionally a no-op foundation for future capability policy; future enforcement requires propagating checker failure before this can be called an authorization enforcement point.
+
+## Routing-only declarations
+
+A domain without privileged services still declares at least one routing block. Feeds uses `outbound` for item notifications. The generated handler has an empty provider set (`type ProviderSet = ();`).
 
 ## Known pitfalls
 

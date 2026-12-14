@@ -1,14 +1,14 @@
 ---
 title: MessageNode
 type: concept
-updated: 2026-10-14
+updated: 2026-12-14
 references:
-  - crates/tyto/src/registrations.rs
-  - crates/tyto/src/actor.rs
-  - crates/tyto/src/messaging_nodes.rs
-  - crates/tyto/src/delivery.rs
-  - crates/tyto/src/types.rs
-  - crates/tyto/src/channels/mod.rs
+  - crates/tyto/src/messaging/registrations.rs
+  - crates/tyto/src/messaging/actor.rs
+  - crates/tyto/src/messaging/messaging_nodes.rs
+  - crates/tyto/src/messaging/delivery.rs
+  - crates/tyto/src/messaging/types.rs
+  - crates/tyto/src/messaging/channels/mod.rs
   - crates/aves/src/flow/registration.rs
 ---
 
@@ -17,7 +17,7 @@ references:
 Tyto-owned Aves Flow node kind `MessageNode` sends exactly one outbound message through a persisted messaging connection. It exists so a Flow can notify a Slack channel, Telegram chat, or email recipient as a side effect of automation, using the same retry and history path as `subscription.send` — without introducing a second send API.
 
 ## Key points
-- Registered via `NodeKindRegistration::typed::<MessageNodeConfig, …>` pushed onto the shared `NodeRegistrationSupply` in `Actor::new` (`crates/tyto/src/actor.rs`); one handle shared with PermissionNode.
+- Registered via `NodeKindRegistration::typed::<MessageNodeConfig, …>` pushed onto the shared `NodeRegistrationSupply` in `Actor::new` (`crates/tyto/src/messaging/actor.rs`); one handle shared with PermissionNode.
 - `MessageNodeConfig` carries `connection_id` (UUID), `provider` (Email/Slack/Telegram), provider-specific `destination` (JSON), static `body`, and optional `metadata`; the `body` and `metadata` inputs in the Flow blackboard override the static config at start.
 - Nil `connection_id` is rejected at registration; all three providers are admitted — no provider gating here.
 - Start dispatches `NodeCommand::MessageStart` onto the actor, which records a `node_pending` slot, spawns `send_message` off the actor loop using `for_kind` + `connect` + the existing three-attempt `retry_with_backoff` (10s–60s), and returns `Running` immediately.

@@ -1,0 +1,2 @@
+INSERT INTO feeds (id, url, interval_seconds, enabled, full_text, markdown, raw_retention_kind, raw_retention_days, html_retention_kind, html_retention_days, markdown_retention_kind, markdown_retention_days, generation, initialized, next_poll_at, consecutive_failures, backoff_until, last_outcome, etag, last_modified, last_body_digest, created_at, updated_at)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23);

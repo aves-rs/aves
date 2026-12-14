@@ -1,27 +1,29 @@
 ---
 title: Tyto Send Architecture
 type: architecture
-updated: 2026-10-29
+updated: 2026-12-14
 references:
   - crates/tyto/AGENTS.md
-  - crates/tyto/src/messages.rs
-  - crates/tyto/src/types.rs
-  - crates/tyto/src/actor.rs
-  - crates/tyto/src/delivery.rs
-  - crates/tyto/src/permission_node.rs
-  - crates/tyto/src/database.rs
-  - crates/tyto/src/queries/insert_accepted_send.sql
-  - crates/tyto/src/channels/mod.rs
-  - crates/tyto/src/channels/email/mod.rs
-  - crates/tyto/src/channels/email/send.rs
-  - crates/tyto/src/channels/slack/mod.rs
-  - crates/tyto/src/channels/slack/send.rs
-  - crates/tyto/src/channels/telegram/mod.rs
-  - crates/tyto/src/channels/telegram/send.rs
+  - crates/tyto/src/messaging/messages.rs
+  - crates/tyto/src/messaging/types.rs
+  - crates/tyto/src/messaging/actor.rs
+  - crates/tyto/src/messaging/delivery.rs
+  - crates/tyto/src/messaging/permission_node.rs
+  - crates/tyto/src/messaging/database.rs
+  - crates/tyto/src/messaging/queries/insert_accepted_send.sql
+  - crates/tyto/src/messaging/channels/mod.rs
+  - crates/tyto/src/messaging/channels/email/mod.rs
+  - crates/tyto/src/messaging/channels/email/send.rs
+  - crates/tyto/src/messaging/channels/slack/mod.rs
+  - crates/tyto/src/messaging/channels/slack/send.rs
+  - crates/tyto/src/messaging/channels/telegram/mod.rs
+  - crates/tyto/src/messaging/channels/telegram/send.rs
   - crates/aves/src/utils/retry.rs
 ---
 
 # Tyto Send Architecture
+
+> Module paths below are relative to `crates/tyto/src/messaging/` unless shown in full.
 
 Public `subscription.send` is a mutation that takes a connection-referenced
 `MessagingSenderConfig` plus a `NormalizedMessage`, resolves the connection

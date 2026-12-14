@@ -24,8 +24,7 @@ The Cargo package is `aves_macros`; its source directory is `crates/aves/macros/
   - `From<{VariantName}Input>` impls back to the request enum
   - `{ENUM_NAME}_OPERATIONS` constant with operation descriptors
     (non-privileged, `mcp_eligible: true` only)
-  - A typed `rpc_router()` function returning an `rspc::Router`
-    (privileged variants excluded)
+  - A typed `rpc_router()` function (privileged variants excluded)
   - Typed public dispatchers (`send_{operation}`) and JSON adapters
     (`dispatch_{operation}_json`) for non-privileged operations, returning
     `Result<Output, GeneratedCallError<DomainError>>`
@@ -70,6 +69,8 @@ generation:
 #[privileged(reason = "Listener control is internal bus-only infrastructure")]
 ```
 
+`aves::domain!` requires at least one service or routing block. A routing-only domain has an empty provider set.
+
 Privileged variants must be mapped through the Aves domain surface:
 
 ```rust
@@ -108,7 +109,7 @@ pub enum ConfigResponse {
 ## Boundaries
 
 - Compile-time only — no runtime logic, business logic, or I/O.
-- Generated code requires the consuming crate to have `serde`, `specta`, `rspc`, and `serde_json`.
+- Generated code requires the consuming crate to have `serde`, `specta`, and `serde_json`.
 
 ## Engineering context lookup
 

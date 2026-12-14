@@ -1,18 +1,20 @@
 ---
 title: Tyto Credential Supply Architecture
 type: architecture
-updated: 2026-10-29
+updated: 2026-12-14
 references:
   - crates/tyto/AGENTS.md
-  - crates/tyto/src/domain.rs
-  - crates/tyto/src/messages.rs
-  - crates/tyto/src/types.rs
-  - crates/tyto/src/actor.rs
-  - crates/tyto/src/connections.rs
-  - crates/tyto/src/database.rs
+  - crates/tyto/src/messaging/domain.rs
+  - crates/tyto/src/messaging/messages.rs
+  - crates/tyto/src/messaging/types.rs
+  - crates/tyto/src/messaging/actor.rs
+  - crates/tyto/src/messaging/connections.rs
+  - crates/tyto/src/messaging/database.rs
 ---
 
 # Tyto Credential Supply Architecture
+
+> Module paths below are relative to `crates/tyto/src/messaging/` unless shown in full.
 
 The embedding application's credential owner supplies messaging credentials to Tyto. Tyto holds a
 UUID-keyed memory map of nonserializable zeroizing credentials; only the UUID

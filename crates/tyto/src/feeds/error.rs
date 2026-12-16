@@ -25,6 +25,9 @@ pub enum FeedsError {
     FeedDisabled,
     #[error("feed backoff active until {until}")]
     BackoffActive { until: i64 },
+    /// The Feeds server is stopped and cannot complete a refresh.
+    #[error("feeds server stopped")]
+    ServerStopped,
     #[error("feed item has been purged")]
     ItemPurged,
     #[error("feed parse failed: {reason}")]

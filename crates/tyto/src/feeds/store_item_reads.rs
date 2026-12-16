@@ -57,13 +57,13 @@ impl FeedsStore {
     pub(super) async fn get_item_detail(
         &self,
         item_id: &str,
-    ) -> Result<Option<(ItemRow, Option<Vec<u8>>)>, FeedsStoreError> {
+    ) -> Result<Option<(ItemRow, Option<Vec<u8>>, Option<String>, Option<String>)>, FeedsStoreError> {
         let connection = self.connection().await?;
         let mut rows = connection
             .query(include_str!("queries/items_get.sql"), (item_id,))
             .await?;
         match rows.next().await? {
-            Some(row) => Ok(Some((read_item(&row)?, row.get(11)?))),
+            Some(row) => Ok(Some((read_item(&row)?, row.get(11)?, row.get(12)?, row.get(13)?))),
             None => Ok(None),
         }
     }
@@ -121,7 +121,7 @@ mod tests {
         conn.execute("DELETE FROM feed_snapshot_refs WHERE id = 'r1'", ())
             .await
             .expect("expire discovery ref");
-        let (item, raw) = store
+        let (item, raw, _, _) = store
             .get_item_detail("item")
             .await
             .expect("detail")
@@ -147,7 +147,7 @@ mod tests {
         conn.execute("DELETE FROM feed_snapshot_refs WHERE item_id = 'item'", ())
             .await
             .expect("expire refs");
-        let (item, raw) = store
+        let (item, raw, _, _) = store
             .get_item_detail("item")
             .await
             .expect("detail")

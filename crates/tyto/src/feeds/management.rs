@@ -17,6 +17,7 @@ fn feed_record(row: FeedRow) -> Result<FeedRecord, FeedsError> {
     Ok(FeedRecord {
         id: SpectaUuid(Uuid::parse_str(&row.id).map_err(|_| invalid("invalid stored feed ID"))?),
         url: row.url,
+        title: row.title,
         interval_seconds: u32::try_from(row.interval_seconds).map_err(|_| invalid("invalid stored interval"))?,
         enabled: row.enabled,
         enrichment: FeedEnrichment {
@@ -78,6 +79,7 @@ impl Actor {
         let row = FeedRow {
             id: Uuid::new_v4().to_string(),
             url: input.url,
+            title: None,
             interval_seconds: i64::from(
                 input
                     .interval_seconds
@@ -154,6 +156,7 @@ impl Actor {
         .validate()?;
         let now = (self.clock)();
         if url_changed {
+            row.title = None;
             row.generation = row
                 .generation
                 .checked_add(1)
@@ -202,7 +205,7 @@ impl Actor {
                 .await?
                 .get_item_detail(&item_id)
                 .await?
-                .is_some_and(|(item, _)| item.feed_id == id.to_string())
+                .is_some_and(|(item, _, _, _)| item.feed_id == id.to_string())
             {
                 owned.push(item_id);
             }
@@ -236,7 +239,7 @@ impl Actor {
     }
 
     pub(super) async fn read_feed_item(&mut self, item_id: Uuid) -> Result<FeedsResponse, FeedsError> {
-        let (row, raw_xml) = self
+        let (row, raw_xml, summary_text, body_raw) = self
             .store()
             .await?
             .get_item_detail(&item_id.to_string())
@@ -246,6 +249,10 @@ impl Actor {
         Ok(FeedsResponse::Item {
             item: FeedItemDetail {
                 summary,
+                summary_text,
+                body_raw,
+                body_html: row.html.clone(),
+                body_markdown: row.markdown.clone(),
                 html: row.html,
                 markdown: row.markdown,
                 raw_xml,

@@ -2,18 +2,23 @@ use uuid::Uuid;
 
 use super::database::{FeedsStore, FeedsStoreError};
 
+const UPDATE_TITLE_SQL: &str = include_str!("queries/feeds_update_title.sql");
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NewItem {
     pub(super) key: String,
     pub(super) title: Option<String>,
     pub(super) article_url: Option<String>,
     pub(super) published_at: Option<i64>,
+    pub(super) summary_text: Option<String>,
+    pub(super) body_raw: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct IngestRequest {
     pub(super) feed_id: String,
     pub(super) generation: i64,
+    pub(super) title: Option<String>,
     pub(super) raw: Vec<u8>,
     pub(super) digest: String,
     pub(super) fetched_at: i64,
@@ -56,7 +61,13 @@ impl FeedsStore {
         };
         let previous: Option<String> = row.get(0)?;
         drop(rows);
+        tx.execute(
+            UPDATE_TITLE_SQL,
+            (request.feed_id.as_str(), request.generation, request.title.as_deref()),
+        )
+        .await?;
         if previous.as_deref() == Some(request.digest.as_str()) {
+            tx.commit().await?;
             return Ok(IngestResult {
                 unchanged: true,
                 ..Default::default()
@@ -109,8 +120,8 @@ impl FeedsStore {
             let item_id = if inserted != 0 {
                 let id = Uuid::new_v4().to_string();
                 tx.execute(
-                    "INSERT INTO feed_items (id, feed_id, item_key, title, article_url, published_at, first_seen_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    (id.as_str(), request.feed_id.as_str(), item.key.as_str(), item.title.as_deref(), item.article_url.as_deref(), item.published_at, request.fetched_at),
+                    "INSERT INTO feed_items (id, feed_id, item_key, title, article_url, published_at, first_seen_at, summary_text, body_raw) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    (id.as_str(), request.feed_id.as_str(), item.key.as_str(), item.title.as_deref(), item.article_url.as_deref(), item.published_at, request.fetched_at, item.summary_text.as_deref(), item.body_raw.as_deref()),
                 ).await?;
                 result.new_items.push(NewItemRef {
                     item_id: id.clone(),
@@ -181,6 +192,7 @@ mod tests {
         IngestRequest {
             feed_id: "feed".into(),
             generation: 1,
+            title: None,
             raw: digest.as_bytes().to_vec(),
             digest: digest.into(),
             fetched_at: time,
@@ -190,6 +202,8 @@ mod tests {
                 title: None,
                 article_url: None,
                 published_at: None,
+                summary_text: None,
+                body_raw: None,
             }],
         }
     }
@@ -212,6 +226,55 @@ mod tests {
             .expect("row")
             .get(0)
             .expect("count")
+    }
+
+    #[tokio::test]
+    async fn feed_title_commits_with_items_and_on_unchanged_body() {
+        let (_dir, store) = setup().await;
+        let mut input = request("a", 10);
+        input.title = Some("First".into());
+        assert_eq!(store.ingest(&input).await.unwrap().new_items.len(), 1);
+        assert_eq!(
+            store
+                .get_feed("feed")
+                .await
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("First")
+        );
+
+        input.title = Some("Updated".into());
+        assert!(store.ingest(&input).await.unwrap().unchanged);
+        assert_eq!(store.list_feeds().await.unwrap()[0].title.as_deref(), Some("Updated"));
+
+        input.generation += 1;
+        input.title = None;
+        assert!(store.ingest(&input).await.unwrap().stale);
+        assert_eq!(
+            store
+                .get_feed("feed")
+                .await
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Updated")
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_text_is_stored_separately_from_snapshot() {
+        let (_dir, store) = setup().await;
+        let mut input = request("snapshot xml", 10);
+        input.items[0].summary_text = Some("summary".into());
+        input.items[0].body_raw = Some("entry body".into());
+        let item = store.ingest(&input).await.unwrap().new_items.remove(0);
+        let (_, snapshot, summary, body) = store.get_item_detail(&item.item_id).await.unwrap().unwrap();
+        assert_eq!(snapshot.as_deref(), Some(b"snapshot xml".as_slice()));
+        assert_eq!(summary.as_deref(), Some("summary"));
+        assert_eq!(body.as_deref(), Some("entry body"));
     }
 
     #[tokio::test]

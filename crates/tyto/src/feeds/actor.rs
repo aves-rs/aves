@@ -172,9 +172,7 @@ impl Actor {
         while self.tasks.join_next().await.is_some() {}
         for (_, poll) in self.inflight.drain() {
             for waiter in poll.waiters {
-                let _ = waiter.send(Err(FeedsError::Internal {
-                    reason: "feeds server stopped".into(),
-                }));
+                let _ = waiter.send(Err(FeedsError::ServerStopped));
             }
         }
         self.pending_dispatch.clear();

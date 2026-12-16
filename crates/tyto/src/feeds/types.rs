@@ -50,6 +50,8 @@ pub struct FeedEnrichment {
 pub struct FeedRecord {
     pub id: SpectaUuid,
     pub url: String,
+    /// Title resolved from the feed, if present.
+    pub title: Option<String>,
     pub interval_seconds: u32,
     pub enabled: bool,
     pub enrichment: FeedEnrichment,
@@ -103,6 +105,14 @@ pub struct FeedItemSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, Type, JsonSchema)]
 pub struct FeedItemDetail {
     pub summary: FeedItemSummary,
+    /// Summary embedded in the feed entry, distinct from item metadata.
+    pub summary_text: Option<String>,
+    /// Body embedded in the feed entry, not the retained XML snapshot.
+    pub body_raw: Option<String>,
+    /// Extracted linked-article HTML.
+    pub body_html: Option<String>,
+    /// Converted linked-article Markdown.
+    pub body_markdown: Option<String>,
     pub html: Option<String>,
     pub markdown: Option<String>,
     pub raw_xml: Option<Vec<u8>>,

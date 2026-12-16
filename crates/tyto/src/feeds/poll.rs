@@ -77,9 +77,7 @@ impl Actor {
             return;
         }
         if !self.running {
-            let _ = reply.send(Err(FeedsError::Internal {
-                reason: "feeds server stopped".into(),
-            }));
+            let _ = reply.send(Err(FeedsError::ServerStopped));
             return;
         }
         if let Some(poll) = self.inflight.get_mut(&id) {

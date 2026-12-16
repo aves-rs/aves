@@ -75,9 +75,11 @@ impl MachineIdentityKeyring {
 
     fn initialize_store() -> Result<(), AvesAuthError> {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        keyring::v1::Entry::store_status()
-            .as_ref()
-            .map_err(|error| keyring::Error::PlatformFailure(Box::new(std::io::Error::other(error.to_string()))))?;
+        if keyring_core::get_default_store().is_none() {
+            keyring::v1::Entry::store_status()
+                .as_ref()
+                .map_err(|error| keyring::Error::PlatformFailure(Box::new(std::io::Error::other(error.to_string()))))?;
+        }
 
         #[cfg(target_os = "android")]
         keyring_core::set_default_store(android_native_keyring_store::Store::new()?);

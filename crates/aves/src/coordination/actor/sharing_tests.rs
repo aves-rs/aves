@@ -155,7 +155,7 @@ impl NativeFixture {
             .await
             .unwrap();
         lookup.add_endpoint_info(endpoint.addr());
-        let gossip = iroh_gossip::net::Gossip::builder()
+        let gossip = iroh_gossip::Gossip::builder()
             .max_message_size(limit)
             .spawn(endpoint.clone());
         let blobs = iroh_blobs::store::fs::FsStore::load(root.path().join("blobs"))
@@ -168,7 +168,7 @@ impl NativeFixture {
             PeerConnectivity::new(true),
         );
         let router = Router::builder(endpoint)
-            .accept(iroh_gossip::net::GOSSIP_ALPN, gossip)
+            .accept(iroh_gossip::ALPN, gossip)
             .spawn();
         Self {
             services,

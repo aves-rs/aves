@@ -27,7 +27,7 @@ aves-kea = { path = "crates/kea" }
 agent-client-protocol = { version = "=5.9.0" }
 android-native-keyring-store = { version = "=2.0.0" }
 apple-native-keyring-store = { version = "=1.0.3", features = ["protected"] }
-arc-malachitebft-app-channel = { version = "=0.8.2" } # > 0.9.0 brings in super old js-sys dependency via an old wasm-bindgen dependency
+arc-malachitebft-app-channel = { version = "=0.8.2" } # 0.9.0 brings in super old js-sys dependency via an old wasm-bindgen dependency
 arc-malachitebft-codec = { version = "=0.8.2" }
 arc-malachitebft-config = { version = "=0.8.2" }
 arc-malachitebft-core-consensus = { version = "=0.8.2" }
@@ -62,10 +62,10 @@ futures-util = { version = "=0.3.34" }
 gethostname = { version = "=1.1.0" }
 getrandom = { version = "=0.4.4" }
 hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
-htmd = { version = "=0.7.0" }
+htmd = { version = "=0.8.0" }
 iroh = { version = "=1.7.0" }
-iroh-blobs = { version = "=0.103.1", default-features = false, features = ["fs-store"] }
-iroh-gossip = { version = "=0.101.0" }
+iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-store"] }
+iroh-gossip = { version = "=0.103.0" }
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 keyring = { version = "=4.2.0", features = ["v1"] }
 keyring-core = { version = "=1.1.0" }
@@ -78,9 +78,9 @@ lettre = { version = "=0.11.26", default-features = false, features = [
   "smtp-transport",
   "builder",
 ] }
-mail-parser = { version = "=1.0.5" }
+mail-parser = { version = "=1.0.6" }
 num-integer = { version = "=0.1.47" }
-oxc = { version = "=0.162.0", features = [
+oxc = { version = "=0.163.0", features = [
   "codegen",
   "semantic",
   "transformer",
@@ -92,7 +92,7 @@ quota-core = { git = "https://github.com/cortexkit/insula", tag = "v0.7.0" }
 quote = { version = "=1.0.47" }
 ractor = { version = "=0.15.10", features = ["async-trait"] } # exact version required by malachite
 rand = { version = "=0.10.5" }
-rmcp = { version = "=3.13.0", features = [
+rmcp = { version = "=3.15.0", features = [
   "macros",
   "server",
   "transport-io",
@@ -125,11 +125,11 @@ tokio-stream = { version = "=0.1.19" }
 tokio-util = { version = "=0.7.20" }
 toml = { version = "=1.2.3" }
 tower = { version = "=0.5.3" }
-tracing = { version = "=0.1.44" }
-turbovault-core = { version = "=4.2.1" }
-turbovault-parser = { version = "=4.2.1" }
-turbovault-tools = { version = "=4.2.1" }
-turbovault-vault = { version = "=4.2.1" }
+tracing = { version = "=0.1.45" }
+turbovault-core = { version = "=5.0.0" }
+turbovault-parser = { version = "=5.0.0" }
+turbovault-tools = { version = "=5.0.0" }
+turbovault-vault = { version = "=5.0.0" }
 turso = { version = "=0.8.4", default-features = false }
 url = { version = "=2.5.9" }
 uuid = { version = "=1.29.3", features = ["serde", "v4"] }

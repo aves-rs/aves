@@ -27,7 +27,7 @@ use iroh_blobs::{
         fs::{FsStore, options::Options},
     },
 };
-use iroh_gossip::net::Gossip;
+use iroh_gossip::Gossip;
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc, watch};
 
@@ -170,7 +170,7 @@ impl MachinePeerServices {
         let (endpoint, gossip) = self.transport().await;
         let gossip = gossip.ok_or(PeerPipeError::Cancelled)?;
         let connection = endpoint
-            .connect(peer.public_key(), iroh_gossip::net::GOSSIP_ALPN)
+            .connect(peer.public_key(), iroh_gossip::ALPN)
             .await
             .map_err(|error| PeerPipeError::Stream(Box::new(error)))?;
         let watcher = track_connection(&controller.registry, &connection, NativeProtocol::Gossip)
@@ -310,7 +310,7 @@ struct GossipConnectionHook(Arc<GossipConnections>);
 
 impl EndpointHooks for GossipConnectionHook {
     async fn after_handshake(&self, connection: &Connection) -> AfterHandshakeOutcome {
-        if connection.alpn() != iroh_gossip::net::GOSSIP_ALPN {
+        if connection.alpn() != iroh_gossip::ALPN {
             return AfterHandshakeOutcome::Accept;
         }
         let peer = connection.remote_id();
@@ -1084,7 +1084,7 @@ fn start_router(config: RouterConfig) -> Router {
             },
         )
         .accept(
-            iroh_gossip::net::GOSSIP_ALPN,
+            iroh_gossip::ALPN,
             GatedGossip {
                 gossip,
                 connectivity,

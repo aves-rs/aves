@@ -12,10 +12,7 @@ use arc_malachitebft_engine::{
 use arc_malachitebft_network::{Channel, Multiaddr, PeerId};
 use arc_malachitebft_sync::{InboundRequestId, OutboundFailureReason, OutboundRequestId};
 use futures_util::StreamExt;
-use iroh_gossip::{
-    api::{ApiError as GossipApiError, Event as GossipEvent, GossipTopic},
-    proto::state::TopicId,
-};
+use iroh_gossip::{Error as GossipError, Event as GossipEvent, GossipTopic, TopicId};
 use ractor::{Actor as RactorActor, ActorProcessingErr, ActorRef};
 use tokio::{
     sync::mpsc,
@@ -387,6 +384,7 @@ impl CoordinationNetwork {
                     }
                 }
                 GossipEvent::Lagged => return Err(ChainNetworkError::TopicLagged),
+                _ => continue,
             };
             self.publish_event(event.clone());
             return Ok(event);
@@ -521,7 +519,7 @@ pub enum ChainNetworkError {
     GossipUnavailable,
     /// iroh Gossip failed to join or exchange a message.
     #[error("iroh Gossip failed: {0}")]
-    Gossip(#[from] GossipApiError),
+    Gossip(#[from] GossipError),
     /// A direct neighbor is not currently admitted by Auth.
     #[error("an iroh Gossip neighbor is not currently admitted")]
     PeerNotAdmitted,

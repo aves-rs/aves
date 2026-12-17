@@ -502,7 +502,7 @@ impl NativeFixture {
             .bind()
             .await
             .expect("local endpoint");
-        let gossip = iroh_gossip::net::Gossip::builder().spawn(endpoint.clone());
+        let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
         let blobs = FsStore::load(root.path().join("blobs"))
             .await
             .expect("blob store");
@@ -513,7 +513,7 @@ impl NativeFixture {
             PeerConnectivity::new(enabled),
         );
         let router = Router::builder(endpoint)
-            .accept(iroh_gossip::net::GOSSIP_ALPN, gossip)
+            .accept(iroh_gossip::ALPN, gossip)
             .spawn();
         Self {
             services,

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use iroh::{Endpoint, SecretKey, endpoint::presets, protocol::Router};
 use iroh_blobs::{BlobsProtocol, api::Store as BlobsStore, protocol::ALPN as BLOBS_ALPN, store::fs::FsStore};
-use iroh_gossip::net::{GOSSIP_ALPN, Gossip};
+use iroh_gossip::{ALPN as GOSSIP_ALPN, Gossip};
 
 use crate::machine::{MachinePeerServices, PeerConnectivity};
 

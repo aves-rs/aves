@@ -4,6 +4,15 @@ on:
   release:
     types:
       - published
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing published release tag to resume (e.g. v0.46.0)
+        required: true
+        type: string
+
+concurrency:
+  group: publish-${{ github.event.release.tag_name || inputs.tag }}
 
 permissions:
   contents: read
@@ -12,14 +21,25 @@ permissions:
 jobs:
   publish:
     name: Publish crates
-    if: startsWith(github.event.release.tag_name, 'v')
+    if: startsWith(github.event.release.tag_name || inputs.tag, 'v')
     runs-on: ubuntu-latest
     environment: crates
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
     steps:
+      - name: Verify published release
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" | jq -e '.draft == false'
+
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -37,25 +57,33 @@ jobs:
         id: crates-io
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: Install cargo-release
-        run: |
-          cargo install cargo-release
-
       - name: Publish release crates
+        shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          cargo release "${RELEASE_TAG#v}" \
-            --package aves_macros \
-            --package aves \
-            --package aves-kea \
-            --package aves-corv \
-            --package aves-tyto \
-            --allow-branch HEAD \
-            --no-tag \
-            --no-push \
-            --execute \
-            --no-confirm
+          version=${RELEASE_TAG#v}
+          # Dependency order. aves-utils is git-only.
+          packages=(aves_macros aves aves-kea aves-corv aves-tyto)
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          for package in "${packages[@]}"; do
+            actual=$(jq -er --arg name "$package" '.packages[] | select(.name == $name) | .version' <<< "$metadata")
+            if [[ "$actual" != "$version" ]]; then
+              echo "::error::$package is $actual, expected $version"
+              exit 1
+            fi
+          done
+
+          for package in "${packages[@]}"; do
+            index=$(curl -fsS --retry 3 "https://index.crates.io/av/es/$package")
+            state=$(jq -ers --arg v "$version" '
+              if length == 0 then error("empty crate index")
+              elif any(.[]; .vers == $v and .yanked) then error("version is yanked")
+              elif any(.[]; .vers == $v) then "published"
+              else "missing" end' <<< "$index")
+            if [[ "$state" == published ]]; then
+              echo "Skipping $package $version (already published)"
+              continue
+            fi
+            cargo publish --package "$package"
+          done

@@ -29,7 +29,7 @@ release:
 	direnv exec . bash scripts/release.sh release
 
 publish_release:
-	direnv exec . bash scripts/publish.sh
+	bash scripts/publish.sh
 
 .PHONY: clean
 clean:

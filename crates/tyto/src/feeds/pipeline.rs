@@ -50,6 +50,7 @@ impl Actor {
         let request = IngestRequest {
             feed_id: feed.id.clone(),
             generation: feed.generation,
+            title: parsed.title,
             digest: ingest::body_digest(&body),
             raw: body,
             fetched_at,
@@ -62,6 +63,8 @@ impl Actor {
                     title: item.title,
                     article_url: item.article_url,
                     published_at: item.published_at,
+                    summary_text: item.summary_text,
+                    body_raw: item.body_raw,
                 })
                 .collect(),
         };

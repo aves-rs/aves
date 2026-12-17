@@ -15,10 +15,13 @@ pub(super) struct ParsedItem {
     pub title: Option<String>,
     pub article_url: Option<String>,
     pub published_at: Option<i64>,
+    pub summary_text: Option<String>,
+    pub body_raw: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ParsedFeed {
+    pub title: Option<String>,
     pub items: Vec<ParsedItem>,
 }
 
@@ -64,6 +67,8 @@ fn item(id: String, title: Option<String>, article_url: Option<String>, publishe
         title,
         article_url,
         published_at,
+        summary_text: None,
+        body_raw: None,
     }
 }
 
@@ -82,6 +87,10 @@ pub(super) fn parse_feed(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, Ing
         .map_err(|e| IngestError::Unparseable(e.to_string()))?;
     match feed.feed_type {
         FeedType::RSS2 | FeedType::Atom => Ok(ParsedFeed {
+            title: feed
+                .title
+                .map(|title| title.content)
+                .filter(|title| !title.trim().is_empty()),
             items: feed
                 .entries
                 .into_iter()
@@ -92,12 +101,15 @@ pub(super) fn parse_feed(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, Ing
                         .find(|link| link.rel.as_deref().is_none_or(|rel| rel == "alternate") && link.target.is_none())
                         .and_then(|link| base_url.join(&link.href).ok())
                         .map(|url| url.to_string());
-                    item(
+                    let mut parsed = item(
                         entry.id,
                         entry.title.map(|t| t.content),
                         article_url,
                         entry.published.map(|t| t.timestamp().as_second()),
-                    )
+                    );
+                    parsed.summary_text = entry.summary.map(|text| text.content);
+                    parsed.body_raw = entry.content.and_then(|content| content.body);
+                    parsed
                 })
                 .collect(),
         }),
@@ -186,10 +198,18 @@ fn validate_format(bytes: &[u8]) -> Result<bool, IngestError> {
 fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
     use quick_xml::{encoding::DecodingReader, events::Event, name::ResolveResult, reader::NsReader};
     use std::io::BufReader;
-    type RdfItem = (String, Option<String>, Option<String>, Option<i64>);
+    type RdfItem = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
     const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
     const RSS: &str = "http://purl.org/rss/1.0/";
     const DC: &str = "http://purl.org/dc/elements/1.1/";
+    const CONTENT: &str = "http://purl.org/rss/1.0/modules/content/";
     let mut reader = NsReader::from_reader(DecodingReader::new(BufReader::new(bytes)));
     reader.config_mut().expand_empty_elements = true;
     let mut buffer = Vec::new();
@@ -204,6 +224,8 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
     let mut items = Vec::new();
     let mut root = false;
     let mut rss_content = false;
+    let mut in_channel = false;
+    let mut feed_title = None;
     loop {
         let (namespace, event) = reader
             .read_resolved_event_into(&mut buffer)
@@ -268,12 +290,18 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
                 base_bytes += base_len;
                 bases.push(base.unwrap_or_else(|| parent.clone()));
                 if depth == 2 && ns.as_deref() == Some(RSS) && local == "item" {
-                    current = Some((id, None, None, None));
+                    current = Some((id, None, None, None, None, None));
+                } else if depth == 2 && ns.as_deref() == Some(RSS) && local == "channel" {
+                    in_channel = true;
+                } else if depth == 3 && in_channel && ns.as_deref() == Some(RSS) && local == "title" {
+                    field = Some((depth, 5, String::new()));
                 } else if depth == 3 && current.is_some() {
                     let kind = match (ns.as_deref(), local) {
                         (Some(RSS), "title") => Some(0),
                         (Some(RSS), "link") => Some(1),
                         (Some(DC), "date") => Some(2),
+                        (Some(RSS), "description") => Some(3),
+                        (Some(CONTENT), "encoded") => Some(4),
                         _ => None,
                     };
                     field = kind.map(|kind| (depth, kind, String::new()));
@@ -306,7 +334,9 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
             Event::End(_) => {
                 if field.as_ref().is_some_and(|(d, _, _)| *d == depth) {
                     let (_, kind, text) = field.take().unwrap();
-                    if let Some((_, title, link, published)) = &mut current {
+                    if kind == 5 {
+                        feed_title = (!text.trim().is_empty()).then_some(text);
+                    } else if let Some((_, title, link, published, summary, body)) = &mut current {
                         match kind {
                             0 => *title = (!text.is_empty()).then_some(text),
                             1 => {
@@ -321,14 +351,22 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
                                     .ok()
                                     .map(|date| date.timestamp())
                             }
+                            3 => *summary = (!text.is_empty()).then_some(text),
+                            4 => *body = (!text.is_empty()).then_some(text),
                             _ => unreachable!(),
                         }
                     }
                 }
                 if depth == 2
-                    && let Some((id, title, link, published)) = current.take()
+                    && let Some((id, title, link, published, summary, body)) = current.take()
                 {
-                    items.push(item(id, title, link, published));
+                    let mut parsed = item(id, title, link, published);
+                    parsed.summary_text = summary;
+                    parsed.body_raw = body;
+                    items.push(parsed);
+                }
+                if depth == 2 {
+                    in_channel = false;
                 }
                 if depth == 0 {
                     return Err(IngestError::Unparseable("unexpected XML end".into()));
@@ -346,12 +384,62 @@ fn parse_rdf(bytes: &[u8], base_url: &Url) -> Result<ParsedFeed, IngestError> {
     if !root || depth != 0 || !rss_content {
         return Err(IngestError::Unparseable("not an RSS 1.0 feed".into()));
     }
-    Ok(ParsedFeed { items })
+    Ok(ParsedFeed {
+        title: feed_title,
+        items,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_channel_titles_without_confusing_item_titles() {
+        let base = Url::parse("https://example.org/").unwrap();
+        for xml in [
+            r#"<rss version="2.0"><channel><title>News</title><item><title>Story</title></item></channel></rss>"#,
+            r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>News</title><entry><title>Story</title></entry></feed>"#,
+            r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/"><channel><title>News</title></channel><item><title>Story</title></item></rdf:RDF>"#,
+        ] {
+            assert_eq!(
+                parse_feed(xml.as_bytes(), &base).unwrap().title.as_deref(),
+                Some("News")
+            );
+        }
+        let missing = r#"<rss version="2.0"><channel><item><title>Story</title></item></channel></rss>"#;
+        assert_eq!(parse_feed(missing.as_bytes(), &base).unwrap().title, None);
+    }
+
+    #[test]
+    fn embedded_text_is_optional_for_rss_atom_and_rdf() {
+        let base = Url::parse("https://example.org/").unwrap();
+        let cases = [
+            (
+                r#"<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><item><guid>1</guid><description>summary</description><content:encoded><![CDATA[<p>body</p>]]></content:encoded></item><item><guid>2</guid></item></channel></rss>"#,
+                "summary",
+                "<p>body</p>",
+            ),
+            (
+                r#"<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>1</id><summary>summary</summary><content>body</content></entry><entry><id>2</id></entry></feed>"#,
+                "summary",
+                "body",
+            ),
+            (
+                r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel/><item rdf:about="1"><description>summary</description><content:encoded><![CDATA[<p>body</p>]]></content:encoded></item><item rdf:about="2"/></rdf:RDF>"#,
+                "summary",
+                "<p>body</p>",
+            ),
+        ];
+        for (xml, summary, body) in cases {
+            let parsed = parse_feed(xml.as_bytes(), &base).unwrap();
+            assert_eq!(parsed.items.len(), 2);
+            assert_eq!(parsed.items[0].summary_text.as_deref(), Some(summary));
+            assert_eq!(parsed.items[0].body_raw.as_deref(), Some(body));
+            assert_eq!(parsed.items[1].summary_text, None);
+            assert_eq!(parsed.items[1].body_raw, None);
+        }
+    }
 
     fn nested_rdf(depth: usize, root_base: &str, child_base: &str) -> String {
         let mut xml = format!(

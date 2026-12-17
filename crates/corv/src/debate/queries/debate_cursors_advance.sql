@@ -1,0 +1,1 @@
+INSERT INTO debate_cursors (room_id, participant_id, last_read_sequence) VALUES (?1, ?2, ?3) ON CONFLICT (room_id, participant_id) DO UPDATE SET last_read_sequence = MAX(last_read_sequence, excluded.last_read_sequence);

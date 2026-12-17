@@ -1,0 +1,1 @@
+INSERT INTO debate_participants (id, room_id, discuss_session_id, label, role_names_json, muted, spawn_provenance_json, authorized_workspace_root, active) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, active FROM debate_rooms WHERE id = ?2 AND active = 1;

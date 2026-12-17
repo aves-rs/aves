@@ -1645,7 +1645,7 @@ mod polling {
                 .unwrap();
             assert!(!items.is_empty());
             for item in items {
-                let (_, raw) = actor
+                let (_, raw, _, _) = actor
                     .store()
                     .await
                     .unwrap()
@@ -1993,6 +1993,7 @@ mod retention_clocks {
             .insert_feed(&FeedRow {
                 id: "12345678-1234-4234-8234-123456789abc".into(),
                 url: "https://example.org/feed".into(),
+                title: None,
                 interval_seconds: 900,
                 enabled: true,
                 full_text: true,
@@ -2030,6 +2031,7 @@ mod retention_clocks {
                 feed_id: "12345678-1234-4234-8234-123456789abc".into(),
                 generation: 0,
                 raw: body.as_bytes().to_vec(),
+                title: None,
                 digest: body.into(),
                 fetched_at: now(clock),
                 baseline: false,
@@ -2040,6 +2042,8 @@ mod retention_clocks {
                         title: None,
                         article_url: None,
                         published_at: None,
+                        summary_text: None,
+                        body_raw: None,
                     })
                     .collect(),
             })
@@ -2165,14 +2169,14 @@ mod retention_clocks {
             store.mark_read(&id, now(&clock)).await.unwrap();
             clock.advance(DAY / 2);
             sweep(&store, &clock).await;
-            let (item, raw) = store.get_item_detail(&id).await.unwrap().unwrap();
+            let (item, raw, _, _) = store.get_item_detail(&id).await.unwrap().unwrap();
             let present = [raw.is_some(), item.html.is_some(), item.markdown.is_some()];
             for slot in 0..3 {
                 assert_eq!(present[slot], policies[(rotation + slot) % 3] != policies[1]);
             }
             clock.advance(2 * DAY);
             sweep(&store, &clock).await;
-            let (item, raw) = store.get_item_detail(&id).await.unwrap().unwrap();
+            let (item, raw, _, _) = store.get_item_detail(&id).await.unwrap().unwrap();
             let present = [raw.is_some(), item.html.is_some(), item.markdown.is_some()];
             for slot in 0..3 {
                 assert_eq!(
@@ -2363,7 +2367,7 @@ mod retention_clocks {
         )
         .await;
         sweep(&store, &clock).await;
-        let (item, raw) = store.get_item_detail(&id).await.unwrap().unwrap();
+        let (item, raw, _, _) = store.get_item_detail(&id).await.unwrap().unwrap();
         assert!(raw.is_none() && item.html.is_none());
         assert_eq!(item.markdown.as_deref(), Some("md"));
     }

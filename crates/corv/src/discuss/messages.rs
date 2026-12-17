@@ -55,6 +55,9 @@ pub enum EnsureAttachedSessionOutcome {
 #[aves::bus_requests(marker = DiscussDomain, context = BusRpcContext, root_error = DiscussError, domain_error = DiscussError)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DiscussRequestPayload {
+    /// Read the persisted workspace for a saved session.
+    #[privileged(reason = "saved session workspaces are available only to in-process services")]
+    GetSavedSessionWorkspace { discuss_session_id: DiscussSessionId },
     /// Resolve a verified bus identity to its configured session identity.
     #[privileged(reason = "maps verified bus identities to sessions for application attribution")]
     ResolveSessionIdentity {
@@ -745,6 +748,7 @@ impl DiscussRequestPayload {
 /// Stable operation label for tracing without recording request contents.
 pub(super) fn acp_request_kind(payload: &DiscussRequestPayload) -> &'static str {
     match payload {
+        DiscussRequestPayload::GetSavedSessionWorkspace { .. } => "getSavedSessionWorkspace",
         DiscussRequestPayload::ResolveSessionIdentity { .. } => "resolveSessionIdentity",
         DiscussRequestPayload::GetTokenUsageReport { .. } => "getTokenUsageReport",
         DiscussRequestPayload::GetSpendReport { .. } => "getSpendReport",
@@ -836,6 +840,8 @@ pub(super) fn acp_request_kind(payload: &DiscussRequestPayload) -> &'static str 
 #[aves::bus_responses]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DiscussResponse {
+    /// The saved session's optional working directory.
+    SavedSessionWorkspace { workspace: Option<PathBuf> },
     /// Provider policy schema and emission support.
     ProviderPolicySchema { schema: ProviderPolicySchema },
     /// The result of checking the existing provider attachment.

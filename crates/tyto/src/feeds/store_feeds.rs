@@ -12,6 +12,7 @@ const UPDATE_SETTINGS_SQL: &str = include_str!("queries/feeds_update_settings.sq
 pub(super) struct FeedRow {
     pub(super) id: String,
     pub(super) url: String,
+    pub(super) title: Option<String>,
     pub(super) interval_seconds: i64,
     pub(super) enabled: bool,
     pub(super) full_text: bool,
@@ -57,6 +58,7 @@ pub(super) fn read_feed(row: &Row) -> Result<FeedRow, FeedsStoreError> {
     Ok(FeedRow {
         id: row.get(0)?,
         url: row.get(1)?,
+        title: row.get(23)?,
         interval_seconds: row.get(2)?,
         enabled: row.get::<i64>(3)? != 0,
         full_text: row.get::<i64>(4)? != 0,
@@ -163,7 +165,8 @@ impl FeedsStore {
                     value.etag.clone(),
                     value.last_modified.clone(),
                     value.last_body_digest.clone(),
-                    value.updated_at
+                    value.updated_at,
+                    value.title.clone()
                 ],
             )
             .await?;
@@ -179,6 +182,7 @@ mod tests {
         FeedRow {
             id: "feed-1".into(),
             url: "https://example.org/feed".into(),
+            title: None,
             interval_seconds: 900,
             enabled: true,
             full_text: true,

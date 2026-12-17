@@ -1,0 +1,1 @@
+INSERT INTO debate_rooms (id, question, config_json, status, active, terminal_outcome_json, flow_execution_id, node_execution_id, archived, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);

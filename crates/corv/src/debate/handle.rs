@@ -80,7 +80,8 @@ pub(super) async fn admit(
     while let Some((request, projection)) = requests.recv().await {
         if !matches!(
             &request.payload,
-            DebateRequestPayload::RaiseHand
+            DebateRequestPayload::Listen
+                | DebateRequestPayload::RaiseHand
                 | DebateRequestPayload::LowerHand
                 | DebateRequestPayload::Speak { .. }
                 | DebateRequestPayload::Propose { .. }

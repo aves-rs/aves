@@ -1489,15 +1489,11 @@ async fn ledger_briefing_and_events_exclude_private_session_data() {
 }
 
 #[test]
-fn listen_remains_privileged() {
-    let source = include_str!("../messages.rs");
-    let before = source.split("    Listen,").next().unwrap();
+fn listen_is_published_for_mcp() {
     assert!(
-        before
-            .rsplit("#[privileged")
-            .next()
-            .unwrap()
-            .contains("Listen is withheld")
+        super::super::messages::DEBATE_REQUEST_PAYLOAD_OPERATIONS
+            .iter()
+            .any(|operation| operation.operation == "listen" && operation.mcp_eligible)
     );
 }
 

@@ -28,10 +28,8 @@ pub(super) struct DebateRequest {
 #[aves::bus_requests(marker = DebateDomain, context = BusRpcContext, root_error = DebateError, domain_error = DebateError)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DebateRequestPayload {
-    /// Withheld from MCP and public dispatch until delivery acknowledgment is resolved.
-    /// Activation replaces this attribute with `#[operation]` and removes Listen from
-    /// the `DebateOperatorService` mapping in domain.rs.
-    #[privileged(reason = "Listen is withheld pending transport delivery acknowledgment")]
+    /// Read the room's unread briefing, waiting for an update when nothing is new.
+    #[operation(name = "listen", kind = "mutation", response = ListenOutput, response_variant = "Listen")]
     Listen,
     /// Request a place in the speaking queue.
     #[operation(name = "raiseHand", kind = "mutation", response = RaiseHandOutput, response_variant = "RaiseHand")]
@@ -476,6 +474,7 @@ macro_rules! guidance_hint {
     };
 }
 
+guidance_hint!(listen_hint, Listen);
 guidance_hint!(raise_hand_hint, RaiseHand);
 guidance_hint!(lower_hand_hint, LowerHand);
 guidance_hint!(speak_hint, Speak);
@@ -484,9 +483,14 @@ guidance_hint!(agree_hint, Agree);
 guidance_hint!(disagree_hint, Disagree);
 guidance_hint!(get_proposal_hint, GetProposal);
 
-/// Guidance for the seven published participant operations, using the embedding root error projection.
-pub const fn debate_mcp_guidance<E: 'static>(error: fn(&E) -> McpGuidedError) -> [McpOperationGuidance<E>; 7] {
+/// Participant operation guidance using the embedding root error projection.
+pub const fn debate_mcp_guidance<E: 'static>(error: fn(&E) -> McpGuidedError) -> [McpOperationGuidance<E>; 8] {
     [
+        McpOperationGuidance {
+            operation: "listen",
+            hint: listen_hint,
+            error,
+        },
         McpOperationGuidance {
             operation: "raiseHand",
             hint: raise_hand_hint,

@@ -213,7 +213,7 @@ pub struct DebateParticipantView {
 }
 
 /// A live proposal's identity and title.
-#[derive(Debug, Clone, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DebateProposalSummary {
     /// Proposal identity.
@@ -247,7 +247,7 @@ pub struct DebateProposalView {
 }
 
 /// A room contribution in chronological order.
-#[derive(Debug, Clone, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DebateContribution {
     /// Author of the contribution.
@@ -259,7 +259,7 @@ pub struct DebateContribution {
 }
 
 /// A committed public room ledger entry.
-#[derive(Debug, Clone, Serialize, Deserialize, Type, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum DebateLedgerEntry {
     /// A contribution shared with the room.

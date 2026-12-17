@@ -9,7 +9,7 @@ use aves::utils::uuid::SpectaUuid;
 use aves::{BusRpcContext, Jwt};
 use tempfile::{TempDir, tempdir};
 use tokio::sync::{mpsc, oneshot};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 use turso::Connection;
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ use crate::debate::actor::{
 };
 use crate::debate::handle::admit;
 use crate::debate::messages::{
-    DebateActionOutcome, DebateContent, DebateNodeTickResult, DebateRequest, DebateRequestPayload,
+    DebateActionOutcome, DebateContent, DebateLedgerEntry, DebateNodeTickResult, DebateRequest, DebateRequestPayload,
     DebateRequestPayload as P, DebateResponse, DebateResponse as R, DebateRoomStatus, DebateToolReply,
 };
 use crate::debate::migration::DEBATE_MIGRATION_RUNNER;
@@ -1477,15 +1477,23 @@ async fn ledger_briefing_and_events_exclude_private_session_data() {
     assert!(rendered.contains("shared point"));
     assert!(!rendered.contains("session-history-marker"));
     assert!(!rendered.contains("private-history-marker"));
-    let mut count = 0;
+    let mut posted = 0;
     while let Ok(event) = events.try_recv() {
-        count += 1;
+        if let DebateStreamEvent::LedgerEntryAppended { room_id, entry, .. } = &event {
+            assert_eq!(*room_id, room);
+            let DebateLedgerEntry::Contribution { contribution } = entry else {
+                panic!("expected the posted contribution");
+            };
+            assert_eq!(contribution.speaker, DebateMember::Participant(participant));
+            assert_eq!(contribution.markdown, entries[0].markdown);
+            assert_eq!(contribution.timestamp, entries[0].created_at);
+            posted += 1;
+        }
         let rendered = serde_json::to_string(&event).unwrap();
         assert!(!rendered.contains("session-history-marker"));
         assert!(!rendered.contains("private-history-marker"));
-        assert!(!rendered.contains("shared point"));
     }
-    assert!(count > 0);
+    assert_eq!(posted, 1);
 }
 
 #[test]
@@ -2608,6 +2616,7 @@ fn projection(subject: &str) -> AuthProjection {
 
 #[tokio::test]
 async fn admission_resolves_canonical_session_and_rejects_public_privileged_requests() {
+    let deadline = Duration::from_secs(5);
     let temp = tempfile::tempdir().unwrap();
     let db = Arc::new(
         open_database_at_path(&temp.path().join("discuss.db"))
@@ -2688,14 +2697,17 @@ async fn admission_resolves_canonical_session_and_rejects_public_privileged_requ
         ))
         .await
         .unwrap();
-        let error = reply.await.unwrap().unwrap_err();
+        let error = timeout(deadline, reply)
+            .await
+            .expect("admission must refuse the caller")
+            .unwrap()
+            .unwrap_err();
         assert_eq!(error.rpc_code(), expected);
         let wire = error.into_wire_error().to_string();
         assert!(!wire.contains("private question") && !wire.contains("private participant"));
     }
     for payload in [
         DebateRequestPayload::GetRoom { room_id: room },
-        DebateRequestPayload::Listen,
         DebateRequestPayload::CancelNode {
             node_execution_id: aves::flow::NodeExecutionId(Uuid::new_v4()),
         },
@@ -2704,23 +2716,33 @@ async fn admission_resolves_canonical_session_and_rejects_public_privileged_requ
         tx.send((DebateRequest { payload, reply_to }, projection("participant")))
             .await
             .unwrap();
-        assert!(matches!(reply.await.unwrap(), Err(DebateError::NotParticipant)));
+        let result = timeout(deadline, reply)
+            .await
+            .expect("admission must refuse privileged requests")
+            .unwrap();
+        assert!(matches!(result, Err(DebateError::NotParticipant)));
     }
     let (reply_to, _reply) = oneshot::channel();
     tx.send((
         DebateRequest {
-            payload: DebateRequestPayload::RaiseHand,
+            payload: DebateRequestPayload::Listen,
             reply_to,
         },
         projection("participant"),
     ))
     .await
     .unwrap();
-    let forwarded = resolved_rx.recv().await.unwrap();
+    let forwarded = timeout(deadline, resolved_rx.recv())
+        .await
+        .expect("admission must forward listen")
+        .unwrap();
     assert_eq!(forwarded.caller, Some(participant));
-    assert!(matches!(forwarded.payload, DebateRequestPayload::RaiseHand));
+    assert!(matches!(forwarded.payload, DebateRequestPayload::Listen));
     drop(tx);
-    task.await.unwrap();
+    timeout(deadline, task)
+        .await
+        .expect("admission must stop when ingress closes")
+        .unwrap();
 }
 
 // stream

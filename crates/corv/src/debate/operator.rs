@@ -395,20 +395,26 @@ impl Actor {
             if content.trim().is_empty() {
                 return Err(invalid("Empty comment"));
             }
-            storage::append_ledger(
-                &conn,
-                &LedgerEntry {
-                    room_id,
-                    sequence: 0,
-                    kind: LedgerKind::OperatorComment,
-                    author_id: None,
-                    proposal_id: None,
-                    markdown: content,
-                    created_at: now_ms(),
+            let entry = LedgerEntry {
+                room_id,
+                sequence: 0,
+                kind: LedgerKind::OperatorComment,
+                author_id: None,
+                proposal_id: None,
+                markdown: content,
+                created_at: now_ms(),
+            };
+            storage::append_ledger(&conn, &entry).await?;
+            self.emit_ledger_entry(
+                room_id,
+                DebateLedgerEntry::Contribution {
+                    contribution: DebateContribution {
+                        speaker: DebateMember::User,
+                        timestamp: entry.created_at,
+                        markdown: entry.markdown,
+                    },
                 },
-            )
-            .await?;
-            self.emit_room_changed(room_id, DebateRoomChange::LedgerAppended);
+            );
             self.wake_waiters_without_grant(room_id).await;
             Ok(R::AddOperatorComment {
                 room: operator_view(&conn, room_id).await?,

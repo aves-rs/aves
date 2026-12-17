@@ -1,6 +1,6 @@
 [package]
 name = "aves-utils"
-version = "0.46.1"
+version = "0.46.2"
 repository = "https://github.com/aves-rs/aves"
 description = "Unpublished utility domains for Aves applications, consumed through git"
 authors = { workspace = true }
@@ -21,8 +21,8 @@ tempfile = { workspace = true }
 
 [dependencies]
 # internal: registry versions so git consumers unify with their own Aves crates
-aves = { version = "=0.46.1" }
-aves-corv = { version = "=0.46.1" }
+aves = { version = "=0.46.2" }
+aves-corv = { version = "=0.46.2" }
 
 # external
 aes = { workspace = true }

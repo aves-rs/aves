@@ -14,13 +14,13 @@ use super::messages::{
     CastUserVoteInput, CastUserVoteOutput, DebateBroadcast, DebatePrivilegedAddOperatorComment,
     DebatePrivilegedArchiveRoom, DebatePrivilegedCancelNode, DebatePrivilegedCastUserVote, DebatePrivilegedDeleteRoom,
     DebatePrivilegedEndRoom, DebatePrivilegedGetRoom, DebatePrivilegedGrantMic, DebatePrivilegedListRooms,
-    DebatePrivilegedListen, DebatePrivilegedPauseRoom, DebatePrivilegedReorderQueue, DebatePrivilegedResumeRoom,
-    DebatePrivilegedSetMuted, DebatePrivilegedSetupRoom, DebatePrivilegedStartNode, DebatePrivilegedTickNode,
-    DebateRequest, DebateRequestPayload, DebateSudoServicePrivilegeMapping, DeleteRoomInput, DeleteRoomOutput,
-    EndRoomInput, EndRoomOutput, GetRoomInput, GetRoomOutput, GrantMicInput, GrantMicOutput, ListRoomsInput,
-    ListRoomsOutput, ListenInput, ListenOutput, NodeCancelledOutput, NodeStartedOutput, NodeTickedOutput,
-    PauseRoomInput, PauseRoomOutput, ReorderQueueInput, ReorderQueueOutput, ResumeRoomInput, ResumeRoomOutput,
-    SetMutedInput, SetMutedOutput, SetupRoomInput, SetupRoomOutput, StartNodeInput, TickNodeInput,
+    DebatePrivilegedPauseRoom, DebatePrivilegedReorderQueue, DebatePrivilegedResumeRoom, DebatePrivilegedSetMuted,
+    DebatePrivilegedSetupRoom, DebatePrivilegedStartNode, DebatePrivilegedTickNode, DebateRequest,
+    DebateRequestPayload, DebateSudoServicePrivilegeMapping, DeleteRoomInput, DeleteRoomOutput, EndRoomInput,
+    EndRoomOutput, GetRoomInput, GetRoomOutput, GrantMicInput, GrantMicOutput, ListRoomsInput, ListRoomsOutput,
+    NodeCancelledOutput, NodeStartedOutput, NodeTickedOutput, PauseRoomInput, PauseRoomOutput, ReorderQueueInput,
+    ReorderQueueOutput, ResumeRoomInput, ResumeRoomOutput, SetMutedInput, SetMutedOutput, SetupRoomInput,
+    SetupRoomOutput, StartNodeInput, TickNodeInput,
 };
 use super::types::DebateError;
 
@@ -47,7 +47,6 @@ aves::domain! {
     target = "debate";
 
     pub service DebateOperatorService {
-        Listen => Listen,
         SetupRoom => SetupRoom,
         GetRoom => GetRoom,
         ListRooms => ListRooms,

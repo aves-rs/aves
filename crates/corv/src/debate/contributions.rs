@@ -5,8 +5,8 @@ use tokio::sync::oneshot;
 use super::actor::{Actor, OffLoopResult};
 use super::listen::{room_for, view};
 use super::messages::{
-    DebateActionOutcome, DebateContent, DebateProposalView, DebateResponse, DebateRoomStateView, DebateToolKind,
-    DebateToolReply, resolve_hint,
+    DebateActionOutcome, DebateContent, DebateContribution, DebateLedgerEntry, DebateProposalSummary,
+    DebateProposalView, DebateResponse, DebateRoomStateView, DebateToolKind, DebateToolReply, resolve_hint,
 };
 use super::storage::{self, LedgerEntry, LedgerKind, ProposalRow};
 use super::types::{
@@ -267,7 +267,13 @@ impl Actor {
                 None => {
                     let entry = LedgerEntry { room_id: room, sequence: 0, kind: LedgerKind::Speak, author_id: Some(participant), proposal_id: None, markdown, created_at: received_at };
                     storage::append_ledger(&conn, &entry).await?;
-                    self.emit_room_changed(room, DebateRoomChange::LedgerAppended);
+                    self.emit_ledger_entry(room, DebateLedgerEntry::Contribution {
+                        contribution: DebateContribution {
+                            speaker: DebateMember::Participant(participant),
+                            timestamp: entry.created_at,
+                            markdown: entry.markdown,
+                        },
+                    });
                     DebateActionOutcome::Accepted
                 }
                 Some((title, answer)) => {
@@ -291,9 +297,12 @@ impl Actor {
                     storage::insert_proposal(&tx, &proposal).await?;
                     storage::append_ledger(&tx, &entry).await?;
                     tx.commit().await?;
+                    self.emit_ledger_entry(room, DebateLedgerEntry::Proposal {
+                        proposal: DebateProposalSummary { id, title: proposal.title },
+                        timestamp: entry.created_at,
+                    });
                     self.apply_agreement(room, DebateMember::Participant(participant), id).await?;
                     self.emit_room_changed(room, DebateRoomChange::ProposalChanged);
-                    self.emit_room_changed(room, DebateRoomChange::LedgerAppended);
                     self.emit_room_changed(room, DebateRoomChange::VoteChanged);
                     self.after_proposal_or_vote(room).await?;
                     let proposal = storage::read_proposal(&conn, room, id).await?.ok_or(DebateError::UnknownRoom)?;

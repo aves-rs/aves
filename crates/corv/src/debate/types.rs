@@ -1,4 +1,4 @@
-//! Typed debate identities, policies, outcomes and safe change notifications.
+//! Typed debate identities, policies, outcomes and live room events.
 
 use aves::bus::DispatchContextError;
 use aves::runtime::GeneratedCallError;
@@ -11,6 +11,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::discuss::{DiscussSessionId, DiscussSessionSetup};
+
+use super::messages::DebateLedgerEntry;
 
 /// Failures outside an authorized participant action; never includes room data.
 #[derive(Error, Debug, Clone, Serialize, Deserialize, Type, JsonSchema)]
@@ -369,10 +371,19 @@ pub enum DebateRoomChange {
     Deleted,
 }
 
-/// Redacted invalidation event; consumers fetch authorized room data separately.
+/// Live event for an authorized room subscriber.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum DebateStreamEvent {
+    /// A committed contribution or proposal announcement shared with the room.
+    LedgerEntryAppended {
+        /// Room that owns the entry.
+        room_id: DebateRoomId,
+        /// Strictly increasing per-room stream sequence used to detect missed changes.
+        sequence: u64,
+        /// Entry shown in the operator's room ledger.
+        entry: DebateLedgerEntry,
+    },
     /// One committed room change.
     RoomChanged {
         /// Room whose authorized view should be refreshed.

@@ -11,7 +11,7 @@ use turso::Database;
 
 use crate::discuss::{DiscussSavedWorkspaceService, DiscussSessionId, DiscussStreamingService};
 
-use super::messages::{DebateRequest, DebateRequestPayload, DebateResponse};
+use super::messages::{DebateLedgerEntry, DebateRequest, DebateRequestPayload, DebateResponse};
 use super::migration::DEBATE_MIGRATION_RUNNER;
 use super::types::{
     DebateError, DebateParticipantId, DebateRefusal, DebateRoomChange, DebateRoomId, DebateStreamEvent,
@@ -25,7 +25,7 @@ mod tests;
 pub struct DebateBootOptions {
     /// Directory containing discuss.db.
     pub config_dir: PathBuf,
-    /// Bounded, best-effort room invalidation stream.
+    /// Bounded, best-effort live room stream.
     pub stream_tx: mpsc::Sender<DebateStreamEvent>,
 }
 
@@ -214,18 +214,30 @@ impl Actor {
     }
 
     pub(super) fn emit_room_changed(&mut self, room_id: DebateRoomId, change: DebateRoomChange) {
+        self.emit_room_event(room_id, |sequence| DebateStreamEvent::RoomChanged {
+            room_id,
+            sequence,
+            change,
+        });
+    }
+
+    /// Publish a committed entry on the same sequence as other room changes.
+    pub(super) fn emit_ledger_entry(&mut self, room_id: DebateRoomId, entry: DebateLedgerEntry) {
+        self.emit_room_event(room_id, |sequence| DebateStreamEvent::LedgerEntryAppended {
+            room_id,
+            sequence,
+            entry,
+        });
+    }
+
+    fn emit_room_event(&mut self, room_id: DebateRoomId, event: impl FnOnce(u64) -> DebateStreamEvent) {
         let sequence = self.sequences.entry(room_id).or_default();
         let Some(next) = sequence.checked_add(1) else {
             tracing::error!("Debate room event sequence exhausted");
             return;
         };
         *sequence = next;
-        let event = DebateStreamEvent::RoomChanged {
-            room_id,
-            sequence: next,
-            change,
-        };
-        if let Err(error) = self.stream_tx.try_send(event) {
+        if let Err(error) = self.stream_tx.try_send(event(next)) {
             match error {
                 mpsc::error::TrySendError::Full(_) => tracing::warn!("Debate room event dropped: stream full"),
                 mpsc::error::TrySendError::Closed(_) => tracing::warn!("Debate room event dropped: stream closed"),

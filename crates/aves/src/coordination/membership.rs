@@ -447,7 +447,7 @@ mod tests {
     fn submit(state: &mut CommittedState, domain: DomainId, tx: PendingTransaction) -> Result<(), RejectionReason> {
         let event = tx.event_id().unwrap();
         state
-            .apply_transactions(domain, vec![tx], Height(1))
+            .apply_transactions_with_app(domain, vec![tx], Height(1), None)
             .unwrap();
         state
             .rejected_events

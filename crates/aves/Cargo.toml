@@ -1,6 +1,6 @@
 [package]
 name = "aves"
-version = "0.46.3"
+version = "0.47.0"
 repository = "https://github.com/aves-rs/aves"
 description = "Typed async application runtime with domain messaging, RPC, and durable workflow automation"
 authors = { workspace = true }
@@ -34,7 +34,7 @@ tempfile = { workspace = true }
 
 [dependencies]
 # internal
-aves_macros = { path = "macros", version = "=0.46.3" }
+aves_macros = { path = "macros", version = "=0.47.0" }
 
 # external
 arc-malachitebft-app-channel.workspace = true
@@ -59,7 +59,6 @@ getrandom = { workspace = true }
 hpke = { workspace = true }
 iroh = { workspace = true }
 iroh-blobs = { workspace = true }
-iroh-docs = { workspace = true }
 iroh-gossip = { workspace = true }
 jsonwebtoken = { workspace = true }
 keyring = { workspace = true }

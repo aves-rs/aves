@@ -8,6 +8,7 @@ use arc_malachitebft_core_types::{ThresholdParams, ValidatorSet as _};
 use arc_malachitebft_signing::VerifierExt;
 use sha2::{Digest, Sha256};
 
+use super::application::CoordinationApp;
 use super::membership::OwnerAction;
 use super::persistence::{CoordinationStore, DecidedRow, RecoveryState};
 use super::signing::CoordinationVerifier;
@@ -47,6 +48,7 @@ pub(super) struct ChainOwner {
 
 #[derive(Clone)]
 pub(super) struct CommittedState {
+    pub(super) application: serde_json::Value,
     pub(super) initial_roster: Vec<(PublicKey, u64)>,
     pub(super) roster_history: BTreeMap<u64, Vec<(PublicKey, u64)>>,
     pub(super) roster_owners: BTreeMap<u64, Vec<(PublicKey, UserId)>>,
@@ -82,6 +84,7 @@ pub(super) struct CommittedState {
 impl Default for CommittedState {
     fn default() -> Self {
         Self {
+            application: serde_json::Value::Null,
             initial_roster: Vec::new(),
             roster_history: BTreeMap::new(),
             roster_owners: BTreeMap::new(),
@@ -136,6 +139,7 @@ pub(super) struct ApplicationState {
 /// decided values, and proposal replay data; consensus and transport remain engine-owned.
 pub(super) struct CoordinationApplication {
     pub(super) state: ApplicationState,
+    pub(super) app: Option<Arc<dyn CoordinationApp>>,
     store: Arc<CoordinationStore>,
     pub(super) idle_value_replies: Vec<IdleValueReply>,
 }
@@ -239,7 +243,7 @@ impl CoordinationApplication {
             .load_retired(requested)
             .await?
             .ok_or(CoordinationError::InvalidSnapshot)?;
-        let state = Self::restore_recovery(recovery)?;
+        let state = Self::restore_recovery(recovery, self.app.as_deref())?;
         Self::snapshot_from_state(&state, Some(requested))
     }
 
@@ -316,7 +320,7 @@ impl CoordinationApplication {
                 })
                 .collect(),
         };
-        let mut candidate = Self::restore_recovery(recovery)?;
+        let mut candidate = Self::restore_recovery(recovery, self.app.as_deref())?;
         if candidate.legacy {
             return Err(CoordinationError::LegacyChainReadOnly {
                 domain: snapshot.domain,
@@ -434,16 +438,30 @@ impl CoordinationApplication {
     pub(super) fn with_store(
         store: Arc<CoordinationStore>,
         recovery: Option<RecoveryState>,
+        app: Option<Arc<dyn CoordinationApp>>,
     ) -> Result<Self, CoordinationError> {
         let state = recovery
-            .map(Self::restore_recovery)
+            .map(|recovery| Self::restore_recovery(recovery, app.as_deref()))
             .transpose()?
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                let mut state = ApplicationState::default();
+                state.committed.application = app
+                    .as_ref()
+                    .map_or(serde_json::Value::Null, |app| app.genesis_state());
+                state
+            });
         Ok(Self {
             state,
+            app,
             store,
             idle_value_replies: Vec::new(),
         })
+    }
+
+    pub(super) fn query_application(&self, key: &str) -> Option<serde_json::Value> {
+        self.app
+            .as_ref()?
+            .query(&self.state.committed.application, key)
     }
 
     pub(super) fn get_user(&self, user: UserId) -> Result<Option<UserRecord>, CoordinationError> {
@@ -535,11 +553,12 @@ impl CoordinationApplication {
         state: &ApplicationState,
         value: &ConsensusValue,
         height: Height,
+        app: Option<&dyn CoordinationApp>,
     ) -> Result<(), CoordinationError> {
         let transactions = Self::decode_transactions(value)?;
         let domain = state.domain.ok_or(CoordinationError::NotImplemented)?;
         let mut committed = state.committed.clone();
-        committed.apply_transactions(domain, transactions, height)?;
+        committed.apply_transactions_with_app(domain, transactions, height, app)?;
         Ok(())
     }
 }

@@ -6,7 +6,12 @@ use crate::runtime::{
 };
 use crate::utils::errors::SharedInfraError;
 
+use super::application::CoordinationAppFactory;
 use super::handle::Handle;
+
+/// Optional application factory supplied when constructing the coordination domain.
+#[derive(Clone)]
+pub struct CoordinationAppInput(pub CoordinationAppFactory);
 use super::messages::{
     CoordinationBroadcast, CoordinationPrivilegedSignMachineRecord, CoordinationPrivilegedStartAllServers,
     CoordinationPrivilegedStopAllServers, CoordinationRequest, CoordinationRequestPayload, CoordinationResponse,
@@ -56,6 +61,10 @@ where
             let directories = facade.reader::<BootDirectories>();
             let sync_services = facade.reader::<dyn MachinePeerService>();
             let signing_service = facade.publisher::<dyn CoordinationSigningService>();
+            let app_service = facade.publisher::<super::handle::CoordinationAppService>();
+            let app_factory = facade
+                .input::<CoordinationAppInput>()
+                .map(|input| input.0.clone());
             let bus = facade.bus_mut();
             Box::pin(async move {
                 let data_dir = directories
@@ -63,7 +72,7 @@ where
                     .expect("Config boot directories must be published first")
                     .data_dir
                     .clone();
-                let handle = Handle::new(bus, data_dir, sync_services, signing_service).await;
+                let handle = Handle::new(bus, data_dir, sync_services, signing_service, app_service, app_factory).await;
                 tokio::spawn(handle.run());
             })
         }

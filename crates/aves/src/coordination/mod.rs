@@ -5,6 +5,7 @@
 
 mod abci;
 mod actor;
+mod application;
 mod authority;
 mod chain;
 mod domain;
@@ -22,8 +23,10 @@ mod types;
 
 pub mod messages;
 
-pub use domain::CoordinationDomain;
+pub use application::{ApplicationTransaction, CoordinationApp, CoordinationAppFactory, CoordinationAppRejection};
 pub use domain::CoordinationSigningService;
+pub use domain::{CoordinationAppInput, CoordinationDomain};
+pub use handle::CoordinationAppService;
 pub use messages::{CoordinationBroadcast, CoordinationRequestPayload, CoordinationResponse};
 pub use signing::MachineRecord as SignableMachineRecord;
 pub use types::{

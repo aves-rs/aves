@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     future::Future,
-    path::{Path, PathBuf},
+    path::Path,
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex, OnceLock, Weak,
@@ -12,7 +12,7 @@ use std::{
 };
 
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode, SecretKey,
+    Endpoint, RelayMode, SecretKey,
     endpoint::{
         AfterHandshakeOutcome, Connection, EndpointHooks, PortmapperConfig, RecvStream, SendStream,
         WeakConnectionHandle, presets,
@@ -27,14 +27,9 @@ use iroh_blobs::{
         fs::{FsStore, options::Options},
     },
 };
-use iroh_docs::{
-    NamespaceId,
-    api::{Doc, DocsApi},
-    protocol::Docs,
-};
-use iroh_gossip::net::Gossip;
+use iroh_gossip::Gossip;
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{RwLock, mpsc, watch};
 
 use crate::auth::{
     AUTH_ALPN, AuthAdmissionRegistry, AuthCapability, AuthFirstContactHandler, AuthSudoService, MachineIssuerId,
@@ -46,11 +41,8 @@ use crate::bus::{
 
 /// Native handles rebuilt together when peer connectivity changes.
 pub struct MachineNativeServices {
-    pub docs_api: DocsApi,
     pub endpoint: Endpoint,
     pub gossip: Option<Gossip>,
-    pub open_documents: Mutex<HashMap<NamespaceId, Doc>>,
-    pub sync_peers: Mutex<HashMap<NamespaceId, EndpointAddr>>,
 }
 
 /// Peer transport handles published by the Machine domain.
@@ -178,7 +170,7 @@ impl MachinePeerServices {
         let (endpoint, gossip) = self.transport().await;
         let gossip = gossip.ok_or(PeerPipeError::Cancelled)?;
         let connection = endpoint
-            .connect(peer.public_key(), iroh_gossip::net::GOSSIP_ALPN)
+            .connect(peer.public_key(), iroh_gossip::ALPN)
             .await
             .map_err(|error| PeerPipeError::Stream(Box::new(error)))?;
         let watcher = track_connection(&controller.registry, &connection, NativeProtocol::Gossip)
@@ -230,26 +222,19 @@ impl MachinePeerServices {
     }
 
     #[cfg(test)]
-    pub fn new(blobs: FsStore, docs_api: DocsApi, endpoint: Endpoint, connectivity: PeerConnectivity) -> Self {
-        Self::new_with_gossip(blobs, docs_api, endpoint, None, connectivity)
+    pub fn new(blobs: FsStore, endpoint: Endpoint, connectivity: PeerConnectivity) -> Self {
+        Self::new_with_gossip(blobs, endpoint, None, connectivity)
     }
 
     pub fn new_with_gossip(
         blobs: FsStore,
-        docs_api: DocsApi,
         endpoint: Endpoint,
         gossip: Option<Gossip>,
         connectivity: PeerConnectivity,
     ) -> Self {
         Self {
             blobs,
-            native: Arc::new(RwLock::new(MachineNativeServices {
-                docs_api,
-                endpoint,
-                gossip,
-                open_documents: Mutex::new(HashMap::new()),
-                sync_peers: Mutex::new(HashMap::new()),
-            })),
+            native: Arc::new(RwLock::new(MachineNativeServices { endpoint, gossip })),
             connectivity,
             native_changes: watch::channel(()).0,
         }
@@ -325,7 +310,7 @@ struct GossipConnectionHook(Arc<GossipConnections>);
 
 impl EndpointHooks for GossipConnectionHook {
     async fn after_handshake(&self, connection: &Connection) -> AfterHandshakeOutcome {
-        if connection.alpn() != iroh_gossip::net::GOSSIP_ALPN {
+        if connection.alpn() != iroh_gossip::ALPN {
             return AfterHandshakeOutcome::Accept;
         }
         let peer = connection.remote_id();
@@ -726,9 +711,7 @@ pub struct IrohSubstrate {
     endpoint: Endpoint,
     gossip: Gossip,
     blob_protocol: BlobsProtocol,
-    docs_protocol: Docs,
     connectivity: PeerConnectivity,
-    root: PathBuf,
     secret_key: SecretKey,
     services: MachinePeerServices,
 }
@@ -738,7 +721,6 @@ pub struct RunningIrohSubstrate {
 }
 
 struct ConnectivityController {
-    root: PathBuf,
     secret_key: SecretKey,
     services: MachinePeerServices,
     bus: Option<IrohProtocolHandler>,
@@ -828,9 +810,6 @@ impl IrohSubstrate {
             .map_err(|source| IrohSubstrateError::Blob {
                 source: Box::new(source),
             })?;
-        std::fs::create_dir_all(root.join("flow-workspace-docs")).map_err(|source| IrohSubstrateError::DocsIo {
-            source: Box::new(source),
-        })?;
 
         let endpoint = bind_endpoint(
             secret_key,
@@ -843,15 +822,9 @@ impl IrohSubstrate {
             .max_message_size(64 * 1024 * 1024)
             .spawn(endpoint.clone());
         let blob_store: Store = blobs.clone().into();
-        let docs = Docs::persistent(root.join("flow-workspace-docs"))
-            .spawn(endpoint.clone(), blob_store.clone(), gossip.clone())
-            .await
-            .map_err(|error| IrohSubstrateError::Docs { error })?;
-        let docs_api = docs.api().clone();
         let blob_protocol = BlobsProtocol::new(&blob_store, None);
         let services = MachinePeerServices::new_with_gossip(
             blobs.clone(),
-            docs_api.clone(),
             endpoint.clone(),
             Some(gossip.clone()),
             connectivity.clone(),
@@ -861,9 +834,7 @@ impl IrohSubstrate {
             endpoint,
             gossip,
             blob_protocol,
-            docs_protocol: docs,
             connectivity,
-            root: root.to_path_buf(),
             secret_key: secret_key.clone(),
             services,
         })
@@ -883,10 +854,8 @@ impl IrohSubstrate {
         let Self {
             endpoint,
             blob_protocol,
-            docs_protocol,
             gossip,
             connectivity,
-            root,
             secret_key,
             services,
             ..
@@ -896,7 +865,6 @@ impl IrohSubstrate {
             bus: bus.clone(),
             auth: auth.clone(),
             blobs: blob_protocol,
-            docs: docs_protocol,
             gossip,
             connectivity: connectivity.clone(),
             registry: registry.clone(),
@@ -907,7 +875,6 @@ impl IrohSubstrate {
             secret_key.public(),
         ));
         let controller = Arc::new(ConnectivityController {
-            root,
             secret_key,
             services,
             bus,
@@ -1018,10 +985,7 @@ impl ConnectivityController {
             shutdown_router(router).await?;
         }
         lifecycle.router = None;
-        native.open_documents.lock().await.clear();
-        let sync_peers = native.sync_peers.lock().await.clone();
-
-        match self.reopen(enabled, sync_peers.clone()).await {
+        match self.reopen(enabled).await {
             Ok((replacement, router)) => {
                 if enabled {
                     self.pairing
@@ -1043,7 +1007,7 @@ impl ConnectivityController {
             Err(error) => {
                 // A failed enable must leave local storage usable without opening networking.
                 if enabled {
-                    match self.reopen(false, sync_peers).await {
+                    match self.reopen(false).await {
                         Ok((replacement, router)) => {
                             *native = replacement;
                             lifecycle.router = Some(router);
@@ -1057,11 +1021,7 @@ impl ConnectivityController {
         }
     }
 
-    async fn reopen(
-        &self,
-        enabled: bool,
-        sync_peers: HashMap<NamespaceId, EndpointAddr>,
-    ) -> Result<(MachineNativeServices, Router), IrohSubstrateError> {
+    async fn reopen(&self, enabled: bool) -> Result<(MachineNativeServices, Router), IrohSubstrateError> {
         let endpoint = bind_endpoint(
             &self.secret_key,
             enabled,
@@ -1073,55 +1033,19 @@ impl ConnectivityController {
             .max_message_size(64 * 1024 * 1024)
             .spawn(endpoint.clone());
         let blob_store: Store = self.services.blobs.clone().into();
-        let docs = match Docs::persistent(self.root.join("flow-workspace-docs"))
-            .spawn(endpoint.clone(), blob_store.clone(), gossip.clone())
-            .await
-        {
-            Ok(docs) => docs,
-            Err(error) => {
-                let _ = gossip.shutdown().await;
-                endpoint.close().await;
-                return Err(IrohSubstrateError::Docs { error });
-            }
-        };
         let native = MachineNativeServices {
-            docs_api: docs.api().clone(),
             endpoint: endpoint.clone(),
             gossip: Some(gossip.clone()),
-            open_documents: tokio::sync::Mutex::new(HashMap::new()),
-            sync_peers: tokio::sync::Mutex::new(sync_peers.clone()),
         };
         let router = start_router(RouterConfig {
             endpoint,
             bus: self.bus.clone(),
             auth: self.auth.clone(),
             blobs: BlobsProtocol::new(&blob_store, None),
-            docs,
             gossip,
             connectivity: self.services.connectivity.clone(),
             registry: self.registry.clone(),
         });
-        if enabled {
-            let result = async {
-                for (namespace, source) in sync_peers {
-                    if let Some(document) = native.docs_api.open(namespace).await? {
-                        document.start_sync(vec![source]).await?;
-                        native
-                            .open_documents
-                            .lock()
-                            .await
-                            .insert(namespace, document);
-                    }
-                }
-                Ok::<(), wasmtime::anyhow::Error>(())
-            }
-            .await;
-            if let Err(error) = result {
-                native.endpoint.close().await;
-                shutdown_router(&router).await?;
-                return Err(IrohSubstrateError::Docs { error });
-            }
-        }
         Ok((native, router))
     }
 }
@@ -1131,7 +1055,6 @@ struct RouterConfig {
     bus: Option<IrohProtocolHandler>,
     auth: AuthFirstContactHandler,
     blobs: BlobsProtocol,
-    docs: Docs,
     gossip: Gossip,
     connectivity: PeerConnectivity,
     registry: AuthAdmissionRegistry,
@@ -1143,7 +1066,6 @@ fn start_router(config: RouterConfig) -> Router {
         bus,
         auth,
         blobs,
-        docs,
         gossip,
         connectivity,
         registry,
@@ -1162,14 +1084,13 @@ fn start_router(config: RouterConfig) -> Router {
             },
         )
         .accept(
-            iroh_gossip::net::GOSSIP_ALPN,
+            iroh_gossip::ALPN,
             GatedGossip {
                 gossip,
                 connectivity,
                 registry,
             },
         )
-        .accept(iroh_docs::net::ALPN, docs)
         .spawn()
 }
 
@@ -1245,13 +1166,6 @@ async fn shutdown_router(router: &Router) -> Result<(), IrohSubstrateError> {
 pub enum IrohSubstrateError {
     #[error("failed to open blob store: {source}")]
     Blob {
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-    #[error("failed to open docs store: {error}")]
-    Docs { error: wasmtime::anyhow::Error },
-    #[error("failed to create docs store directory: {source}")]
-    DocsIo {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },

@@ -286,7 +286,7 @@ mod tests {
         let update = signed(body, &machine, domain);
         let tx = PendingTransaction::MemberAuthorityUpdated(update);
         state
-            .apply_transactions(domain, vec![tx], Height(1))
+            .apply_transactions_with_app(domain, vec![tx], Height(1), None)
             .unwrap();
         let authority = current_member_authority(&state, user).unwrap();
         assert_eq!(authority.root, third_key);

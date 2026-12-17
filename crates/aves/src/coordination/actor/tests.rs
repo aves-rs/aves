@@ -89,7 +89,7 @@ fn codec_value() -> ConsensusValue {
 async fn new_actor(config_dir: &std::path::Path) -> Actor {
     let (_sender, receiver) = tokio::sync::mpsc::channel(4);
     let (broadcasts, _broadcast_rx) = tokio::sync::mpsc::channel(4);
-    Actor::new(receiver, config_dir.to_path_buf(), None, None, broadcasts).await
+    Actor::new(receiver, config_dir.to_path_buf(), None, None, broadcasts, None).await
 }
 
 #[tokio::test]
@@ -180,7 +180,7 @@ async fn join_persists_joined_descriptor_without_minting() {
 }
 
 fn activate_host(actor: &mut Actor, domain: DomainId) {
-    let mut abci = super::CoordinationApplication::with_store(actor.store.clone(), None).unwrap();
+    let mut abci = super::CoordinationApplication::with_store(actor.store.clone(), None, None).unwrap();
     abci.activate_chain(domain).unwrap();
     actor.hosts.insert(domain, super::ChainHost::new(abci));
 }
@@ -424,26 +424,20 @@ impl NativeFixture {
             .await
             .unwrap();
         lookup.add_endpoint_info(endpoint.addr());
-        let gossip = iroh_gossip::net::Gossip::builder()
+        let gossip = iroh_gossip::Gossip::builder()
             .max_message_size(64 * 1024 * 1024)
             .spawn(endpoint.clone());
         let blobs = iroh_blobs::store::fs::FsStore::load(root.path().join("blobs"))
             .await
             .unwrap();
-        let docs = iroh_docs::protocol::Docs::memory()
-            .spawn(endpoint.clone(), blobs.clone().into(), gossip.clone())
-            .await
-            .unwrap();
         let services = MachinePeerServices::new_with_gossip(
             blobs,
-            docs.api().clone(),
             endpoint.clone(),
             Some(gossip.clone()),
             PeerConnectivity::new(true),
         );
         let router = Router::builder(endpoint)
-            .accept(iroh_gossip::net::GOSSIP_ALPN, gossip)
-            .accept(iroh_docs::net::ALPN, docs)
+            .accept(iroh_gossip::ALPN, gossip)
             .spawn();
         Self {
             services,
@@ -1088,9 +1082,10 @@ async fn genesis_admission_and_decision_survive_reconstruction() {
         Err(CoordinationError::SignatureInvalid)
     ));
     PendingTransaction::UserRegistered(signed(registration(22, key), &owner, chain.domain))
-        .apply(
+        .apply_with_app(
             &mut actor.hosts.get_mut(&DOMAIN).unwrap().abci.state.committed,
             Height(0),
+            None,
         )
         .expect("commit successor authority");
     let host = &actor.hosts[&DOMAIN];
@@ -1480,7 +1475,7 @@ fn execution_and_schema_authority_are_recorded_as_rejections() {
         DOMAIN,
     ));
     state
-        .apply_transactions(
+        .apply_transactions_with_app(
             DOMAIN,
             vec![
                 registration,
@@ -1491,6 +1486,7 @@ fn execution_and_schema_authority_are_recorded_as_rejections() {
                 rotation,
             ],
             Height(1),
+            None,
         )
         .unwrap();
 
@@ -1505,7 +1501,7 @@ fn execution_and_schema_authority_are_recorded_as_rejections() {
     let accepted = PendingTransaction::ExecutionCreated(signed(created, &rotated, DOMAIN));
     let accepted_id = accepted.event_id().unwrap();
     state
-        .apply_transactions(DOMAIN, vec![wrong, accepted], Height(2))
+        .apply_transactions_with_app(DOMAIN, vec![wrong, accepted], Height(2), None)
         .unwrap();
     assert_eq!(
         state.rejected_events.get(&wrong_id),
@@ -1537,7 +1533,7 @@ fn execution_and_schema_authority_are_recorded_as_rejections() {
     ));
     let schema_id = schema.event_id().unwrap();
     state
-        .apply_transactions(DOMAIN, vec![landed, schema], Height(3))
+        .apply_transactions_with_app(DOMAIN, vec![landed, schema], Height(3), None)
         .unwrap();
     assert_eq!(
         state.rejected_events.get(&landed_id),
@@ -1568,7 +1564,7 @@ fn execution_and_schema_authority_are_recorded_as_rejections() {
         DOMAIN,
     ));
     state
-        .apply_transactions(DOMAIN, vec![authorized_schema], Height(4))
+        .apply_transactions_with_app(DOMAIN, vec![authorized_schema], Height(4), None)
         .unwrap();
     assert_eq!(state.schemas.len(), 1);
     let cancelled = PendingTransaction::ExecutionCancelled(signed(
@@ -1603,7 +1599,7 @@ fn execution_and_schema_authority_are_recorded_as_rejections() {
     ));
     let revoked_id = revoked_creation.event_id().unwrap();
     state
-        .apply_transactions(DOMAIN, vec![cancelled, unbound, revoked_creation], Height(5))
+        .apply_transactions_with_app(DOMAIN, vec![cancelled, unbound, revoked_creation], Height(5), None)
         .unwrap();
     assert_eq!(
         state.rejected_events.get(&cancelled_id),
@@ -1625,7 +1621,7 @@ fn execution_and_schema_authority_are_recorded_as_rejections() {
     ));
     let owner_cancel_id = owner_cancel.event_id().unwrap();
     state
-        .apply_transactions(DOMAIN, vec![owner_cancel], Height(6))
+        .apply_transactions_with_app(DOMAIN, vec![owner_cancel], Height(6), None)
         .unwrap();
     assert!(state.applied_events.contains(&owner_cancel_id));
 }
@@ -1695,9 +1691,10 @@ async fn app_channel_callbacks_propose_decide_and_finalize_signed_records() {
     };
     let key = PublicKey::from(owner.public_key());
     PendingTransaction::UserRegistered(signed(registration(10, key), &owner, domain))
-        .apply(
+        .apply_with_app(
             &mut actor.hosts.get_mut(&domain).unwrap().abci.state.committed,
             Height(0),
+            None,
         )
         .expect("commit successor authority");
     let host = &actor.hosts[&domain];

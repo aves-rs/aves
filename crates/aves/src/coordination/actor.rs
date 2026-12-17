@@ -27,6 +27,8 @@ use crate::machine::MachinePeerService;
 use crate::runtime::ServiceReader;
 
 use super::abci::CoordinationApplication;
+use super::application::CoordinationAppFactory;
+use super::handle::AppCommand;
 use super::messages::{CoordinationBroadcast, CoordinationRequest, CoordinationRequestPayload, CoordinationResponse};
 use super::network::{ApplicationEvent, NetworkAttachment, encode_transaction};
 use super::persistence::CoordinationStore;
@@ -81,8 +83,10 @@ impl ChainHost {
 /// Owns coordination requests and the coordination ABCI application.
 pub(super) struct Actor {
     requests: mpsc::Receiver<CoordinationRequest>,
+    app_requests: Option<mpsc::Receiver<AppCommand>>,
     broadcasts: mpsc::Sender<CoordinationBroadcast>,
     store: Arc<CoordinationStore>,
+    app_factory: Option<CoordinationAppFactory>,
     hosts: HashMap<DomainId, ChainHost>,
     sync_services: Option<Arc<dyn MachinePeerService>>,
     sync_services_reader: Option<ServiceReader<dyn MachinePeerService>>,
@@ -101,6 +105,7 @@ impl Actor {
         sync_services: Option<Arc<dyn MachinePeerService>>,
         admission: Option<AuthAdmissionRegistry>,
         broadcasts: mpsc::Sender<CoordinationBroadcast>,
+        app_factory: Option<CoordinationAppFactory>,
     ) -> Self {
         let store = Arc::new(
             CoordinationStore::open(&config_dir)
@@ -118,15 +123,21 @@ impl Actor {
                 .load(domain)
                 .await
                 .expect("coordination recovery state must load");
-            let abci = CoordinationApplication::with_store(store.clone(), recovery)
-                .expect("coordination ABCI state must restore");
+            let abci = CoordinationApplication::with_store(
+                store.clone(),
+                recovery,
+                app_factory.as_ref().map(|factory| factory()),
+            )
+            .expect("coordination ABCI state must restore");
             hosts.insert(domain, ChainHost::new(abci));
         }
 
         Self {
             requests,
+            app_requests: None,
             broadcasts,
             store,
+            app_factory,
             hosts,
             sync_services,
             sync_services_reader: None,
@@ -140,6 +151,55 @@ impl Actor {
 
     pub(super) fn set_peer_services_reader(&mut self, reader: ServiceReader<dyn MachinePeerService>) {
         self.sync_services_reader = Some(reader);
+    }
+
+    pub(super) fn set_app_service_receiver(&mut self, receiver: mpsc::Receiver<AppCommand>) {
+        self.app_requests = Some(receiver);
+    }
+
+    async fn handle_app_command(&mut self, command: AppCommand) {
+        match command {
+            AppCommand::Sign(domain, body, reply) => {
+                let result = if self.hosts.contains_key(&domain) {
+                    let services = self.peer_services();
+                    super::signing::sign_application(services.as_deref(), domain, body).await
+                } else {
+                    Err(CoordinationError::ChainNotHosted { domain })
+                };
+                let _ = reply.send(result);
+            }
+            AppCommand::Submit(domain, body, reply) => {
+                let result = if let Some(mut host) = self.hosts.remove(&domain) {
+                    let result = self
+                        .submit(&mut host, PendingTransaction::Application(body))
+                        .await;
+                    self.hosts.insert(domain, host);
+                    result.and_then(|response| match response {
+                        CoordinationResponse::TransactionSubmitted { event_id } => Ok(event_id),
+                        _ => Err(CoordinationError::NotImplemented),
+                    })
+                } else {
+                    Err(CoordinationError::ChainNotHosted { domain })
+                };
+                let _ = reply.send(result);
+            }
+            AppCommand::Status(domain, event_id, reply) => {
+                let result = self
+                    .hosts
+                    .get(&domain)
+                    .ok_or(CoordinationError::ChainNotHosted { domain })
+                    .and_then(|host| host.abci.submission_status(event_id));
+                let _ = reply.send(result);
+            }
+            AppCommand::Query(domain, key, reply) => {
+                let result = self
+                    .hosts
+                    .get(&domain)
+                    .ok_or(CoordinationError::ChainNotHosted { domain })
+                    .map(|host| host.abci.query_application(&key));
+                let _ = reply.send(result);
+            }
+        }
     }
 
     fn peer_services(&self) -> Option<Arc<dyn MachinePeerService>> {
@@ -267,7 +327,11 @@ impl Actor {
                 if self.store.load_retired(domain).await?.is_none() {
                     return Err(CoordinationError::ChainNotHosted { domain });
                 }
-                let abci = CoordinationApplication::with_store(self.store.clone(), None)?;
+                let abci = CoordinationApplication::with_store(
+                    self.store.clone(),
+                    None,
+                    self.app_factory.as_ref().map(|factory| factory()),
+                )?;
                 return abci
                     .export_chain_snapshot(Some(domain))
                     .await
@@ -294,7 +358,11 @@ impl Actor {
                     | CoordinationRequestPayload::JoinChain { .. }
             );
         if new_host {
-            let abci = CoordinationApplication::with_store(self.store.clone(), None)?;
+            let abci = CoordinationApplication::with_store(
+                self.store.clone(),
+                None,
+                self.app_factory.as_ref().map(|factory| factory()),
+            )?;
             self.hosts.insert(domain, ChainHost::new(abci));
         }
         let mut host = self
@@ -1450,6 +1518,12 @@ pub(super) async fn run_actor(mut actor: Actor) {
                 }
                 None => break,
             },
+            command = async {
+                match &mut actor.app_requests {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => if let Some(command) = command { actor.handle_app_command(command).await; } else { actor.app_requests = None; },
             changed = async {
                 match native_changes {
                     Some(changes) => changes.changed().await,

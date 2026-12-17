@@ -502,24 +502,18 @@ impl NativeFixture {
             .bind()
             .await
             .expect("local endpoint");
-        let gossip = iroh_gossip::net::Gossip::builder().spawn(endpoint.clone());
+        let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.clone());
         let blobs = FsStore::load(root.path().join("blobs"))
             .await
             .expect("blob store");
-        let docs = iroh_docs::protocol::Docs::memory()
-            .spawn(endpoint.clone(), blobs.clone().into(), gossip.clone())
-            .await
-            .expect("memory docs");
         let services = MachinePeerServices::new_with_gossip(
             blobs,
-            docs.api().clone(),
             endpoint.clone(),
             Some(gossip.clone()),
             PeerConnectivity::new(enabled),
         );
         let router = Router::builder(endpoint)
-            .accept(iroh_gossip::net::GOSSIP_ALPN, gossip)
-            .accept(iroh_docs::net::ALPN, docs)
+            .accept(iroh_gossip::ALPN, gossip)
             .spawn();
         Self {
             services,

@@ -21,7 +21,6 @@ use super::types::{
     FlowWorkspaceMapping, validate_mappings,
 };
 
-const CREATE_EXECUTION_DOCUMENT_SQL: &str = include_str!("queries/create_execution_document.sql");
 const DELETE_EXECUTION_SQL: &str = include_str!("queries/delete_execution.sql");
 const DELETE_FLOW_DEFINITION_REVISIONS_SQL: &str = include_str!("queries/delete-flow-definition-revisions.sql");
 const DELETE_FLOW_EXECUTIONS_SQL: &str = include_str!("queries/delete-flow-executions.sql");
@@ -30,7 +29,6 @@ const DELETE_FLOW_SQL: &str = include_str!("queries/delete-flow.sql");
 const DELETE_FLOW_TRIGGERS_SQL: &str = include_str!("queries/delete-flow-triggers.sql");
 const DELETE_TRIGGER_SQL: &str = include_str!("queries/delete_trigger.sql");
 const DISABLE_FLOW_TRIGGERS_SQL: &str = include_str!("queries/disable_flow_triggers.sql");
-const DOCUMENT_IS_EXCLUSIVE_SQL: &str = include_str!("queries/document-is-exclusive.sql");
 const INSERT_DEFINITION_REVISION_SQL: &str = include_str!("queries/insert_definition_revision.sql");
 const INSERT_FLOW_AUTHORITY_SQL: &str = include_str!("queries/insert_flow_authority.sql");
 const INSERT_FLOW_NODE_SQL: &str = include_str!("queries/insert_flow_node.sql");
@@ -40,7 +38,6 @@ const INSERT_TRIGGER_SQL: &str = include_str!("queries/insert_trigger.sql");
 const LIST_TRIGGERS_SQL: &str = include_str!("queries/list_triggers.sql");
 const LOAD_DEFINITION_REVISION_SQL: &str = include_str!("queries/load_definition_revision.sql");
 const LOAD_DEFINITIONS_SQL: &str = include_str!("queries/load_definitions.sql");
-const LOAD_EXECUTION_DOCUMENT_SQL: &str = include_str!("queries/load_execution_document.sql");
 const LOAD_FLOW_AUTHORITY_SQL: &str = include_str!("queries/load_flow_authority.sql");
 const LOAD_MOBILITY_SNAPSHOT_SQL: &str = include_str!("queries/load_mobility_snapshot.sql");
 const LOAD_MOBILITY_STATES_SQL: &str = include_str!("queries/load_mobility_states.sql");
@@ -63,15 +60,6 @@ pub(super) struct PersistedMobilityState {
     pub(super) destination: Option<FlowMobilityDestination>,
     pub(super) commit: Option<FlowMobilityCommitAcknowledgement>,
     pub(super) activation: Option<FlowActivationAcknowledgement>,
-}
-
-/// Durable identity pair for one execution's local document.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ExecutionDocumentLink {
-    /// Native document namespace identity.
-    pub namespace_id: String,
-    /// Native document author identity.
-    pub author_id: String,
 }
 
 /// Durable Flow catalog and execution projection store.
@@ -185,54 +173,6 @@ impl FlowStore {
         Ok(states)
     }
 
-    /// Persists the document link for an execution.
-    pub async fn create_execution_document(
-        &self,
-        execution_id: FlowExecutionId,
-        link: &ExecutionDocumentLink,
-    ) -> Result<(), FlowError> {
-        let connection = connect_database(&self.database).await?;
-        connection
-            .execute(
-                CREATE_EXECUTION_DOCUMENT_SQL,
-                (
-                    execution_id.0.to_string(),
-                    link.namespace_id.clone(),
-                    link.author_id.clone(),
-                ),
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Loads an execution's document link or returns an execution-not-found error.
-    pub async fn load_execution_document(
-        &self,
-        execution_id: FlowExecutionId,
-    ) -> Result<ExecutionDocumentLink, FlowError> {
-        self.load_execution_document_optional(execution_id)
-            .await?
-            .ok_or(FlowError::ExecutionNotFound)
-    }
-
-    /// Loads an execution's document link if one exists.
-    pub async fn load_execution_document_optional(
-        &self,
-        execution_id: FlowExecutionId,
-    ) -> Result<Option<ExecutionDocumentLink>, FlowError> {
-        let connection = connect_database(&self.database).await?;
-        let mut rows = connection
-            .query(LOAD_EXECUTION_DOCUMENT_SQL, (execution_id.0.to_string(),))
-            .await?;
-        let Some(row) = rows.next().await? else {
-            return Ok(None);
-        };
-        Ok(Some(ExecutionDocumentLink {
-            namespace_id: row.get(0)?,
-            author_id: row.get(1)?,
-        }))
-    }
-
     pub(super) async fn delete_execution(&self, execution_id: FlowExecutionId) -> Result<(), FlowError> {
         let connection = connect_database(&self.database).await?;
         connection
@@ -260,27 +200,6 @@ impl FlowStore {
             .await?;
         transaction.commit().await?;
         Ok(())
-    }
-
-    /// A document is removable only when no other execution still links it.
-    pub async fn document_is_exclusive(
-        &self,
-        namespace_id: &str,
-        author_id: &str,
-        execution_id: FlowExecutionId,
-    ) -> Result<bool, FlowError> {
-        let connection = connect_database(&self.database).await?;
-        let mut rows = connection
-            .query(
-                DOCUMENT_IS_EXCLUSIVE_SQL,
-                (
-                    namespace_id.to_owned(),
-                    author_id.to_owned(),
-                    execution_id.0.to_string(),
-                ),
-            )
-            .await?;
-        Ok(rows.next().await?.is_none())
     }
 
     /// Deletes only rows owned by the transferred Flow, children before their parents.
@@ -607,18 +526,6 @@ impl FlowStore {
         }
         for execution in &snapshot.executions {
             insert_imported_execution(&transaction, execution).await?;
-        }
-        for reference in &snapshot.native_references {
-            transaction
-                .execute(
-                    CREATE_EXECUTION_DOCUMENT_SQL,
-                    (
-                        reference.execution_id.0.to_string(),
-                        reference.document_namespace_id.clone(),
-                        reference.document_author_id.clone(),
-                    ),
-                )
-                .await?;
         }
         transaction
             .execute(UPSERT_MOBILITY_SNAPSHOT_SQL, (flow_id.clone(), payload, revision))

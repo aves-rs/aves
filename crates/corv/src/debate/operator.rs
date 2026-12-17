@@ -371,7 +371,7 @@ impl Actor {
             let rooms = storage::list_rooms(&self.database.connect()?)
                 .await?
                 .into_iter()
-                .filter(|r| !r.archived)
+                .filter(|r| !r.archived && r.flow_execution_id.is_none())
                 .map(|r| DebateRoomSummary {
                     id: r.id,
                     question: r.question,

@@ -205,18 +205,7 @@ impl Actor {
                 }),
             });
         };
-        let mut documents_complete = true;
-        for reference in &snapshot.native_references {
-            if self
-                .store
-                .load_execution_document_optional(reference.execution_id)
-                .await?
-                .is_none()
-            {
-                documents_complete = false;
-                break;
-            }
-        }
+        let documents_complete = true;
         let execution_ids: HashSet<_> = snapshot
             .executions
             .iter()
@@ -392,22 +381,18 @@ impl RuntimeFlowMobilityService {
     }
 }
 
-/// Native execution document and immutable blob references for one Flow execution.
+/// Immutable blob references for one Flow execution.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Type, schemars::JsonSchema)]
 pub struct FlowExecutionNativeReferences {
     /// Execution owning these references.
     pub execution_id: FlowExecutionId,
-    /// Native document namespace identity.
-    pub document_namespace_id: String,
-    /// Native document author identity.
-    pub document_author_id: String,
     /// Immutable code content roots.
     pub code_roots: Vec<ContentAddressedRoot>,
     /// Immutable state content roots.
     pub state_roots: Vec<ContentAddressedRoot>,
     /// Immutable workspace checkpoint, if captured.
     pub workspace_checkpoint: Option<ContentAddressedRoot>,
-    /// Document projection of workspace paths to hashes.
+    /// Workspace paths projected to content hashes.
     pub workspace_entries: BTreeMap<String, ContentHash>,
     /// Imported mapped workspace root, if present.
     pub imported_workspace_root: Option<ContentAddressedRoot>,

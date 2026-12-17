@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::abci::{CommittedState, CoordinationApplication};
+use super::application::{ApplicationTransaction, CoordinationApp, CoordinationAppRejection};
 use super::authority::apply_authority_update;
 use super::membership::{OwnerAction, apply_member_action, apply_owner_action};
 use super::notices::apply_sharing_notice;
@@ -60,6 +61,7 @@ impl RactorActor for ConsensusMessageAdapter {
 /// Admission persists before acknowledgement; application occurs only after Malachite decides.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) enum PendingTransaction {
+    Application(SignedBody<ApplicationTransaction>),
     ChangeRegistered(SignedBody<ChangeRegistered>),
     SharingNotice(Box<SignedBody<SharingNotice>>),
     ShareGrantChanged(SignedBody<ShareGrantChanged>),
@@ -94,6 +96,7 @@ pub(super) enum PendingTransaction {
 impl PendingTransaction {
     pub(super) fn body_json(&self) -> Result<String, CoordinationError> {
         match self {
+            Self::Application(body) => serde_json::to_string(body),
             Self::ChangeRegistered(body) => serde_json::to_string(body),
             Self::SharingNotice(body) => serde_json::to_string(body),
             Self::ShareGrantChanged(body) => serde_json::to_string(body),
@@ -135,6 +138,7 @@ impl PendingTransaction {
 
     pub(super) fn verify_signature(&self, domain: DomainId) -> Result<(), CoordinationError> {
         match self {
+            Self::Application(body) => verify_body(body, domain),
             Self::ChangeRegistered(body) if body.body.domain == domain => verify_body(body, domain),
             Self::ChangeRegistered(_) => Err(CoordinationError::SignatureInvalid),
             Self::SharingNotice(body) if body.body.domain == domain => verify_body(body, domain),
@@ -185,6 +189,7 @@ impl PendingTransaction {
 
     pub(super) fn validate_payload(&self) -> Result<(), CoordinationError> {
         match self {
+            Self::Application(_) => {}
             Self::SchemaActivated(signed) => {
                 serde_json::from_str::<serde_json::Value>(&signed.body.schema)
                     .map_err(|_| CoordinationError::InvalidJson)?;
@@ -197,12 +202,61 @@ impl PendingTransaction {
         Ok(())
     }
 
-    /// Applies a transaction and converts deterministic state conflicts to rejection.
-    pub(super) fn apply(
+    /// Validates an extension payload with the configured application.
+    pub(super) fn validate_application_payload(
+        &self,
+        app: Option<&dyn CoordinationApp>,
+    ) -> Result<(), CoordinationAppRejection> {
+        match self {
+            Self::Application(signed) => app
+                .ok_or(CoordinationAppRejection::InvalidPayload)?
+                .validate_payload(&signed.body.body),
+            _ => Ok(()),
+        }
+    }
+
+    /// Applies an extension transaction against a candidate slot before committing it.
+    pub(super) fn apply_with_app(
         self,
         committed: &mut CommittedState,
         height: Height,
+        app: Option<&dyn CoordinationApp>,
     ) -> Result<ApplyOutcome, CoordinationError> {
+        if let PendingTransaction::Application(signed) = &self {
+            let Some(app) = app else {
+                return Ok(ApplyOutcome::Rejected(RejectionReason::InvalidPayload));
+            };
+            let users = committed
+                .members
+                .keys()
+                .copied()
+                .chain(committed.owner.iter().map(|owner| owner.user));
+            let authorized = users.into_iter().any(|user| {
+                committed
+                    .machines
+                    .keys()
+                    .copied()
+                    .any(|machine| super::signing::machine_belongs_to(committed, user, machine, signed.signer))
+                    || super::authority::current_member_authority(committed, user).is_some_and(|authority| {
+                        authority
+                            .certified_machines
+                            .iter()
+                            .any(|machine| machine.machine_key == signed.signer)
+                    })
+            });
+            if !authorized {
+                return Ok(ApplyOutcome::Rejected(RejectionReason::UnauthorizedSigner));
+            }
+            let mut candidate = committed.application.clone();
+            return Ok(match app.apply(&mut candidate, &signed.body.body, height) {
+                Ok(()) => {
+                    committed.application = candidate;
+                    committed.height = height;
+                    ApplyOutcome::Applied
+                }
+                Err(reason) => ApplyOutcome::Rejected(reason.into()),
+            });
+        }
         if matches!(
             self,
             PendingTransaction::MemberPowerChanged(_) | PendingTransaction::MemberValidatorSplitChanged(_)
@@ -290,6 +344,7 @@ impl PendingTransaction {
     /// Authorizes and applies one transaction to the supplied committed projection.
     fn apply_authorized(self, committed: &mut CommittedState, height: Height) -> Result<(), CoordinationError> {
         match self {
+            PendingTransaction::Application(_) => return Err(CoordinationError::SignatureInvalid),
             PendingTransaction::ChangeRegistered(_) => return Err(CoordinationError::SignatureInvalid),
             PendingTransaction::SharingNotice(_) => return Err(CoordinationError::SignatureInvalid),
             PendingTransaction::ShareGrantChanged(_)
@@ -521,6 +576,15 @@ pub(super) enum RejectionReason {
     StaleRevision,
 }
 
+impl From<CoordinationAppRejection> for RejectionReason {
+    fn from(reason: CoordinationAppRejection) -> Self {
+        match reason {
+            CoordinationAppRejection::InvalidPayload => Self::InvalidPayload,
+            CoordinationAppRejection::ConflictingAction => Self::ConflictingAction,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ApplyOutcome {
     Applied,
@@ -528,12 +592,13 @@ pub(super) enum ApplyOutcome {
 }
 
 impl CommittedState {
-    /// Verifies and applies a batch, retaining the existing replay protection.
-    pub(super) fn apply_transactions(
+    /// Verifies and replays a batch using the supplied extension, if configured.
+    pub(super) fn apply_transactions_with_app(
         &mut self,
         domain: DomainId,
         transactions: Vec<PendingTransaction>,
         height: Height,
+        app: Option<&dyn CoordinationApp>,
     ) -> Result<HashSet<CoordinationEventId>, CoordinationError> {
         let mut applied = HashSet::new();
         for transaction in transactions {
@@ -541,6 +606,19 @@ impl CommittedState {
             if !self.applied_events.contains(&event_id) && !self.rejected_events.contains_key(&event_id) {
                 let outcome = if matches!(transaction, PendingTransaction::Regenesis(_)) {
                     ApplyOutcome::Rejected(RejectionReason::InvalidPayload)
+                } else if let PendingTransaction::Application(_) = &transaction {
+                    if let Err(reason) = transaction.validate_application_payload(app) {
+                        ApplyOutcome::Rejected(reason.into())
+                    } else if let Err(error) = transaction.verify_signature(domain) {
+                        match error {
+                            CoordinationError::SignatureInvalid => {
+                                ApplyOutcome::Rejected(RejectionReason::UnauthorizedSigner)
+                            }
+                            error => return Err(error),
+                        }
+                    } else {
+                        transaction.apply_with_app(self, height, app)?
+                    }
                 } else if let Err(error) = transaction.validate_payload() {
                     match error {
                         CoordinationError::InvalidJson
@@ -556,7 +634,7 @@ impl CommittedState {
                         error => return Err(error),
                     }
                 } else {
-                    transaction.apply(self, height)?
+                    transaction.apply_with_app(self, height, app)?
                 };
                 match outcome {
                     ApplyOutcome::Applied => {
@@ -603,6 +681,8 @@ pub(super) struct IdleValueReply {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct CommittedRecovery {
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub(super) application: serde_json::Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) changes: Vec<((DomainId, [u8; 16]), ChangeRecord)>,
     #[serde(default)]

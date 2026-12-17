@@ -377,7 +377,7 @@ mod tests {
             sig: [0; 64],
         });
         assert_eq!(
-            tx.apply(&mut state, Height(1)).unwrap(),
+            tx.apply_with_app(&mut state, Height(1), None).unwrap(),
             ApplyOutcome::Rejected(RejectionReason::InvalidPayload)
         );
         assert_eq!(derive_roster(&state).unwrap(), before);

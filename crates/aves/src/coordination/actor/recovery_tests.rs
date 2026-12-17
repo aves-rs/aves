@@ -23,7 +23,7 @@ async fn open(path: &std::path::Path) -> CoordinationApplication {
         Some(domain) => store.load(*domain).await.unwrap(),
         None => None,
     };
-    CoordinationApplication::with_store(std::sync::Arc::new(store), recovery).unwrap()
+    CoordinationApplication::with_store(std::sync::Arc::new(store), recovery, None).unwrap()
 }
 
 #[tokio::test]
@@ -45,7 +45,7 @@ async fn recovery_rejects_invalid_requests_and_preserves_retired_pending_on_rest
         enc_epoch: 1,
     };
     PendingTransaction::UserRegistered(signed(registration.clone(), &signer, predecessor))
-        .apply(&mut app.state.committed, Height(0))
+        .apply_with_app(&mut app.state.committed, Height(0), None)
         .unwrap();
     app.save_state(&app.state).await.unwrap();
     let pending = PendingTransaction::UserRegistered(signed(registration, &signer, predecessor));

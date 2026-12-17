@@ -13,6 +13,7 @@ use specta::Type;
 use crate::machine::MachinePeerService;
 
 use super::abci::CommittedState;
+use super::application::ApplicationTransaction;
 use super::authority::current_member_authority;
 use super::transaction::{ApplyOutcome, PendingTransaction, verify_body};
 
@@ -459,6 +460,16 @@ fn sign_body<T: RegisteredTransaction + Serialize>(
         signer: signer.public_key().into(),
         sig: signer.sign(&preimage).0,
     })
+}
+
+pub(super) async fn sign_application(
+    services: Option<&dyn MachinePeerService>,
+    domain: DomainId,
+    body: ApplicationTransaction,
+) -> Result<SignedBody<ApplicationTransaction>, CoordinationError> {
+    let services = services.ok_or(CoordinationError::PeerServicesPending)?;
+    let endpoint = services.transport().await.0;
+    sign_body(domain, body, &ChainSigner::new(endpoint.secret_key().clone()))
 }
 
 pub type ChainPrivateKey = SecretKey;

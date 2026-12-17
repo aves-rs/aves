@@ -17,7 +17,7 @@ async fn application(path: &std::path::Path) -> CoordinationApplication {
         Some(domain) => store.load(*domain).await.unwrap(),
         None => None,
     };
-    CoordinationApplication::with_store(std::sync::Arc::new(store), recovery).unwrap()
+    CoordinationApplication::with_store(std::sync::Arc::new(store), recovery, None).unwrap()
 }
 
 #[tokio::test]

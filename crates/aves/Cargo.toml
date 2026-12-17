@@ -59,7 +59,6 @@ getrandom = { workspace = true }
 hpke = { workspace = true }
 iroh = { workspace = true }
 iroh-blobs = { workspace = true }
-iroh-docs = { workspace = true }
 iroh-gossip = { workspace = true }
 jsonwebtoken = { workspace = true }
 keyring = { workspace = true }

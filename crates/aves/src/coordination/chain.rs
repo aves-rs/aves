@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::abci::{ApplicationState, ChainOwner, CommittedState, CoordinationApplication, StoredGenesis, unique_map};
+use super::application::CoordinationApp;
 use super::messages::{SubmissionRejectionReason, SubmissionStatus};
 use super::persistence::{DecidedRow, PendingRow, ProposalRow, RecoveryState};
 use super::serialization::{canonical_json, decode_chain_network_event, serialize_sync_response};
@@ -362,6 +363,9 @@ impl CoordinationApplication {
         self.ensure_live_rules(domain)?;
         transaction.verify_signature(domain)?;
         transaction.validate_payload()?;
+        transaction
+            .validate_application_payload(self.app.as_deref())
+            .map_err(|_| CoordinationError::InvalidJson)?;
         let event_id = transaction.event_id()?;
         if !self.state.committed.applied_events.contains(&event_id)
             && !self.state.committed.rejected_events.contains_key(&event_id)
@@ -548,9 +552,12 @@ impl CoordinationApplication {
             serde_json::from_slice(&application_bytes).map_err(|_| CoordinationError::Encoding)?;
         let transactions = Self::decode_transactions(&value)?;
         let domain = candidate.domain.ok_or(CoordinationError::NotImplemented)?;
-        let applied = candidate
-            .committed
-            .apply_transactions(domain, transactions, Height(height))?;
+        let applied = candidate.committed.apply_transactions_with_app(
+            domain,
+            transactions,
+            Height(height),
+            self.app.as_deref(),
+        )?;
         super::roster::record_next_roster(&mut candidate.committed, height)
             .map_err(|_| CoordinationError::InvalidValidatorSet)?;
         candidate.committed.height = Height(height);
@@ -627,6 +634,7 @@ impl CoordinationApplication {
             genesis_validators: state.genesis_validators.clone(),
             restream_nonce: state.restream_nonce,
             committed: CommittedRecovery {
+                application: committed.application.clone(),
                 roster_history: committed
                     .roster_history
                     .iter()
@@ -772,7 +780,10 @@ impl CoordinationApplication {
         })
     }
 
-    pub(super) fn restore_recovery(recovery: RecoveryState) -> Result<ApplicationState, CoordinationError> {
+    pub(super) fn restore_recovery(
+        recovery: RecoveryState,
+        app: Option<&dyn CoordinationApp>,
+    ) -> Result<ApplicationState, CoordinationError> {
         let persisted: ApplicationRecovery =
             serde_json::from_str(&recovery.state_json).map_err(|_| CoordinationError::Encoding)?;
         if persisted.domain.is_some() != persisted.genesis_validators.is_some() {
@@ -832,6 +843,9 @@ impl CoordinationApplication {
                 return Err(CoordinationError::Encoding);
             }
             transaction.validate_payload()?;
+            transaction
+                .validate_application_payload(app)
+                .map_err(|_| CoordinationError::InvalidJson)?;
             let event_id = transaction.event_id()?;
             transaction.verify_signature(recovery_domain.ok_or(CoordinationError::Encoding)?)?;
             if !recovered_events.insert(event_id)
@@ -905,7 +919,7 @@ impl CoordinationApplication {
                 if metadata.height.0 != row.height || state.domain.is_none() {
                     return Err(CoordinationError::Encoding);
                 }
-                Self::validate_application_value_in_state(&state, &value, metadata.height)?;
+                Self::validate_application_value_in_state(&state, &value, metadata.height, app)?;
             }
             state.proposals.insert(key, payload);
         }
@@ -934,6 +948,7 @@ impl CoordinationApplication {
             return Err(CoordinationError::Encoding);
         }
         Ok(CommittedState {
+            application: value.application,
             initial_roster: Vec::new(),
             roster_history: unique_map(value.roster_history)?,
             roster_owners: unique_map(value.roster_owners)?,
@@ -1088,7 +1103,12 @@ impl CoordinationApplication {
             }
         };
         let value_bytes = serde_json::to_vec(&proposal.value).map_err(|_| CoordinationError::Encoding)?;
-        let validity = match Self::validate_application_value_in_state(&candidate, &proposal.value, proposal.height) {
+        let validity = match Self::validate_application_value_in_state(
+            &candidate,
+            &proposal.value,
+            proposal.height,
+            self.app.as_deref(),
+        ) {
             Ok(()) => Validity::Valid,
             Err(CoordinationError::SignatureInvalid | CoordinationError::Encoding | CoordinationError::InvalidJson) => {
                 Validity::Invalid
@@ -1180,7 +1200,8 @@ impl CoordinationApplication {
             }
         };
         let mut candidate = self.state.clone();
-        let validity = match Self::validate_application_value_in_state(&candidate, &value, height) {
+        let validity = match Self::validate_application_value_in_state(&candidate, &value, height, self.app.as_deref())
+        {
             Ok(()) => Validity::Valid,
             Err(CoordinationError::SignatureInvalid | CoordinationError::Encoding | CoordinationError::InvalidJson) => {
                 Validity::Invalid
@@ -1344,7 +1365,7 @@ impl CoordinationApplication {
         let domain = state.domain.ok_or(CoordinationError::NotImplemented)?;
         let event_id = transaction.event_id()?;
         let mut committed = state.committed.clone();
-        committed.apply_transactions(domain, vec![transaction], height)?;
+        committed.apply_transactions_with_app(domain, vec![transaction], height, self.app.as_deref())?;
         committed.height = height;
         state.committed = committed;
         state

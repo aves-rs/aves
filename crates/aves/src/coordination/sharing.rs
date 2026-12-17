@@ -492,7 +492,7 @@ mod tests {
     fn apply(state: &mut CommittedState, tx: PendingTransaction) -> ApplyOutcome {
         let event = tx.event_id().unwrap();
         state
-            .apply_transactions(DomainId([1; 32]), vec![tx], Height(1))
+            .apply_transactions_with_app(DomainId([1; 32]), vec![tx], Height(1), None)
             .unwrap();
         state
             .rejected_events

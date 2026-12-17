@@ -43,6 +43,20 @@ use super::super::{
 };
 use super::*;
 
+// The legacy table remains on disk; keep checking that these flows never write links.
+impl FlowStore {
+    async fn legacy_document_row(&self, execution_id: FlowExecutionId) -> Result<Option<()>, FlowError> {
+        let connection = connect_database(&self.database()).await?;
+        let mut rows = connection
+            .query(
+                "SELECT namespace_id, author_id FROM flow_execution_documents WHERE execution_id = ?1",
+                (execution_id.0.to_string(),),
+            )
+            .await?;
+        Ok(rows.next().await?.map(|_| ()))
+    }
+}
+
 #[tokio::test]
 async fn boot_opens_root_database_and_applies_all_registered_migrations() {
     let directory = tempfile::tempdir().unwrap();
@@ -626,7 +640,7 @@ async fn application_takeoff_uses_its_root_without_native_preparation_or_documen
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()
@@ -636,7 +650,7 @@ async fn application_takeoff_uses_its_root_without_native_preparation_or_documen
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()
@@ -653,7 +667,7 @@ async fn application_takeoff_uses_its_root_without_native_preparation_or_documen
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()
@@ -661,7 +675,7 @@ async fn application_takeoff_uses_its_root_without_native_preparation_or_documen
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()
@@ -673,7 +687,7 @@ async fn application_takeoff_uses_its_root_without_native_preparation_or_documen
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()
@@ -1724,7 +1738,7 @@ async fn app_checkpoint_skips_flow_capture_and_allows_symlinks_through_landing()
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()
@@ -1805,7 +1819,7 @@ async fn app_checkpoint_transition_does_not_require_a_flow_document_link() {
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()
@@ -1965,7 +1979,7 @@ async fn app_owned_restart_restores_selected_root_without_native_workspace() {
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()
@@ -1981,7 +1995,7 @@ async fn app_owned_restart_restores_selected_root_without_native_workspace() {
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()
@@ -2051,7 +2065,7 @@ async fn retention_cleanup_replays_landing_then_releases_application_workspace()
     assert!(
         actor
             .store
-            .load_execution_document_optional(execution_id)
+            .legacy_document_row(execution_id)
             .await
             .unwrap()
             .is_none()

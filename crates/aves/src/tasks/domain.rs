@@ -4,6 +4,7 @@ use crate::runtime::{
     ConstructionFacade, DomainCallbacks, DomainDescriptorFactory, DomainFuture, dispatch_lifecycle_request,
 };
 
+use super::StoredScriptSourceReaderHandle;
 use super::client::GuestRpcBindingFactoryHandle;
 use super::handle::Handle;
 use super::messages::{
@@ -64,6 +65,7 @@ where
                 .cloned()
                 .expect("Tasks node registration supply construction input");
             let node_bus = facade.root_context().ingress();
+            let source_reader = facade.input::<StoredScriptSourceReaderHandle>().cloned();
             let future = Handle::new(
                 facade.bus_mut(),
                 sandbox,
@@ -71,6 +73,7 @@ where
                 node_registration_supply,
                 guest_rpc_factory,
                 node_bus,
+                source_reader,
             );
             Box::pin(async move {
                 let handle = future.await;

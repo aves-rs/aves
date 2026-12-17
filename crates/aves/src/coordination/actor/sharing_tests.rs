@@ -29,7 +29,7 @@ fn signed<T: Serialize + RegisteredTransaction>(body: T, signer: &ChainSigner, d
 async fn actor(path: &std::path::Path) -> Actor {
     let (_, requests) = tokio::sync::mpsc::channel(4);
     let (broadcasts, _) = tokio::sync::mpsc::channel(4);
-    Actor::new(requests, path.to_path_buf(), None, None, broadcasts).await
+    Actor::new(requests, path.to_path_buf(), None, None, broadcasts, None).await
 }
 
 async fn genesis(actor: &mut Actor, domain: DomainId, validators: Vec<(PublicKey, u64)>) {
@@ -161,20 +161,14 @@ impl NativeFixture {
         let blobs = iroh_blobs::store::fs::FsStore::load(root.path().join("blobs"))
             .await
             .unwrap();
-        let docs = iroh_docs::protocol::Docs::memory()
-            .spawn(endpoint.clone(), blobs.clone().into(), gossip.clone())
-            .await
-            .unwrap();
         let services = MachinePeerServices::new_with_gossip(
             blobs,
-            docs.api().clone(),
             endpoint.clone(),
             Some(gossip.clone()),
             PeerConnectivity::new(true),
         );
         let router = Router::builder(endpoint)
             .accept(iroh_gossip::net::GOSSIP_ALPN, gossip)
-            .accept(iroh_docs::net::ALPN, docs)
             .spawn();
         Self {
             services,
@@ -243,6 +237,7 @@ async fn native_actor(path: &std::path::Path, fixture: &NativeFixture, registry:
         Some(std::sync::Arc::new(fixture.services.clone())),
         Some(registry),
         broadcasts,
+        None,
     )
     .await
 }

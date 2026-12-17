@@ -256,7 +256,7 @@ mod tests {
             )),
         ];
         state
-            .apply_transactions(personal, transactions, Height(1))
+            .apply_transactions_with_app(personal, transactions, Height(1), None)
             .unwrap();
         let descriptor = signed(
             GenesisDescriptor {
@@ -313,7 +313,7 @@ mod tests {
         let foreign_tx = tx(notice.clone(), &foreign);
         let foreign_id = foreign_tx.event_id().unwrap();
         state
-            .apply_transactions(personal, vec![foreign_tx], Height(2))
+            .apply_transactions_with_app(personal, vec![foreign_tx], Height(2), None)
             .unwrap();
         assert_eq!(
             state.rejected_events.get(&foreign_id),
@@ -321,15 +321,20 @@ mod tests {
         );
         let original = tx(notice.clone(), &machine);
         state
-            .apply_transactions(personal, vec![original.clone()], Height(3))
+            .apply_transactions_with_app(personal, vec![original.clone()], Height(3), None)
             .unwrap();
-        assert_eq!(original.apply(&mut state, Height(4)).unwrap(), ApplyOutcome::Applied);
+        assert_eq!(
+            original
+                .apply_with_app(&mut state, Height(4), None)
+                .unwrap(),
+            ApplyOutcome::Applied
+        );
         let mut conflict = notice.clone();
         conflict.bootstrap.expected_snapshot_hash = RecordHash([14; 32]);
         let conflict_tx = tx(conflict, &machine);
         let conflict_id = conflict_tx.event_id().unwrap();
         state
-            .apply_transactions(personal, vec![conflict_tx], Height(5))
+            .apply_transactions_with_app(personal, vec![conflict_tx], Height(5), None)
             .unwrap();
         assert_eq!(
             state.rejected_events.get(&conflict_id),
@@ -341,13 +346,15 @@ mod tests {
         response.response = Some(SharingResponse::Accept);
         assert_eq!(
             tx(response.clone(), &machine)
-                .apply(&mut state, Height(6))
+                .apply_with_app(&mut state, Height(6), None)
                 .unwrap(),
             ApplyOutcome::Applied
         );
         response.revision = 1;
         assert_eq!(
-            tx(response, &machine).apply(&mut state, Height(7)).unwrap(),
+            tx(response, &machine)
+                .apply_with_app(&mut state, Height(7), None)
+                .unwrap(),
             ApplyOutcome::Rejected(RejectionReason::ConflictingAction)
         );
     }

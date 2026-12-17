@@ -28,6 +28,8 @@ mod types;
 mod fixtures;
 
 pub(crate) use ast::resolve_script_limits;
+#[cfg(test)]
+pub(crate) use mcp::FlowMcpPorts;
 
 pub use adapter::OwnerLifecycleResult;
 pub use ast::{
@@ -36,7 +38,7 @@ pub use ast::{
 };
 pub use blackboard::{BoundInputs, BoundOutputs};
 pub use cron::{CronExpression, CronTriggerConfig, FlowTriggerRecord};
-pub use database::{ExecutionDocumentLink, FlowStore};
+pub use database::FlowStore;
 pub use domain::{FlowControlService, FlowDomain, FlowTriggerSourceService};
 pub use graph::{FlowGraph, FlowGraphAst, GraphNode};
 pub use hook::{

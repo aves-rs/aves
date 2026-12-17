@@ -1,0 +1,1 @@
+INSERT INTO debate_ledger (room_id, sequence, kind, author_id, markdown, created_at, proposal_id) SELECT ?1, COALESCE(MAX(sequence), 0) + 1, ?2, ?3, ?4, ?5, ?6 FROM debate_ledger WHERE room_id = ?1 RETURNING sequence;

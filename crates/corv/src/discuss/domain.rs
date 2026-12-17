@@ -23,16 +23,17 @@ use super::messages::{
     DiscussPrivilegedCancelAgentExecution, DiscussPrivilegedCancelElicitation, DiscussPrivilegedCancelSession,
     DiscussPrivilegedCancelTurn, DiscussPrivilegedChangeSessionWorkingDir, DiscussPrivilegedCreateCustomMcp,
     DiscussPrivilegedDeleteCustomMcp, DiscussPrivilegedDisposeInspector, DiscussPrivilegedEnsureAttachedSession,
-    DiscussPrivilegedExportSessionHistory, DiscussPrivilegedImportCustomAgentFromUrl,
-    DiscussPrivilegedImportCustomSkillFromUrl, DiscussPrivilegedInstallProviderConfig,
-    DiscussPrivilegedRemoveProviderConfig, DiscussPrivilegedReserveInspector, DiscussPrivilegedResolveSessionIdentity,
-    DiscussPrivilegedSendUserTurn, DiscussPrivilegedSetProviderManagedConfig, DiscussPrivilegedStartAgent,
-    DiscussPrivilegedStartInspector, DiscussPrivilegedTickAgent, DiscussPrivilegedUnassignMcp,
-    DiscussPrivilegedUpdateCustomMcp, DiscussRequest, DiscussRequestPayload, DiscussResponse,
-    DiscussSudoServicePrivilegeMapping, DisposeInspectorInput, EnsureAttachedSessionInput, ExportSessionHistoryInput,
-    GetCustomAgentOutput, GetCustomSkillOutput, ImportCustomAgentFromUrlInput, ImportCustomSkillFromUrlInput,
-    InstallProviderConfigInput, RemoveProviderConfigInput, ReserveInspectorInput, ReserveInspectorOutput,
-    ResolveSessionIdentityInput, SendUserTurnInput, SessionHistoryOutput, SessionIdentityResolvedOutput,
+    DiscussPrivilegedExportSessionHistory, DiscussPrivilegedGetSavedSessionWorkspace,
+    DiscussPrivilegedImportCustomAgentFromUrl, DiscussPrivilegedImportCustomSkillFromUrl,
+    DiscussPrivilegedInstallProviderConfig, DiscussPrivilegedRemoveProviderConfig, DiscussPrivilegedReserveInspector,
+    DiscussPrivilegedResolveSessionIdentity, DiscussPrivilegedSendUserTurn, DiscussPrivilegedSetProviderManagedConfig,
+    DiscussPrivilegedStartAgent, DiscussPrivilegedStartInspector, DiscussPrivilegedTickAgent,
+    DiscussPrivilegedUnassignMcp, DiscussPrivilegedUpdateCustomMcp, DiscussRequest, DiscussRequestPayload,
+    DiscussResponse, DiscussSudoServicePrivilegeMapping, DisposeInspectorInput, EnsureAttachedSessionInput,
+    ExportSessionHistoryInput, GetCustomAgentOutput, GetCustomSkillOutput, GetSavedSessionWorkspaceInput,
+    ImportCustomAgentFromUrlInput, ImportCustomSkillFromUrlInput, InstallProviderConfigInput,
+    RemoveProviderConfigInput, ReserveInspectorInput, ReserveInspectorOutput, ResolveSessionIdentityInput,
+    SavedSessionWorkspaceOutput, SendUserTurnInput, SessionHistoryOutput, SessionIdentityResolvedOutput,
     SetProviderManagedConfigInput, StartAgentInput, StartInspectorInput, SuccessOutput, TickAgentInput,
     UnassignMcpInput, UpdateCustomMcpInput,
 };
@@ -51,6 +52,7 @@ pub(super) struct DiscussKernelServices {
     pub(super) auth_service: ServiceReader<dyn AuthSudoService>,
     pub(super) streaming_service: ServicePublisher<dyn DiscussStreamingService>,
     pub(super) identity_service: ServicePublisher<dyn DiscussIdentityService>,
+    pub(super) saved_workspace_service: ServicePublisher<dyn DiscussSavedWorkspaceService>,
     pub(super) provider_config_service: ServicePublisher<dyn DiscussProviderConfigSudoService>,
     pub(super) workspace_copy_source_port: ServicePublisher<WorkspaceCopySourcePort>,
     pub(super) agent_node_lifecycle_service: ServicePublisher<dyn DiscussAgentNodeLifecycleService>,
@@ -91,6 +93,10 @@ aves::domain! {
 
     pub service DiscussIdentityService {
         ResolveSessionIdentity => SessionIdentityResolved,
+    }
+
+    pub service DiscussSavedWorkspaceService {
+        GetSavedSessionWorkspace => SavedSessionWorkspace,
     }
 
     pub service DiscussProviderConfigSudoService {
@@ -196,6 +202,7 @@ where
                 auth_service: facade.reader(),
                 streaming_service: facade.publisher(),
                 identity_service: facade.publisher(),
+                saved_workspace_service: facade.publisher(),
                 provider_config_service: facade.publisher(),
                 workspace_copy_source_port: facade.publisher(),
                 agent_node_lifecycle_service: facade.publisher(),

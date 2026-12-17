@@ -51,6 +51,7 @@ pub use catalog_types::{AgentThemeColor, InstalledAssetKind};
 pub use discovery::{
     DiscoveredProvider, DiscoveryOutcome, DiscoverySource, ProviderEnvironment, ProviderLaunch, discover_providers,
 };
+pub(crate) use domain::DiscussSavedWorkspaceService;
 pub use domain::{DiscussDomain, DiscussIdentityService, DiscussProviderConfigSudoService, DiscussStreamingService};
 pub use elicitation::{
     DiscussElicitationAnswer, DiscussElicitationClassification, DiscussElicitationRequestPayload,
@@ -97,6 +98,7 @@ pub use messages::{
     dispatch_start_provider, dispatch_start_server, dispatch_stop_provider, dispatch_stop_server,
     dispatch_unarchive_session, send_new_session,
 };
+pub(crate) use messages::{GetSavedSessionWorkspaceInput, SavedSessionWorkspaceOutput};
 pub use plugins::install_team_at_root;
 pub use policy::{
     EmissionScope, EmittedTarget, LevelSupport, MemberPolicy, PolicyEmissionState, PolicyEntry, PolicyLevel,

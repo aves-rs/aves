@@ -1,5 +1,22 @@
+mod debate;
 mod decide;
 mod discuss;
+
+pub use debate::{
+    AddOperatorCommentInput, AddOperatorCommentOutput, ArchiveRoomInput, ArchiveRoomOutput, CancelNodeInput,
+    CastUserVoteInput, CastUserVoteOutput, DebateActionOutcome, DebateBootOptions, DebateBroadcast, DebateContent,
+    DebateContribution, DebateDomain, DebateEndKind, DebateError, DebateLedgerEntry, DebateMember, DebateNodeConfig,
+    DebateNodeLifecycleService, DebateNodeTickResult, DebateOperatorParticipant, DebateOperatorRoomView,
+    DebateOperatorService, DebateOutcome, DebateParticipantId, DebateParticipantSelection, DebateParticipantSession,
+    DebateParticipantView, DebatePolicyCombinator, DebateProposalId, DebateProposalSummary, DebateProposalView,
+    DebateRefusal, DebateRole, DebateRolePolicy, DebateRoleRule, DebateRoomChange, DebateRoomConfig, DebateRoomId,
+    DebateRoomStateView, DebateRoomStatus, DebateRoomSummary, DebateStreamEvent, DebateToolReply, DeleteRoomInput,
+    DeleteRoomOutput, EndRoomInput, EndRoomOutput, GetRoomInput, GetRoomOutput, GrantMicInput, GrantMicOutput,
+    ListRoomsInput, ListRoomsOutput, ListenInput, ListenOutput, NodeCancelledOutput, NodeStartedOutput,
+    NodeTickedOutput, PauseRoomInput, PauseRoomOutput, ReorderQueueInput, ReorderQueueOutput, ResumeRoomInput,
+    ResumeRoomOutput, SetMutedInput, SetMutedOutput, SetupRoomInput, SetupRoomOutput, StartNodeInput, TickNodeInput,
+    debate_guided_error, debate_mcp_guidance, debate_operation_descriptors_with_root_error, debate_specta_operations,
+};
 
 pub use decide::{
     AskBoolInput, AskChoiceInput, AskScoreInput, BoolAnswer, BoolOutput, BoolQuestion, ChoiceAnswer, ChoiceOutput,

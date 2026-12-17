@@ -1,0 +1,1 @@
+INSERT INTO debate_mic (room_id, holder_id, granted_at, window_seconds, interrupted_grant) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (room_id) DO UPDATE SET holder_id = excluded.holder_id, granted_at = excluded.granted_at, window_seconds = excluded.window_seconds, interrupted_grant = excluded.interrupted_grant;

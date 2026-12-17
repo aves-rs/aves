@@ -627,6 +627,17 @@ impl Actor {
                 | DiscussRequestPayload::InstallTeamAndStartSession { .. }
         );
         let result: Result<DiscussResponse, DiscussError> = match payload {
+            DiscussRequestPayload::GetSavedSessionWorkspace { discuss_session_id } => {
+                async {
+                    let conn = self.persistence.acquire_connection().await?;
+                    let row = load_discuss_session(&conn, &discuss_session_id.to_string())
+                        .await?
+                        .ok_or(DiscussError::SessionNotFound { discuss_session_id })?;
+                    let workspace = row.session_cwd_json.as_deref().map(from_str).transpose()?;
+                    Ok(DiscussResponse::SavedSessionWorkspace { workspace })
+                }
+                .await
+            }
             DiscussRequestPayload::ResolveSessionIdentity {
                 issuer,
                 subject,

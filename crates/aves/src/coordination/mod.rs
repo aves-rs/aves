@@ -6,41 +6,33 @@
 mod abci;
 mod actor;
 mod application;
-mod authority;
 mod chain;
 mod domain;
 mod handle;
-mod membership;
 mod network;
-mod notices;
 mod persistence;
 mod roster;
 mod serialization;
-mod sharing;
 mod signing;
 mod transaction;
 mod types;
 
 pub mod messages;
 
-pub use application::{ApplicationTransaction, CoordinationApp, CoordinationAppFactory, CoordinationAppRejection};
+pub use application::{
+    ApplicationTransaction, CommitCandidate, CoordinationApp, CoordinationAppFactory, CoordinationAppRejection,
+    MachineRecordEnvelope, MachineSigningPlan, NeutralBookkeeping, NeutralEventSets, ParticipantKeys, PayloadOutcome,
+    PendingPayload, RejectionReason, RestoredState, SuccessorPlan, ValidatorInputs,
+};
+pub use chain::validate_validator_roster;
 pub use domain::CoordinationSigningService;
 pub use domain::{CoordinationAppInput, CoordinationDomain};
 pub use handle::CoordinationAppService;
 pub use messages::{CoordinationBroadcast, CoordinationRequestPayload, CoordinationResponse};
-pub use signing::MachineRecord as SignableMachineRecord;
+pub use roster::roster_from_inputs;
 pub use types::{
-    AUTHORITY_RULES_VERSION, Acceptance, BlobHash, ChainHalted, ChainKind, ChainPolicyChanged, ChainPolicyRecord,
-    ChainRecord, ChangeRecord, ChangeRegistered, CommittedSnapshot, CoordinationError, CoordinationEventId,
-    CoordinationExecutionId, CoordinationFlowId, DomainId, EffectiveValidator, EncKey, EnvelopeAddition, EnvelopeRef,
-    ExecutionCancelled, ExecutionCreated, ExecutionLanded, ExecutionRecord, GenesisDescriptor, GenesisFingerprint,
-    Height, Invitation, InvitationId, InvitationRecord, MachineBound, MachineId, MachineRecord, MachineRegistered,
-    MachineUnbound, MemberAuthority, MemberAuthorityUpdated, MemberIdentityProof, MemberMachineCertUpdate,
-    MemberMachineSelfRegistration, MemberPowerChanged, MemberPowerRecord, MemberRecord, MemberRemoved, MemberStatus,
-    MemberValidatorSplitChanged, MemberValidatorSplitRecord, MembershipDecision, OwnerRegistration, PublicKey,
-    PublicationEnvelopeRef, PublicationRecord, PublishedRecordRef, RecordAttestation, RecordHash, Regenesis,
-    RegisteredTransaction, SchemaActivated, ScopedPublicationKey, ShareGrantChanged, ShareScope, SharingBootstrap,
-    SharingDecision, SharingNotice, SharingNoticeKey, SharingNoticeRecord, SharingNoticeState, SharingResponse,
-    SignedBody, SnapshotDecided, SourceProof, StoryPublished, UserEncRotated, UserId, UserRecord, UserRegistered,
-    UserRevoked, UserRootRotated, UserSuccessorLinked, ValidatorSet, ValidatorSplitPart, VerificationReport,
+    AUTHORITY_RULES_VERSION, BlobHash, ChainHalted, ChainKind, ChainRecord, CommittedSnapshot, CoordinationError,
+    CoordinationEventId, CoordinationExecutionId, CoordinationFlowId, DomainId, EffectiveValidator, EncKey,
+    GenesisDescriptor, GenesisFingerprint, Height, InvitationId, MachineId, PublicKey, RecordHash,
+    RegisteredTransaction, SignedBody, SnapshotDecided, UserId, ValidatorSet,
 };

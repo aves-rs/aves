@@ -9,20 +9,20 @@ use crate::runtime::{ServicePublisher, ServiceReader};
 use crate::utils::buffers::DEFAULT_BUFFER_SIZE;
 
 use super::actor::{Actor, run_actor};
-use super::application::{ApplicationTransaction, CoordinationAppFactory};
+use super::application::{CoordinationAppFactory, MachineRecordEnvelope};
 use super::domain::{
     CoordinationDomain, CoordinationGeneratedHandler, CoordinationLifecycleServiceImpl, CoordinationSigningService,
     CoordinationSigningServiceImpl,
 };
 use super::messages::SubmissionStatus;
 use super::messages::{CoordinationBroadcast, CoordinationRequest};
-use super::types::{CoordinationError, CoordinationEventId, DomainId, SignedBody};
+use super::types::{CoordinationError, CoordinationEventId, DomainId};
 use crate::utils::errors::SharedInfraError;
 
 pub(super) enum AppCommand {
     Submit(
         DomainId,
-        SignedBody<ApplicationTransaction>,
+        serde_json::Value,
         oneshot::Sender<Result<CoordinationEventId, CoordinationError>>,
     ),
     Status(
@@ -37,8 +37,8 @@ pub(super) enum AppCommand {
     ),
     Sign(
         DomainId,
-        ApplicationTransaction,
-        oneshot::Sender<Result<SignedBody<ApplicationTransaction>, CoordinationError>>,
+        MachineRecordEnvelope,
+        oneshot::Sender<Result<(Vec<u8>, CoordinationEventId), CoordinationError>>,
     ),
 }
 
@@ -70,12 +70,12 @@ impl CoordinationAppService {
             })?
     }
 
-    /// Signs an application transaction with the local machine key.
-    pub async fn sign(
+    /// Signs an application-authorized machine record with the local machine key.
+    pub async fn sign_machine_record(
         &self,
         domain: DomainId,
-        body: ApplicationTransaction,
-    ) -> Result<SignedBody<ApplicationTransaction>, CoordinationError> {
+        body: MachineRecordEnvelope,
+    ) -> Result<(Vec<u8>, CoordinationEventId), CoordinationError> {
         self.call(|reply| AppCommand::Sign(domain, body, reply))
             .await
     }
@@ -84,14 +84,14 @@ impl CoordinationAppService {
     pub async fn submit(
         &self,
         domain: DomainId,
-        body: SignedBody<ApplicationTransaction>,
+        body: serde_json::Value,
     ) -> Result<CoordinationEventId, CoordinationError> {
         self.call(|reply| AppCommand::Submit(domain, body, reply))
             .await
     }
 
     /// Reads the durable submission disposition.
-    pub async fn submission_status(
+    pub async fn status(
         &self,
         domain: DomainId,
         event_id: CoordinationEventId,
@@ -129,7 +129,7 @@ where
         sync_services: ServiceReader<dyn MachinePeerService>,
         signing_service: ServicePublisher<dyn CoordinationSigningService>,
         app_service: ServicePublisher<CoordinationAppService>,
-        app_factory: Option<CoordinationAppFactory>,
+        app_factory: CoordinationAppFactory,
     ) -> Self {
         let admission = bus.admission_registry();
         let channels = bus.register::<CoordinationDomain, CoordinationRequest, CoordinationBroadcast>();

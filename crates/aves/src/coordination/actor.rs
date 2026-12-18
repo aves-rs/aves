@@ -34,10 +34,10 @@ use super::network::{ApplicationEvent, NetworkAttachment, encode_transaction};
 use super::persistence::CoordinationStore;
 use super::serialization::CoordinationJsonCodec;
 use super::signing::{CoordinationSigner, CoordinationVerifier};
-use super::transaction::{ConsensusMessageAdapter, PendingTransaction};
+use super::transaction::ConsensusMessageAdapter;
 use super::types::{
-    CoordinationContext, CoordinationError, CoordinationNodeConfig, DomainId, PublicKey, Regenesis,
-    SharingNoticeRecord, SignedBody,
+    ChainRecord, CoordinationContext, CoordinationError, CoordinationEventId, CoordinationNodeConfig, DomainId,
+    PublicKey,
 };
 
 struct HostEvent {
@@ -86,7 +86,7 @@ pub(super) struct Actor {
     app_requests: Option<mpsc::Receiver<AppCommand>>,
     broadcasts: mpsc::Sender<CoordinationBroadcast>,
     store: Arc<CoordinationStore>,
-    app_factory: Option<CoordinationAppFactory>,
+    app_factory: CoordinationAppFactory,
     hosts: HashMap<DomainId, ChainHost>,
     sync_services: Option<Arc<dyn MachinePeerService>>,
     sync_services_reader: Option<ServiceReader<dyn MachinePeerService>>,
@@ -105,7 +105,7 @@ impl Actor {
         sync_services: Option<Arc<dyn MachinePeerService>>,
         admission: Option<AuthAdmissionRegistry>,
         broadcasts: mpsc::Sender<CoordinationBroadcast>,
-        app_factory: Option<CoordinationAppFactory>,
+        app_factory: CoordinationAppFactory,
     ) -> Self {
         let store = Arc::new(
             CoordinationStore::open(&config_dir)
@@ -123,12 +123,13 @@ impl Actor {
                 .load(domain)
                 .await
                 .expect("coordination recovery state must load");
-            let abci = CoordinationApplication::with_store(
-                store.clone(),
-                recovery,
-                app_factory.as_ref().map(|factory| factory()),
-            )
-            .expect("coordination ABCI state must restore");
+            let app = app_factory();
+            let mut abci = CoordinationApplication::with_store(store.clone(), app, None);
+            if let Some(recovery) = recovery {
+                abci.state = CoordinationApplication::restore_startup(recovery, abci.app.as_ref())
+                    .expect("coordination ABCI state must restore");
+            }
+            abci.app.on_install(domain);
             hosts.insert(domain, ChainHost::new(abci));
         }
 
@@ -159,25 +160,42 @@ impl Actor {
 
     async fn handle_app_command(&mut self, command: AppCommand) {
         match command {
-            AppCommand::Sign(domain, body, reply) => {
-                let result = if self.hosts.contains_key(&domain) {
-                    let services = self.peer_services();
-                    super::signing::sign_application(services.as_deref(), domain, body).await
+            AppCommand::Sign(domain, record, reply) => {
+                let services = self.peer_services();
+                let result = if let Some(host) = self.hosts.get(&domain) {
+                    let pending: Vec<_> = host
+                        .abci
+                        .state
+                        .pending
+                        .iter()
+                        .map(|(id, p)| (*id, p.payload.clone()))
+                        .collect();
+                    super::signing::sign_machine_record(
+                        services.as_deref(),
+                        host.abci.app.as_ref(),
+                        domain,
+                        record,
+                        true,
+                        &pending,
+                    )
+                    .await
                 } else {
-                    Err(CoordinationError::ChainNotHosted { domain })
+                    let app = (self.app_factory)();
+                    super::signing::sign_machine_record(services.as_deref(), app.as_ref(), domain, record, false, &[])
+                        .await
                 };
                 let _ = reply.send(result);
             }
             AppCommand::Submit(domain, body, reply) => {
                 let result = if let Some(mut host) = self.hosts.remove(&domain) {
-                    let result = self
-                        .submit(&mut host, PendingTransaction::Application(body))
-                        .await;
-                    self.hosts.insert(domain, host);
-                    result.and_then(|response| match response {
-                        CoordinationResponse::TransactionSubmitted { event_id } => Ok(event_id),
-                        _ => Err(CoordinationError::NotImplemented),
-                    })
+                    let result = if host.abci.app.authorize_successor(&body).is_ok() {
+                        self.regenesis(&mut host, body).await
+                    } else {
+                        self.submit(&mut host, body).await
+                    };
+                    self.hosts
+                        .insert(host.abci.state.domain.unwrap_or(domain), host);
+                    result
                 } else {
                     Err(CoordinationError::ChainNotHosted { domain })
                 };
@@ -196,7 +214,11 @@ impl Actor {
                     .hosts
                     .get(&domain)
                     .ok_or(CoordinationError::ChainNotHosted { domain })
-                    .map(|host| host.abci.query_application(&key));
+                    .map(|host| {
+                        host.abci
+                            .app
+                            .query(&host.abci.state.committed.application, &key)
+                    });
                 let _ = reply.send(result);
             }
         }
@@ -247,66 +269,15 @@ impl Actor {
             });
         }
         let domain = match &payload {
-            CoordinationRequestPayload::SubmitChangeRegistered { domain, .. }
-            | CoordinationRequestPayload::ListChanges { domain }
-            | CoordinationRequestPayload::GetChange { domain, .. }
-            | CoordinationRequestPayload::GetEffectiveRoster { domain, .. }
+            CoordinationRequestPayload::GetEffectiveRoster { domain, .. }
             | CoordinationRequestPayload::SignMachineRecord { domain, .. }
-            | CoordinationRequestPayload::SubmitShareGrantChanged { domain, .. }
-            | CoordinationRequestPayload::SubmitStoryPublished { domain, .. }
-            | CoordinationRequestPayload::SubmitEnvelopeAddition { domain, .. }
-            | CoordinationRequestPayload::SubmitVerificationReport { domain, .. }
-            | CoordinationRequestPayload::ListShareGrants { domain, .. }
-            | CoordinationRequestPayload::ListPublications { domain }
-            | CoordinationRequestPayload::GetPublication { domain, .. }
-            | CoordinationRequestPayload::ListEnvelopeAdditions { domain, .. }
-            | CoordinationRequestPayload::ListVerificationReports { domain }
             | CoordinationRequestPayload::StartServer { domain }
             | CoordinationRequestPayload::StopServer { domain }
             | CoordinationRequestPayload::Genesis { domain, .. }
             | CoordinationRequestPayload::ExportSnapshot { domain }
             | CoordinationRequestPayload::AdoptSnapshot { domain, .. }
-            | CoordinationRequestPayload::RegisterCollectiveOwner { domain, .. }
-            | CoordinationRequestPayload::SubmitInvitation { domain, .. }
-            | CoordinationRequestPayload::SubmitMembershipDecision { domain, .. }
-            | CoordinationRequestPayload::SubmitSharingNotice { domain, .. }
-            | CoordinationRequestPayload::ListSharingNotices { domain, .. }
-            | CoordinationRequestPayload::GetSharingNotice { domain, .. }
-            | CoordinationRequestPayload::SubmitMemberRemoved { domain, .. }
-            | CoordinationRequestPayload::SubmitMemberPowerChanged { domain, .. }
-            | CoordinationRequestPayload::SubmitMemberValidatorSplitChanged { domain, .. }
-            | CoordinationRequestPayload::SubmitChainPolicyChanged { domain, .. }
-            | CoordinationRequestPayload::SubmitAcceptance { domain, .. }
-            | CoordinationRequestPayload::SubmitMemberMachineCertUpdate { domain, .. }
-            | CoordinationRequestPayload::SubmitMemberAuthorityUpdated { domain, .. }
-            | CoordinationRequestPayload::GetMemberAuthority { domain, .. }
-            | CoordinationRequestPayload::ListMembers { domain }
-            | CoordinationRequestPayload::ListInvitationsForUser { domain, .. }
-            | CoordinationRequestPayload::GetMemberPower { domain, .. }
-            | CoordinationRequestPayload::GetChainPolicy { domain }
-            | CoordinationRequestPayload::RegisterUser { domain, .. }
-            | CoordinationRequestPayload::RotateUserEncryptionKey { domain, .. }
-            | CoordinationRequestPayload::RotateUserRootKey { domain, .. }
-            | CoordinationRequestPayload::LinkUserSuccessor { domain, .. }
-            | CoordinationRequestPayload::RevokeUser { domain, .. }
-            | CoordinationRequestPayload::RegisterMachine { domain, .. }
-            | CoordinationRequestPayload::BindMachine { domain, .. }
-            | CoordinationRequestPayload::UnbindMachine { domain, .. }
-            | CoordinationRequestPayload::CreateExecution { domain, .. }
-            | CoordinationRequestPayload::LandExecution { domain, .. }
-            | CoordinationRequestPayload::CancelExecution { domain, .. }
-            | CoordinationRequestPayload::ActivateSchema { domain, .. }
-            | CoordinationRequestPayload::Regenesis { domain, .. }
-            | CoordinationRequestPayload::GetUser { domain, .. }
-            | CoordinationRequestPayload::GetMachine { domain, .. }
-            | CoordinationRequestPayload::ListMachines { domain }
-            | CoordinationRequestPayload::GetExecution { domain, .. }
-            | CoordinationRequestPayload::ListExecutions { domain }
-            | CoordinationRequestPayload::GetSchema { domain, .. }
-            | CoordinationRequestPayload::GetSchemaHistory { domain }
             | CoordinationRequestPayload::GetChain { domain }
-            | CoordinationRequestPayload::GetSubmissionStatus { domain, .. }
-            | CoordinationRequestPayload::GetRegenesis { domain } => *domain,
+            | CoordinationRequestPayload::GetSubmissionStatus { domain, .. } => *domain,
             CoordinationRequestPayload::JoinChain { descriptor, .. } => descriptor.body.domain,
             CoordinationRequestPayload::StartAllServers | CoordinationRequestPayload::StopAllServers => unreachable!(),
         };
@@ -314,41 +285,41 @@ impl Actor {
             CoordinationRequestPayload::Genesis { genesis, .. } if genesis.body.domain != domain => {
                 return Err(CoordinationError::InvalidSnapshot);
             }
-            CoordinationRequestPayload::Genesis { .. } if self.store.load_retired(domain).await?.is_some() => {
-                return Err(CoordinationError::DomainRetired { domain });
-            }
-            CoordinationRequestPayload::JoinChain { .. } if self.store.load_retired(domain).await?.is_some() => {
+            CoordinationRequestPayload::Genesis { .. } | CoordinationRequestPayload::JoinChain { .. }
+                if self.store.load_retired(domain).await?.is_some() =>
+            {
                 return Err(CoordinationError::DomainRetired { domain });
             }
             CoordinationRequestPayload::AdoptSnapshot { snapshot, .. } if snapshot.domain != domain => {
                 return Err(CoordinationError::InvalidSnapshot);
             }
             CoordinationRequestPayload::ExportSnapshot { .. } if !self.hosts.contains_key(&domain) => {
-                if self.store.load_retired(domain).await?.is_none() {
-                    return Err(CoordinationError::ChainNotHosted { domain });
-                }
-                let abci = CoordinationApplication::with_store(
-                    self.store.clone(),
-                    None,
-                    self.app_factory.as_ref().map(|factory| factory()),
-                )?;
+                let recovery = self
+                    .store
+                    .load_retired(domain)
+                    .await?
+                    .ok_or(CoordinationError::ChainNotHosted { domain })?;
+                let mut abci = CoordinationApplication::with_store(self.store.clone(), (self.app_factory)(), None);
+                abci.state = CoordinationApplication::restore_startup(recovery, abci.app.as_ref())?;
                 return abci
-                    .export_chain_snapshot(Some(domain))
-                    .await
+                    .export_snapshot(Some(domain))
                     .map(|snapshot| CoordinationResponse::Snapshot { snapshot });
             }
+            CoordinationRequestPayload::SignMachineRecord { record, .. } if !self.hosts.contains_key(&domain) => {
+                let app = (self.app_factory)();
+                let services = self.peer_services();
+                let (signed_bytes, event_id) = super::signing::sign_machine_record(
+                    services.as_deref(),
+                    app.as_ref(),
+                    domain,
+                    record.clone(),
+                    false,
+                    &[],
+                )
+                .await?;
+                return Ok(CoordinationResponse::SignedMachineRecord { signed_bytes, event_id });
+            }
             _ => {}
-        }
-        if let CoordinationRequestPayload::SignMachineRecord {
-            record: record @ super::signing::MachineRecord::Acceptance { .. },
-            ..
-        } = &payload
-            && !self.hosts.contains_key(&domain)
-        {
-            let services = self.peer_services();
-            let (signed_bytes, event_id) =
-                super::signing::sign_machine_record(services.as_deref(), domain, record.clone(), None, &[]).await?;
-            return Ok(CoordinationResponse::SignedMachineRecord { signed_bytes, event_id });
         }
         let new_host = !self.hosts.contains_key(&domain)
             && matches!(
@@ -358,11 +329,7 @@ impl Actor {
                     | CoordinationRequestPayload::JoinChain { .. }
             );
         if new_host {
-            let abci = CoordinationApplication::with_store(
-                self.store.clone(),
-                None,
-                self.app_factory.as_ref().map(|factory| factory()),
-            )?;
+            let abci = CoordinationApplication::with_store(self.store.clone(), (self.app_factory)(), None);
             self.hosts.insert(domain, ChainHost::new(abci));
         }
         let mut host = self
@@ -377,6 +344,9 @@ impl Actor {
         }
         let final_domain = host.abci.state.domain.unwrap_or(domain);
         if !new_host || result.is_ok() {
+            if new_host {
+                host.abci.app.on_install(final_domain);
+            }
             self.hosts.insert(final_domain, host);
         }
         result
@@ -398,105 +368,23 @@ impl Actor {
             }
             CoordinationRequestPayload::SignMachineRecord { domain, record } => {
                 let services = self.peer_services();
+                let pending: Vec<_> = host
+                    .abci
+                    .state
+                    .pending
+                    .iter()
+                    .map(|(id, p)| (*id, p.payload.clone()))
+                    .collect();
                 let (signed_bytes, event_id) = super::signing::sign_machine_record(
                     services.as_deref(),
+                    host.abci.app.as_ref(),
                     domain,
                     record,
-                    Some(&host.abci.state.committed),
-                    &host.abci.state.pending,
+                    true,
+                    &pending,
                 )
                 .await?;
                 Ok(CoordinationResponse::SignedMachineRecord { signed_bytes, event_id })
-            }
-            CoordinationRequestPayload::SubmitShareGrantChanged { record, .. } => {
-                self.submit(host, PendingTransaction::ShareGrantChanged(record))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitStoryPublished { record, .. } => {
-                self.submit(host, PendingTransaction::StoryPublished(record))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitChangeRegistered { record, .. } => {
-                self.submit(host, PendingTransaction::ChangeRegistered(record))
-                    .await
-            }
-            CoordinationRequestPayload::ListChanges { .. } => Ok(CoordinationResponse::Changes {
-                records: host
-                    .abci
-                    .state
-                    .committed
-                    .changes
-                    .values()
-                    .cloned()
-                    .collect(),
-            }),
-            CoordinationRequestPayload::GetChange { domain, change_id } => Ok(CoordinationResponse::Change {
-                record: host
-                    .abci
-                    .state
-                    .committed
-                    .changes
-                    .get(&(domain, change_id))
-                    .cloned(),
-            }),
-            CoordinationRequestPayload::SubmitEnvelopeAddition { record, .. } => {
-                self.submit(host, PendingTransaction::EnvelopeAddition(record))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitVerificationReport { record, .. } => {
-                self.submit(host, PendingTransaction::VerificationReport(record))
-                    .await
-            }
-            CoordinationRequestPayload::ListShareGrants { scope, recipient, .. } => {
-                let grants = &host.abci.state.committed.share_grants;
-                Ok(CoordinationResponse::ShareGrants {
-                    records: grants
-                        .iter()
-                        .filter(|grant| {
-                            scope.is_none_or(|scope| grant.scope == scope)
-                                && recipient.is_none_or(|recipient| grant.recipient == recipient)
-                                && !grants.iter().any(|later| {
-                                    later.domain == grant.domain
-                                        && later.grantor == grant.grantor
-                                        && later.recipient == grant.recipient
-                                        && later.scope == grant.scope
-                                        && later.revision > grant.revision
-                                })
-                        })
-                        .cloned()
-                        .collect(),
-                })
-            }
-            CoordinationRequestPayload::ListPublications { .. } => Ok(CoordinationResponse::Publications {
-                records: host.abci.state.committed.publications.clone(),
-            }),
-            CoordinationRequestPayload::GetPublication { key, .. } => Ok(CoordinationResponse::Publication {
-                record: host
-                    .abci
-                    .state
-                    .committed
-                    .publications
-                    .iter()
-                    .find(|record| record.publication.key == key)
-                    .cloned(),
-            }),
-            CoordinationRequestPayload::ListEnvelopeAdditions { key, .. } => {
-                Ok(CoordinationResponse::EnvelopeAdditions {
-                    records: host
-                        .abci
-                        .state
-                        .committed
-                        .envelope_additions
-                        .iter()
-                        .filter(|record| record.key == key)
-                        .cloned()
-                        .collect(),
-                })
-            }
-            CoordinationRequestPayload::ListVerificationReports { .. } => {
-                Ok(CoordinationResponse::VerificationReports {
-                    records: host.abci.state.committed.verification_reports.clone(),
-                })
             }
             CoordinationRequestPayload::StartAllServers | CoordinationRequestPayload::StopAllServers => unreachable!(),
             CoordinationRequestPayload::StartServer { .. } => {
@@ -559,210 +447,19 @@ impl Actor {
                 }
                 result.map(|record| CoordinationResponse::Chain { record })
             }
-            CoordinationRequestPayload::RegisterCollectiveOwner { record, .. } => {
-                self.submit(host, PendingTransaction::OwnerRegistration(record))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitInvitation { record, .. } => {
-                self.submit(host, PendingTransaction::Invitation(Box::new(record)))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitMembershipDecision { record, .. } => {
-                self.submit(host, PendingTransaction::MembershipDecision(Box::new(record)))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitSharingNotice { record, .. } => {
-                self.submit(host, PendingTransaction::SharingNotice(Box::new(record)))
-                    .await
-            }
-            CoordinationRequestPayload::ListSharingNotices { target_user, .. } => {
-                let committed = &host.abci.state.committed;
-                Ok(CoordinationResponse::SharingNotices {
-                    records: committed
-                        .sharing_notices
-                        .iter()
-                        .filter(|(key, _)| key.target_user == target_user)
-                        .filter_map(|(key, history)| {
-                            let notice = history.last()?.clone();
-                            let signer = committed
-                                .sharing_notice_signers
-                                .get(key)
-                                .and_then(|signers| signers.get(history.len().saturating_sub(1)))
-                                .cloned()
-                                .flatten();
-                            Some(SharingNoticeRecord { notice, signer })
-                        })
-                        .collect(),
-                })
-            }
-            CoordinationRequestPayload::GetSharingNotice { key, .. } => {
-                let committed = &host.abci.state.committed;
-                let record = committed.sharing_notices.get(&key).and_then(|history| {
-                    let notice = history.last()?.clone();
-                    let signer = committed
-                        .sharing_notice_signers
-                        .get(&key)
-                        .and_then(|signers| signers.get(history.len().saturating_sub(1)))
-                        .cloned()
-                        .flatten();
-                    Some(SharingNoticeRecord { notice, signer })
-                });
-                Ok(CoordinationResponse::SharingNotice { record })
-            }
-            CoordinationRequestPayload::SubmitMemberRemoved { record, .. } => {
-                self.submit(host, PendingTransaction::MemberRemoved(record))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitMemberPowerChanged { record, .. } => {
-                self.submit(host, PendingTransaction::MemberPowerChanged(record))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitMemberValidatorSplitChanged { record, .. } => {
-                self.submit(host, PendingTransaction::MemberValidatorSplitChanged(record))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitChainPolicyChanged { record, .. } => {
-                self.submit(host, PendingTransaction::ChainPolicyChanged(record))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitAcceptance { record, .. } => {
-                self.submit(host, PendingTransaction::Acceptance(Box::new(record)))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitMemberMachineCertUpdate { record, .. } => {
-                self.submit(host, PendingTransaction::MemberMachineCertUpdate(Box::new(record)))
-                    .await
-            }
-            CoordinationRequestPayload::SubmitMemberAuthorityUpdated { record, .. } => {
-                self.submit(host, PendingTransaction::MemberAuthorityUpdated(record))
-                    .await
-            }
-            CoordinationRequestPayload::GetMemberAuthority { member, .. } => {
-                Ok(CoordinationResponse::MemberAuthority {
-                    authority: super::authority::current_member_authority(&host.abci.state.committed, member),
-                })
-            }
-            CoordinationRequestPayload::ListMembers { .. } => Ok(CoordinationResponse::Members {
-                records: host
+            CoordinationRequestPayload::GetChain { .. } => {
+                let domain = host
                     .abci
                     .state
-                    .committed
-                    .members
-                    .values()
-                    .cloned()
-                    .collect(),
-            }),
-            CoordinationRequestPayload::ListInvitationsForUser { target_user, .. } => {
-                Ok(CoordinationResponse::Invitations {
-                    records: host
-                        .abci
-                        .state
-                        .committed
-                        .invitations
-                        .values()
-                        .filter(|record| record.invitation.target_user == target_user)
-                        .cloned()
-                        .collect(),
+                    .domain
+                    .ok_or(CoordinationError::NotImplemented)?;
+                Ok(CoordinationResponse::Chain {
+                    record: ChainRecord {
+                        domain,
+                        height: host.abci.state.committed.height,
+                    },
                 })
             }
-            CoordinationRequestPayload::GetMemberPower { member, .. } => Ok(CoordinationResponse::MemberPower {
-                power: host.abci.state.committed.member_power.get(&member).cloned(),
-                split: host
-                    .abci
-                    .state
-                    .committed
-                    .member_splits
-                    .get(&member)
-                    .cloned(),
-            }),
-            CoordinationRequestPayload::GetChainPolicy { .. } => Ok(CoordinationResponse::ChainPolicy {
-                policy: host.abci.state.committed.policy.clone(),
-            }),
-            CoordinationRequestPayload::RegisterUser { record, .. } => {
-                self.submit(host, PendingTransaction::UserRegistered(record))
-                    .await
-            }
-            CoordinationRequestPayload::RotateUserEncryptionKey { record, .. } => {
-                self.submit(host, PendingTransaction::UserEncRotated(record))
-                    .await
-            }
-            CoordinationRequestPayload::RotateUserRootKey { record, .. } => {
-                self.submit(host, PendingTransaction::UserRootRotated(record))
-                    .await
-            }
-            CoordinationRequestPayload::LinkUserSuccessor { record, .. } => {
-                self.submit(host, PendingTransaction::UserSuccessorLinked(record))
-                    .await
-            }
-            CoordinationRequestPayload::RevokeUser { record, .. } => {
-                self.submit(host, PendingTransaction::UserRevoked(record))
-                    .await
-            }
-            CoordinationRequestPayload::RegisterMachine { record, .. } => {
-                self.submit(host, PendingTransaction::MachineRegistered(record))
-                    .await
-            }
-            CoordinationRequestPayload::BindMachine { record, .. } => {
-                self.submit(host, PendingTransaction::MachineBound(record))
-                    .await
-            }
-            CoordinationRequestPayload::UnbindMachine { record, .. } => {
-                self.submit(host, PendingTransaction::MachineUnbound(record))
-                    .await
-            }
-            CoordinationRequestPayload::CreateExecution { record, .. } => {
-                self.submit(host, PendingTransaction::ExecutionCreated(record))
-                    .await
-            }
-            CoordinationRequestPayload::LandExecution { record, .. } => {
-                self.submit(host, PendingTransaction::ExecutionLanded(record))
-                    .await
-            }
-            CoordinationRequestPayload::CancelExecution { record, .. } => {
-                self.submit(host, PendingTransaction::ExecutionCancelled(record))
-                    .await
-            }
-            CoordinationRequestPayload::ActivateSchema { record, .. } => {
-                self.submit(host, PendingTransaction::SchemaActivated(record))
-                    .await
-            }
-            CoordinationRequestPayload::Regenesis { record, .. } => self.regenesis(host, record).await,
-            CoordinationRequestPayload::GetUser { user, .. } => host
-                .abci
-                .get_user(user)
-                .map(|record| CoordinationResponse::User { record }),
-            CoordinationRequestPayload::GetMachine { machine, .. } => host
-                .abci
-                .get_machine(machine)
-                .map(|record| CoordinationResponse::Machine { record }),
-            CoordinationRequestPayload::ListMachines { .. } => host
-                .abci
-                .list_machines()
-                .map(|records| CoordinationResponse::MachinesList { records }),
-            CoordinationRequestPayload::GetExecution { execution, .. } => host
-                .abci
-                .get_execution(execution)
-                .map(|record| CoordinationResponse::Execution { record }),
-            CoordinationRequestPayload::ListExecutions { .. } => host
-                .abci
-                .list_executions()
-                .map(|records| CoordinationResponse::ExecutionsList { records }),
-            CoordinationRequestPayload::GetSchema { at, .. } => host
-                .abci
-                .get_schema(at)
-                .map(|record| CoordinationResponse::Schema { record }),
-            CoordinationRequestPayload::GetSchemaHistory { .. } => host
-                .abci
-                .get_schema_history()
-                .map(|records| CoordinationResponse::SchemaHistory { records }),
-            CoordinationRequestPayload::GetChain { .. } => host
-                .abci
-                .get_chain()
-                .map(|record| CoordinationResponse::Chain { record }),
-            CoordinationRequestPayload::GetRegenesis { .. } => host
-                .abci
-                .get_regenesis()
-                .map(|record| CoordinationResponse::Regenesis { record }),
             CoordinationRequestPayload::GetSubmissionStatus { event_id, .. } => host
                 .abci
                 .submission_status(event_id)
@@ -1059,45 +756,24 @@ impl Actor {
             .ok_or(CoordinationError::NotImplemented)?;
         let participants = {
             let state = &host.abci.state.committed;
-            let mut participants: Vec<PublicKey> = state
-                .members
-                .keys()
-                .filter_map(|user| super::authority::current_member_authority(state, *user))
-                .flat_map(|authority| {
-                    authority
-                        .certified_machines
-                        .into_iter()
-                        .map(|machine| machine.machine_key)
-                })
-                .collect();
+            let keys = host.abci.app.participant_keys();
+            let mut participants = keys.members;
             if state.height.0 == 0
                 && let Some(genesis) = &host.abci.state.genesis
             {
                 participants.extend(genesis.participants.iter().copied());
             }
-            if let Ok(super::roster::RosterOutcome::Validators(roster)) = super::roster::derive_roster(state) {
+            if let Ok(inputs) = host.abci.app.validator_inputs(&state.application, None)
+                && let Ok(Some(roster)) = super::roster::roster_from_inputs(&inputs)
+            {
                 participants.extend(roster.into_iter().map(|(key, _)| key));
             }
-            if let Some(owner) = &state.owner {
-                participants.extend(state.machines.values().flat_map(|machine| {
-                    machine
-                        .bindings
-                        .iter()
-                        .filter(|binding| {
-                            binding.user == owner.user
-                                && !machine
-                                    .unbindings
-                                    .iter()
-                                    .any(|unbinding| unbinding.user == owner.user)
-                        })
-                        .map(|binding| binding.machine_key)
-                }));
-            }
+            participants.extend(keys.owner_machines);
             if participants.is_empty()
-                && state.initial_roster.is_empty()
-                && let Some(genesis_roster) = host.abci.state.genesis_validators.as_ref()
+                && !keys.has_initial_roster
+                && let Some(roster) = &host.abci.state.genesis_validators
             {
-                participants.extend(genesis_roster.iter().map(|(key, _)| *key));
+                participants.extend(roster.iter().map(|(key, _)| *key));
             }
             participants
         };
@@ -1266,22 +942,23 @@ impl Actor {
     async fn submit(
         &mut self,
         host: &mut ChainHost,
-        transaction: PendingTransaction,
-    ) -> Result<CoordinationResponse, CoordinationError> {
-        let encoded = self.encode_for_network(host, &transaction).await?;
-        let event_id = host.abci.submit(transaction.clone()).await?;
+        transaction: serde_json::Value,
+    ) -> Result<CoordinationEventId, CoordinationError> {
+        let event_json = host.abci.app.payload_json(&transaction)?;
+        let encoded = self.encode_for_network(host, &event_json).await?;
+        let event_id = host.abci.submit(transaction).await?;
         if let (Some(running), Some(encoded)) = (&host.running, encoded)
             && running.transport.transactions.send(encoded).await.is_err()
         {
             tracing::warn!("coordination transport closed before transaction publication");
         }
-        Ok(CoordinationResponse::TransactionSubmitted { event_id })
+        Ok(event_id)
     }
 
     async fn encode_for_network(
         &mut self,
         host: &ChainHost,
-        transaction: &PendingTransaction,
+        transaction: &str,
     ) -> Result<Option<Vec<u8>>, CoordinationError> {
         let max_message_size = if let Some(running) = &host.running {
             running.transport.max_message_size
@@ -1317,6 +994,9 @@ impl Actor {
                 .iter()
                 .any(|issuer| issuer.issuer.public_key() == peer)
         });
+        if !admitted {
+            return;
+        }
         let validator = host
             .abci
             .active_chain_consensus_params()
@@ -1326,9 +1006,6 @@ impl Actor {
                     .get_by_address(&PublicKey(*peer.as_bytes()))
                     .is_some()
             });
-        if !admitted {
-            return;
-        }
         match event {
             ApplicationEvent::NeighborUp(_) => {
                 if !validator {
@@ -1336,7 +1013,7 @@ impl Actor {
                 }
                 if let Some(running) = &host.running {
                     for (_, transaction) in &host.abci.state.pending {
-                        match encode_transaction(transaction, running.transport.max_message_size) {
+                        match encode_transaction(&transaction.event_json, running.transport.max_message_size) {
                             Ok(encoded) => {
                                 if running.transport.transactions.send(encoded).await.is_err() {
                                     tracing::warn!("coordination transport closed during pending replay");
@@ -1351,53 +1028,42 @@ impl Actor {
                 }
             }
             ApplicationEvent::Transaction(_, transaction) => {
-                let state = &host.abci.state.committed;
-                let key = PublicKey(*peer.as_bytes());
-                let member = state.members.keys().any(|user| {
-                    super::authority::current_member_authority(state, *user).is_some_and(|authority| {
-                        authority
-                            .certified_machines
-                            .iter()
-                            .any(|machine| machine.machine_key == key)
-                    })
-                });
-                let owner_machine = state.owner.as_ref().is_some_and(|owner| {
-                    state
-                        .users
-                        .get(&owner.user)
-                        .is_none_or(|user| user.revoked.is_none())
-                        && state.machines.values().any(|machine| {
-                            machine
-                                .bindings
-                                .iter()
-                                .any(|binding| binding.user == owner.user && binding.machine_key == key)
-                                && !machine
-                                    .unbindings
-                                    .iter()
-                                    .any(|unbinding| unbinding.user == owner.user)
-                        })
-                });
-                if !member && !owner_machine {
+                if !host.abci.app.admits_peer(PublicKey(*peer.as_bytes())) {
                     return;
                 }
-                let encoded = match self.encode_for_network(host, &transaction).await {
-                    Ok(encoded) => encoded,
+                let payload: serde_json::Value = match serde_json::from_str(transaction.get()) {
+                    Ok(value) => value,
+                    Err(_) => return,
+                };
+                let event_id = match host.abci.app.payload_event_id(&payload) {
+                    Ok(id) => id,
+                    Err(_) => return,
+                };
+                let already_known = host.abci.state.committed.applied_events.contains(&event_id)
+                    || host
+                        .abci
+                        .state
+                        .committed
+                        .rejected_events
+                        .contains_key(&event_id)
+                    || host
+                        .abci
+                        .state
+                        .pending
+                        .iter()
+                        .any(|(id, _)| *id == event_id);
+                let event_json = match host.abci.app.payload_json(&payload) {
+                    Ok(json) => json,
+                    Err(_) => return,
+                };
+                let encoded = match self.encode_for_network(host, &event_json).await {
+                    Ok(value) => value,
                     Err(error) => {
                         tracing::warn!(%error, "coordination transaction refused");
                         return;
                     }
                 };
-                let already_known = transaction.event_id().ok().is_some_and(|id| {
-                    host.abci.state.committed.applied_events.contains(&id)
-                        || host.abci.state.committed.rejected_events.contains_key(&id)
-                        || host
-                            .abci
-                            .state
-                            .pending
-                            .iter()
-                            .any(|(pending, _)| *pending == id)
-                });
-                match host.abci.submit(*transaction).await {
+                match host.abci.submit(payload).await {
                     Ok(_) if !already_known => {
                         if let (Some(running), Some(encoded)) = (&host.running, encoded)
                             && running.transport.transactions.send(encoded).await.is_err()
@@ -1438,14 +1104,25 @@ impl Actor {
     async fn regenesis(
         &mut self,
         host: &mut ChainHost,
-        record: SignedBody<Regenesis>,
-    ) -> Result<CoordinationResponse, CoordinationError> {
-        if self.hosts.contains_key(&record.body.successor) {
+        record: serde_json::Value,
+    ) -> Result<CoordinationEventId, CoordinationError> {
+        let plan = host.abci.app.authorize_successor(&record)?;
+        if self.hosts.contains_key(&plan.successor) {
             return Err(CoordinationError::InvalidSnapshot);
         }
+        let previous = host.abci.state.domain;
         host.restart_after_recovery |= host.running.is_some();
         self.stop_server(host).await?;
         let result = host.abci.begin_successor(record).await;
+        if result.is_ok()
+            && let Some(previous) = previous
+            && host.abci.state.domain != Some(previous)
+        {
+            host.abci.app.on_remove(previous);
+            if let Some(domain) = host.abci.state.domain {
+                host.abci.app.on_install(domain);
+            }
+        }
         if host.restart_after_recovery {
             match self.start_server(host).await {
                 Ok(()) => host.restart_after_recovery = false,
@@ -1459,7 +1136,7 @@ impl Actor {
         if host.running.is_none() {
             self.schedule_retry(host);
         }
-        result.map(|event_id| CoordinationResponse::TransactionSubmitted { event_id })
+        result
     }
 
     /// Stops the owned engine while keeping its database and native endpoint available.
@@ -1546,10 +1223,11 @@ pub(super) async fn run_actor(mut actor: Actor) {
     }
     let domains: Vec<_> = actor.hosts.keys().copied().collect();
     for domain in domains {
-        if let Some(mut host) = actor.hosts.remove(&domain)
-            && let Err(error) = actor.stop_server(&mut host).await
-        {
-            tracing::error!(%error, "coordination actor shutdown failed");
+        if let Some(mut host) = actor.hosts.remove(&domain) {
+            if let Err(error) = actor.stop_server(&mut host).await {
+                tracing::error!(%error, "coordination actor shutdown failed");
+            }
+            host.abci.app.on_remove(domain);
         }
     }
     actor.replies.abort_all();
@@ -1558,6 +1236,3 @@ pub(super) async fn run_actor(mut actor: Actor) {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod sharing_tests;

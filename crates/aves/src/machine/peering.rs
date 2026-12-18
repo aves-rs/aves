@@ -33,7 +33,7 @@ use tokio::sync::{RwLock, mpsc, watch};
 
 use crate::auth::{
     AUTH_ALPN, AuthAdmissionRegistry, AuthCapability, AuthFirstContactHandler, AuthSudoService, MachineIssuerId,
-    NativeProtocol, PairingCoordinator, PairingOwner, messages::IssuePeerJwtInput,
+    NativeProtocol, PairingCoordinator, PairingOwner, connect_known, messages::IssuePeerJwtInput,
 };
 use crate::bus::{
     BusControlError, IrohProtocolHandler, RemoteOperationError, RemoteOperationReply, RemoteOperationRequest, call,
@@ -150,8 +150,9 @@ pub struct PeerPipe {
 }
 
 impl MachinePeerServices {
-    /// Dials one admitted peer on the gossip transport. The endpoint hook delivers
-    /// the resulting pipe to the existing consumer; the caller owns retry policy.
+    /// Dials one admitted peer on the gossip transport, using the address the peer last
+    /// reported for itself. The endpoint hook delivers the resulting pipe to the
+    /// existing consumer; the caller owns retry policy.
     pub async fn redial(&self, peer: &MachineIssuerId) -> Result<(), PeerPipeError> {
         let controller = self
             .connectivity
@@ -169,8 +170,13 @@ impl MachinePeerServices {
         }
         let (endpoint, gossip) = self.transport().await;
         let gossip = gossip.ok_or(PeerPipeError::Cancelled)?;
-        let connection = endpoint
-            .connect(peer.public_key(), iroh_gossip::ALPN)
+        let target = controller
+            .pairing
+            .lock()
+            .expect("Auth pairing coordinator lock poisoned")
+            .confirmed_endpoint(peer)
+            .unwrap_or_else(|| peer.public_key().into());
+        let connection = connect_known(&endpoint, target, iroh_gossip::ALPN)
             .await
             .map_err(|error| PeerPipeError::Stream(Box::new(error)))?;
         let watcher = track_connection(&controller.registry, &connection, NativeProtocol::Gossip)

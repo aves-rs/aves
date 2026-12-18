@@ -21,16 +21,19 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use super::abci::{ApplicationState, CommittedState, CoordinationApplication, StoredGenesis};
-use super::application::{CommitCandidate, CoordinationApp, NeutralBookkeeping, NeutralEventSets, PayloadOutcome, PendingPayload, RejectionReason};
+use super::application::{
+    CommitCandidate, CoordinationApp, NeutralBookkeeping, NeutralEventSets, PayloadOutcome, PendingPayload,
+    RejectionReason,
+};
 use super::messages::{SubmissionRejectionReason, SubmissionStatus};
 use super::persistence::{DecidedRow, PendingRow, ProposalRow, RecoveryState};
 use super::serialization::{canonical_json, decode_chain_network_event, serialize_sync_response};
+use super::signing::ChainVerifier;
 use super::signing::{ChainPublicKey, ChainSigningScheme};
 use super::transaction::{
-    NeutralRecovery, IdleValueReply, PersistedCertificate, ProposalMetadata,
-    ProposalPartAssembly, ProposalRecovery, commit_payloads, decode_payloads,
+    IdleValueReply, NeutralRecovery, PersistedCertificate, ProposalMetadata, ProposalPartAssembly, ProposalRecovery,
+    commit_payloads, decode_payloads,
 };
-use super::signing::ChainVerifier;
 use super::types::{
     AUTHORITY_RULES_VERSION, ChainRecord, ConsensusProposal, ConsensusProposalPart, ConsensusValidator,
     ConsensusValidatorSet, ConsensusValue, ConsensusValueId, CoordinationContext, CoordinationEventId,
@@ -43,13 +46,20 @@ pub fn validate_validator_roster(roster: &[(PublicKey, u64)]) -> Result<(), Coor
     CoordinationApplication::validator_set(roster).map(|_| ())
 }
 
-fn verify_body<T: serde::Serialize + RegisteredTransaction>(body: &SignedBody<T>, domain: DomainId) -> Result<(), CoordinationError> {
+fn verify_body<T: serde::Serialize + RegisteredTransaction>(
+    body: &SignedBody<T>,
+    domain: DomainId,
+) -> Result<(), CoordinationError> {
     let mut bytes = T::PURPOSE.as_bytes().to_vec();
     bytes.extend_from_slice(domain.as_bytes());
     serde_json::to_writer(&mut bytes, &body.body).map_err(|_| CoordinationError::Encoding)?;
     let key = ChainSigningScheme::decode_public_key(&body.signer.0).map_err(|_| CoordinationError::SignatureInvalid)?;
     let signature = ChainSigningScheme::decode_signature(&body.sig).map_err(|_| CoordinationError::SignatureInvalid)?;
-    if ChainVerifier.verify(&key, &bytes, &signature) { Ok(()) } else { Err(CoordinationError::SignatureInvalid) }
+    if ChainVerifier.verify(&key, &bytes, &signature) {
+        Ok(())
+    } else {
+        Err(CoordinationError::SignatureInvalid)
+    }
 }
 
 impl CoordinationApplication {
@@ -97,7 +107,8 @@ impl CoordinationApplication {
             .committed
             .roster_history
             .insert(1, body.initial_roster.clone());
-        self.app.on_genesis(body.owner_user, body.owner_root, body.kind, &body.initial_roster);
+        self.app
+            .on_genesis(body.owner_user, body.owner_root, body.kind, &body.initial_roster);
         candidate.genesis = Some(StoredGenesis {
             descriptor,
             fingerprint,
@@ -129,13 +140,9 @@ impl CoordinationApplication {
                 .ok_or(CoordinationError::Encoding)?;
             if let Some(reason) = committed.rejected_events.get(&event_id) {
                 let reason = match reason {
-                    RejectionReason::UnauthorizedSigner => {
-                        SubmissionRejectionReason::UnauthorizedSigner
-                    }
+                    RejectionReason::UnauthorizedSigner => SubmissionRejectionReason::UnauthorizedSigner,
                     RejectionReason::InvalidPayload => SubmissionRejectionReason::InvalidPayload,
-                    RejectionReason::ConflictingAction => {
-                        SubmissionRejectionReason::ConflictingAction
-                    }
+                    RejectionReason::ConflictingAction => SubmissionRejectionReason::ConflictingAction,
                     RejectionReason::StaleRevision => SubmissionRejectionReason::StaleRevision,
                 };
                 return Ok(SubmissionStatus::Rejected { reason, height });
@@ -340,7 +347,12 @@ impl CoordinationApplication {
                 .map(|(key, _)| (*key, descriptor.body.owner_user))
                 .collect(),
         );
-        self.app.on_genesis(descriptor.body.owner_user, descriptor.body.owner_root, descriptor.body.kind, &descriptor.body.initial_roster);
+        self.app.on_genesis(
+            descriptor.body.owner_user,
+            descriptor.body.owner_root,
+            descriptor.body.kind,
+            &descriptor.body.initial_roster,
+        );
         candidate.genesis = Some(StoredGenesis {
             descriptor,
             fingerprint,
@@ -374,7 +386,15 @@ impl CoordinationApplication {
             && !self.state.pending.iter().any(|(id, _)| *id == event_id)
         {
             let mut candidate = self.state.clone();
-            candidate.pending.push((event_id, PendingPayload { event_id, payload: transaction, event_json, body_json }));
+            candidate.pending.push((
+                event_id,
+                PendingPayload {
+                    event_id,
+                    payload: transaction,
+                    event_json,
+                    body_json,
+                },
+            ));
             self.save_state(&candidate).await?;
             self.state = candidate;
         }
@@ -516,42 +536,92 @@ impl CoordinationApplication {
     }
 
     /// Applies the retained application value and acknowledges Malachite's `Decided` callback.
-    pub(super) async fn decided(&mut self, certificate: CommitCertificate<CoordinationContext>, extensions: VoteExtensions<CoordinationContext>, reply: Reply<()>) -> Result<(), CoordinationError> {
+    pub(super) async fn decided(
+        &mut self,
+        certificate: CommitCertificate<CoordinationContext>,
+        extensions: VoteExtensions<CoordinationContext>,
+        reply: Reply<()>,
+    ) -> Result<(), CoordinationError> {
         let height = certificate.height.as_u64();
         let value_key = serde_json::to_vec(&certificate.value_id).map_err(|_| CoordinationError::Encoding)?;
         let mut state = self.state.clone();
         if state.committed.height.0 == height {
-            if state.committed_values.get(&height).is_some_and(|v| v.certificate.value_id == certificate.value_id) { return reply.send(()).map_err(|_| CoordinationError::NotImplemented); }
+            if state
+                .committed_values
+                .get(&height)
+                .is_some_and(|v| v.certificate.value_id == certificate.value_id)
+            {
+                return reply
+                    .send(())
+                    .map_err(|_| CoordinationError::NotImplemented);
+            }
             return Err(CoordinationError::NotImplemented);
         }
-        if Self::next_height(state.committed.height)?.0 != height { return Err(CoordinationError::NotImplemented); }
-        let bytes = state.proposals.get(&(height, value_key)).map(|p| p.application_bytes.clone()).ok_or(CoordinationError::NotImplemented)?;
+        if Self::next_height(state.committed.height)?.0 != height {
+            return Err(CoordinationError::NotImplemented);
+        }
+        let bytes = state
+            .proposals
+            .get(&(height, value_key))
+            .map(|p| p.application_bytes.clone())
+            .ok_or(CoordinationError::NotImplemented)?;
         let value: ConsensusValue = serde_json::from_slice(&bytes).map_err(|_| CoordinationError::Encoding)?;
         let payloads = decode_payloads(self.app.as_ref(), &value)?;
         let domain = state.domain.ok_or(CoordinationError::NotImplemented)?;
-        let sets = NeutralEventSets { applied: &state.committed.applied_events, rejected: &state.committed.rejected_events };
-        let (candidate, outcomes) = commit_payloads(self.app.as_ref(), domain, Height(height), &state.committed.application, &payloads, &sets)?;
+        let sets = NeutralEventSets {
+            applied: &state.committed.applied_events,
+            rejected: &state.committed.rejected_events,
+        };
+        let (candidate, outcomes) = commit_payloads(
+            self.app.as_ref(),
+            domain,
+            Height(height),
+            &state.committed.application,
+            &payloads,
+            &sets,
+        )?;
         let result = (|| -> Result<(), CoordinationError> {
             for (id, outcome) in outcomes {
-                match outcome { PayloadOutcome::Applied => { state.committed.applied_events.insert(id); }, PayloadOutcome::Rejected(reason) => { state.committed.rejected_events.insert(id, reason); } }
+                match outcome {
+                    PayloadOutcome::Applied => {
+                        state.committed.applied_events.insert(id);
+                    }
+                    PayloadOutcome::Rejected(reason) => {
+                        state.committed.rejected_events.insert(id, reason);
+                    }
+                }
                 state.committed.event_heights.insert(id, Height(height));
             }
-            let inputs = self.app.validator_inputs(candidate.extension(), Some(&candidate))?;
-            super::roster::record_next_roster(&mut state.committed, height, &inputs).map_err(|_| CoordinationError::InvalidValidatorSet)?;
+            let inputs = self
+                .app
+                .validator_inputs(candidate.extension(), Some(&candidate))?;
+            super::roster::record_next_roster(&mut state.committed, height, &inputs)
+                .map_err(|_| CoordinationError::InvalidValidatorSet)?;
             state.committed.height = Height(height);
             let ids: HashSet<_> = payloads.iter().map(|p| p.event_id).collect();
             state.pending.retain(|(id, _)| !ids.contains(id));
-            let certificate = ExtendedCommitCertificate::from_commit_certificate_and_extensions(certificate, extensions);
+            let certificate =
+                ExtendedCommitCertificate::from_commit_certificate_and_extensions(certificate, extensions);
             state.proposals.retain(|(h, _), _| *h > height);
-            state.committed_values.insert(height, RawDecidedValue::new(bytes.into(), certificate));
+            state
+                .committed_values
+                .insert(height, RawDecidedValue::new(bytes.into(), certificate));
             Ok(())
         })();
-        if let Err(error) = result { self.app.discard_commit(candidate); return Err(error); }
-        if let Err(error) = self.save_candidate_state(&state, &candidate).await { self.app.discard_commit(candidate); return Err(error); }
+        if let Err(error) = result {
+            self.app.discard_commit(candidate);
+            return Err(error);
+        }
+        if let Err(error) = self.save_candidate_state(&state, &candidate).await {
+            self.app.discard_commit(candidate);
+            return Err(error);
+        }
         state.committed.application = candidate.extension().clone();
         self.state = state;
         self.app.confirm_commit(candidate);
-        reply.send(()).map_err(|_| CoordinationError::NotImplemented)
+        reply
+            .send(())
+            .map_err(|_| CoordinationError::NotImplemented)
     }
 
     /// Starts the next height only after this height is committed and retained in memory.
@@ -593,21 +663,73 @@ impl CoordinationApplication {
             .ok_or(CoordinationError::NotImplemented)
     }
 
-    pub(super) fn recovery_state(state: &ApplicationState, app: &dyn CoordinationApp, candidate: Option<&CommitCandidate>) -> Result<RecoveryState, CoordinationError> {
+    pub(super) fn recovery_state(
+        state: &ApplicationState,
+        app: &dyn CoordinationApp,
+        candidate: Option<&CommitCandidate>,
+    ) -> Result<RecoveryState, CoordinationError> {
         let c = &state.committed;
-        let book = NeutralBookkeeping { roster_history: c.roster_history.clone(), roster_owners: c.roster_owners.clone(), height: c.height, applied_events: c.applied_events.clone(), rejected_events: c.rejected_events.clone(), event_heights: c.event_heights.clone() };
+        let book = NeutralBookkeeping {
+            roster_history: c.roster_history.clone(),
+            roster_owners: c.roster_owners.clone(),
+            height: c.height,
+            applied_events: c.applied_events.clone(),
+            rejected_events: c.rejected_events.clone(),
+            event_heights: c.event_heights.clone(),
+        };
         let extension = candidate.map_or(&c.application, CommitCandidate::extension);
         let json = app.recovery_json(extension, &book, candidate)?;
         let committed = serde_json::value::RawValue::from_string(json).map_err(|_| CoordinationError::Encoding)?;
-        let state_json = serde_json::to_string(&NeutralRecovery { domain: state.domain, legacy: state.legacy, genesis: state.genesis.clone(), genesis_validators: state.genesis_validators.clone(), committed, restream_nonce: state.restream_nonce }).map_err(|_| CoordinationError::Encoding)?;
-        let pending = state.pending.iter().map(|(_, payload)| PendingRow { event_json: payload.event_json.clone(), body_json: payload.body_json.clone() }).collect();
-        let decided = state.committed_values.iter().map(|(height, value)| Ok(DecidedRow { height: *height, value_bytes: value.value_bytes.to_vec(), certificate_json: Self::encode_decided_certificate(value)? })).collect::<Result<_, CoordinationError>>()?;
-        let proposals = state.proposals.iter().map(|((height, value_id), proposal)| {
-            let value: ConsensusValue = serde_json::from_slice(&proposal.application_bytes).map_err(|_| CoordinationError::Encoding)?;
-            if serde_json::to_vec(&value.id()).map_err(|_| CoordinationError::Encoding)? != *value_id { return Err(CoordinationError::Encoding); }
-            Ok(ProposalRow { height: *height, value_id: value_id.clone(), payload_json: serde_json::to_string(proposal).map_err(|_| CoordinationError::Encoding)? })
-        }).collect::<Result<_, CoordinationError>>()?;
-        Ok(RecoveryState { state_json, pending, decided, proposals })
+        let state_json = serde_json::to_string(&NeutralRecovery {
+            domain: state.domain,
+            legacy: state.legacy,
+            genesis: state.genesis.clone(),
+            genesis_validators: state.genesis_validators.clone(),
+            committed,
+            restream_nonce: state.restream_nonce,
+        })
+        .map_err(|_| CoordinationError::Encoding)?;
+        let pending = state
+            .pending
+            .iter()
+            .map(|(_, payload)| PendingRow {
+                event_json: payload.event_json.clone(),
+                body_json: payload.body_json.clone(),
+            })
+            .collect();
+        let decided = state
+            .committed_values
+            .iter()
+            .map(|(height, value)| {
+                Ok(DecidedRow {
+                    height: *height,
+                    value_bytes: value.value_bytes.to_vec(),
+                    certificate_json: Self::encode_decided_certificate(value)?,
+                })
+            })
+            .collect::<Result<_, CoordinationError>>()?;
+        let proposals = state
+            .proposals
+            .iter()
+            .map(|((height, value_id), proposal)| {
+                let value: ConsensusValue =
+                    serde_json::from_slice(&proposal.application_bytes).map_err(|_| CoordinationError::Encoding)?;
+                if serde_json::to_vec(&value.id()).map_err(|_| CoordinationError::Encoding)? != *value_id {
+                    return Err(CoordinationError::Encoding);
+                }
+                Ok(ProposalRow {
+                    height: *height,
+                    value_id: value_id.clone(),
+                    payload_json: serde_json::to_string(proposal).map_err(|_| CoordinationError::Encoding)?,
+                })
+            })
+            .collect::<Result<_, CoordinationError>>()?;
+        Ok(RecoveryState {
+            state_json,
+            pending,
+            decided,
+            proposals,
+        })
     }
 
     pub(super) fn restore_recovery(
@@ -661,7 +783,11 @@ impl CoordinationApplication {
             Self::validator_set(roster)?;
         }
         let restored = app.restore_recovery(persisted.committed.get())?;
-        let super::application::RestoredState { bookkeeping, extension, candidate } = restored;
+        let super::application::RestoredState {
+            bookkeeping,
+            extension,
+            candidate,
+        } = restored;
         let mut candidate = Some(candidate);
         if startup {
             app.confirm_commit(candidate.take().ok_or(CoordinationError::Encoding)?);
@@ -671,115 +797,139 @@ impl CoordinationApplication {
             }
         }
         let result = (|| {
-        let mut committed = Self::restore_committed(bookkeeping, extension);
-        committed.initial_roster = persisted.genesis_validators.clone().unwrap_or_default();
-        let mut state = ApplicationState {
-            domain: persisted.domain,
-            legacy: persisted.legacy,
-            genesis: persisted.genesis,
-            genesis_validators: persisted.genesis_validators,
-            committed,
-            pending: Vec::with_capacity(recovery.pending.len()),
-            restream_nonce: persisted.restream_nonce,
-            ..ApplicationState::default()
-        };
+            let mut committed = Self::restore_committed(bookkeeping, extension);
+            committed.initial_roster = persisted.genesis_validators.clone().unwrap_or_default();
+            let mut state = ApplicationState {
+                domain: persisted.domain,
+                legacy: persisted.legacy,
+                genesis: persisted.genesis,
+                genesis_validators: persisted.genesis_validators,
+                committed,
+                pending: Vec::with_capacity(recovery.pending.len()),
+                restream_nonce: persisted.restream_nonce,
+                ..ApplicationState::default()
+            };
 
-        let recovery_domain = state.domain;
-        let mut recovered_events = HashSet::with_capacity(recovery.pending.len());
-        for row in recovery.pending {
-            let transaction: serde_json::Value =
-                serde_json::from_str(&row.event_json).map_err(|_| CoordinationError::Encoding)?;
-            if app.payload_json(&transaction)? != row.event_json || app.payload_body_json(&transaction)? != row.body_json {
-                return Err(CoordinationError::Encoding);
-            }
-            app.validate_admission(&transaction)?;
-            let event_id = app.payload_event_id(&transaction)?;
-            app.verify_payload(recovery_domain.ok_or(CoordinationError::Encoding)?, &transaction)?;
-            if !recovered_events.insert(event_id)
-                || state.committed.applied_events.contains(&event_id)
-                || state.committed.rejected_events.contains_key(&event_id)
-            {
-                return Err(CoordinationError::Encoding);
-            }
-            state.pending.push((event_id, PendingPayload { event_id, payload: transaction, event_json: row.event_json, body_json: row.body_json }));
-        }
-
-        for row in recovery.decided {
-            let value = Self::decode_decided_row(row.height, &row.value_bytes, &row.certificate_json)?;
-            let application_value: ConsensusValue =
-                serde_json::from_slice(&row.value_bytes).map_err(|_| CoordinationError::Encoding)?;
-            if value.height().as_u64() > state.committed.height.0
-                || application_value.id() != value.certificate.value_id
-            {
-                return Err(CoordinationError::Encoding);
-            }
-            if state.committed_values.insert(row.height, value).is_some() {
-                return Err(CoordinationError::Encoding);
-            }
-        }
-        let mut expected_height = 1_u64;
-        for height in state.committed_values.keys() {
-            if *height != expected_height {
-                return Err(CoordinationError::Encoding);
-            }
-            expected_height = expected_height
-                .checked_add(1)
-                .ok_or(CoordinationError::Encoding)?;
-        }
-        if expected_height - 1 != state.committed.height.0 {
-            return Err(CoordinationError::Encoding);
-        }
-
-        // Older recovery units retain the decided values but not the outcome heights.
-        for (height, raw) in &state.committed_values {
-            let value: ConsensusValue =
-                serde_json::from_slice(&raw.value_bytes).map_err(|_| CoordinationError::Encoding)?;
-            for transaction in decode_payloads(app, &value)? {
-                let event_id = app.payload_event_id(&transaction.payload)?;
-                if state.committed.applied_events.contains(&event_id)
-                    || state.committed.rejected_events.contains_key(&event_id)
+            let recovery_domain = state.domain;
+            let mut recovered_events = HashSet::with_capacity(recovery.pending.len());
+            for row in recovery.pending {
+                let transaction: serde_json::Value =
+                    serde_json::from_str(&row.event_json).map_err(|_| CoordinationError::Encoding)?;
+                if app.payload_json(&transaction)? != row.event_json
+                    || app.payload_body_json(&transaction)? != row.body_json
                 {
-                    state
-                        .committed
-                        .event_heights
-                        .entry(event_id)
-                        .or_insert(Height(*height));
-                }
-            }
-        }
-
-        for row in recovery.proposals {
-            let value_id: ConsensusValueId =
-                serde_json::from_slice(&row.value_id).map_err(|_| CoordinationError::Encoding)?;
-            if serde_json::to_vec(&value_id).map_err(|_| CoordinationError::Encoding)? != row.value_id {
-                return Err(CoordinationError::Encoding);
-            }
-            let key = (row.height, row.value_id.clone());
-            let payload: ProposalRecovery =
-                serde_json::from_str(&row.payload_json).map_err(|_| CoordinationError::Encoding)?;
-            let value: ConsensusValue =
-                serde_json::from_slice(&payload.application_bytes).map_err(|_| CoordinationError::Encoding)?;
-            if value.id() != value_id || state.proposals.contains_key(&key) {
-                return Err(CoordinationError::Encoding);
-            }
-            if let Some(metadata) = &payload.metadata {
-                if metadata.height.0 != row.height || state.domain.is_none() {
                     return Err(CoordinationError::Encoding);
                 }
-                Self::validate_application_value_in_state(&state, &value, metadata.height, app)?;
+                app.validate_admission(&transaction)?;
+                let event_id = app.payload_event_id(&transaction)?;
+                app.verify_payload(recovery_domain.ok_or(CoordinationError::Encoding)?, &transaction)?;
+                if !recovered_events.insert(event_id)
+                    || state.committed.applied_events.contains(&event_id)
+                    || state.committed.rejected_events.contains_key(&event_id)
+                {
+                    return Err(CoordinationError::Encoding);
+                }
+                state.pending.push((
+                    event_id,
+                    PendingPayload {
+                        event_id,
+                        payload: transaction,
+                        event_json: row.event_json,
+                        body_json: row.body_json,
+                    },
+                ));
             }
-            state.proposals.insert(key, payload);
-        }
-        Ok(state)
+
+            for row in recovery.decided {
+                let value = Self::decode_decided_row(row.height, &row.value_bytes, &row.certificate_json)?;
+                let application_value: ConsensusValue =
+                    serde_json::from_slice(&row.value_bytes).map_err(|_| CoordinationError::Encoding)?;
+                if value.height().as_u64() > state.committed.height.0
+                    || application_value.id() != value.certificate.value_id
+                {
+                    return Err(CoordinationError::Encoding);
+                }
+                if state.committed_values.insert(row.height, value).is_some() {
+                    return Err(CoordinationError::Encoding);
+                }
+            }
+            let mut expected_height = 1_u64;
+            for height in state.committed_values.keys() {
+                if *height != expected_height {
+                    return Err(CoordinationError::Encoding);
+                }
+                expected_height = expected_height
+                    .checked_add(1)
+                    .ok_or(CoordinationError::Encoding)?;
+            }
+            if expected_height - 1 != state.committed.height.0 {
+                return Err(CoordinationError::Encoding);
+            }
+
+            // Older recovery units retain the decided values but not the outcome heights.
+            for (height, raw) in &state.committed_values {
+                let value: ConsensusValue =
+                    serde_json::from_slice(&raw.value_bytes).map_err(|_| CoordinationError::Encoding)?;
+                for transaction in decode_payloads(app, &value)? {
+                    let event_id = app.payload_event_id(&transaction.payload)?;
+                    if state.committed.applied_events.contains(&event_id)
+                        || state.committed.rejected_events.contains_key(&event_id)
+                    {
+                        state
+                            .committed
+                            .event_heights
+                            .entry(event_id)
+                            .or_insert(Height(*height));
+                    }
+                }
+            }
+
+            for row in recovery.proposals {
+                let value_id: ConsensusValueId =
+                    serde_json::from_slice(&row.value_id).map_err(|_| CoordinationError::Encoding)?;
+                if serde_json::to_vec(&value_id).map_err(|_| CoordinationError::Encoding)? != row.value_id {
+                    return Err(CoordinationError::Encoding);
+                }
+                let key = (row.height, row.value_id.clone());
+                let payload: ProposalRecovery =
+                    serde_json::from_str(&row.payload_json).map_err(|_| CoordinationError::Encoding)?;
+                let value: ConsensusValue =
+                    serde_json::from_slice(&payload.application_bytes).map_err(|_| CoordinationError::Encoding)?;
+                if value.id() != value_id || state.proposals.contains_key(&key) {
+                    return Err(CoordinationError::Encoding);
+                }
+                if let Some(metadata) = &payload.metadata {
+                    if metadata.height.0 != row.height || state.domain.is_none() {
+                        return Err(CoordinationError::Encoding);
+                    }
+                    Self::validate_application_value_in_state(&state, &value, metadata.height, app)?;
+                }
+                state.proposals.insert(key, payload);
+            }
+            Ok(state)
         })();
         match result {
             Ok(state) => Ok((state, candidate)),
-            Err(error) => { if let Some(candidate) = candidate { app.discard_commit(candidate); } Err(error) }
+            Err(error) => {
+                if let Some(candidate) = candidate {
+                    app.discard_commit(candidate);
+                }
+                Err(error)
+            }
         }
     }
 
     fn restore_committed(book: NeutralBookkeeping, extension: serde_json::Value) -> CommittedState {
-        CommittedState { application: extension, initial_roster: Vec::new(), roster_history: book.roster_history, roster_owners: book.roster_owners, height: book.height, applied_events: book.applied_events, rejected_events: book.rejected_events, event_heights: book.event_heights }
+        CommittedState {
+            application: extension,
+            initial_roster: Vec::new(),
+            roster_history: book.roster_history,
+            roster_owners: book.roster_owners,
+            height: book.height,
+            applied_events: book.applied_events,
+            rejected_events: book.rejected_events,
+            event_heights: book.event_heights,
+        }
     }
 
     fn encode_decided_certificate(value: &RawDecidedValue<CoordinationContext>) -> Result<String, CoordinationError> {
@@ -995,8 +1145,7 @@ impl CoordinationApplication {
             }
         };
         let mut candidate = self.state.clone();
-        let validity = match Self::validate_application_value_in_state(&candidate, &value, height, self.app.as_ref())
-        {
+        let validity = match Self::validate_application_value_in_state(&candidate, &value, height, self.app.as_ref()) {
             Ok(()) => Validity::Valid,
             Err(CoordinationError::SignatureInvalid | CoordinationError::Encoding | CoordinationError::InvalidJson) => {
                 Validity::Invalid
@@ -1111,5 +1260,4 @@ impl CoordinationApplication {
         }
         Ok(())
     }
-
 }

@@ -34,7 +34,9 @@ pub fn roster_from_inputs(inputs: &ValidatorInputs) -> Result<Option<Vec<(Public
             if *weight == 0 || !keys.insert(*key) {
                 return Err(CoordinationError::InvalidValidatorSet);
             }
-            total = total.checked_add(*weight).ok_or(CoordinationError::InvalidValidatorSet)?;
+            total = total
+                .checked_add(*weight)
+                .ok_or(CoordinationError::InvalidValidatorSet)?;
         }
         if total > u64::MAX / 3 {
             return Err(CoordinationError::InvalidValidatorSet);
@@ -42,7 +44,11 @@ pub fn roster_from_inputs(inputs: &ValidatorInputs) -> Result<Option<Vec<(Public
         return Ok(Some(initial));
     }
     let mut fractions = inputs.fractions.clone();
-    fractions.extend(initial.iter().map(|(key, weight)| (*key, u128::from(*weight), 1)));
+    fractions.extend(
+        initial
+            .iter()
+            .map(|(key, weight)| (*key, u128::from(*weight), 1)),
+    );
     fractions.sort_by_key(|(key, _, _)| *key);
     match normalize(fractions).map_err(|_| CoordinationError::InvalidValidatorSet)? {
         RosterOutcome::Validators(roster) => Ok(Some(roster)),
@@ -51,14 +57,26 @@ pub fn roster_from_inputs(inputs: &ValidatorInputs) -> Result<Option<Vec<(Public
 }
 
 /// Records the roster effective after a committed height, preserving older heights.
-pub(super) fn record_next_roster(state: &mut CommittedState, height: u64, inputs: &ValidatorInputs) -> Result<(), RosterError> {
+pub(super) fn record_next_roster(
+    state: &mut CommittedState,
+    height: u64,
+    inputs: &ValidatorInputs,
+) -> Result<(), RosterError> {
     let next = height.checked_add(1).ok_or(RosterError::Overflow)?;
-    let roster = roster_from_inputs(inputs).ok().flatten().unwrap_or_default();
+    let roster = roster_from_inputs(inputs)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let mut owners = Vec::with_capacity(roster.len());
     for (key, _) in &roster {
-        let mut matching = inputs.owners.iter().filter(|(owner_key, _)| owner_key == key);
+        let mut matching = inputs
+            .owners
+            .iter()
+            .filter(|(owner_key, _)| owner_key == key);
         let owner = matching.next().ok_or(RosterError::InvalidAllocation)?.1;
-        if matching.next().is_some() { return Err(RosterError::InvalidAllocation); }
+        if matching.next().is_some() {
+            return Err(RosterError::InvalidAllocation);
+        }
         owners.push((*key, owner));
     }
     state.roster_owners.insert(next, owners);
@@ -155,7 +173,9 @@ fn normalize(fractions: Vec<(PublicKey, u128, u128)>) -> Result<RosterOutcome, R
 
 #[cfg(test)]
 mod tests {
-    use super::{record_next_roster, roster_from_inputs, CommittedState, CoordinationError, PublicKey, ValidatorInputs};
+    use super::{
+        CommittedState, CoordinationError, PublicKey, ValidatorInputs, record_next_roster, roster_from_inputs,
+    };
     use crate::coordination::types::UserId;
 
     #[test]
@@ -163,7 +183,10 @@ mod tests {
         let mut state = CommittedState::default();
         let mut inputs = ValidatorInputs {
             fractions: vec![(PublicKey([1; 32]), 3, 1), (PublicKey([2; 32]), 5, 1)],
-            owners: vec![(PublicKey([1; 32]), UserId([1; 32])), (PublicKey([2; 32]), UserId([2; 32]))],
+            owners: vec![
+                (PublicKey([1; 32]), UserId([1; 32])),
+                (PublicKey([2; 32]), UserId([2; 32])),
+            ],
             ..ValidatorInputs::default()
         };
         record_next_roster(&mut state, 0, &inputs).unwrap();
@@ -171,24 +194,49 @@ mod tests {
         inputs.fractions[1].1 = 7;
         record_next_roster(&mut state, 1, &inputs).unwrap();
         assert_eq!(state.roster_history[&1], old);
-        assert_eq!(state.roster_history[&2], vec![(PublicKey([1; 32]), 3), (PublicKey([2; 32]), 7)]);
+        assert_eq!(
+            state.roster_history[&2],
+            vec![(PublicKey([1; 32]), 3), (PublicKey([2; 32]), 7)]
+        );
     }
 
     #[test]
     fn exact_common_denominator_and_reduction() {
         let inputs = ValidatorInputs {
-            fractions: vec![(PublicKey([1; 32]), 3, 3), (PublicKey([2; 32]), 6, 3), (PublicKey([3; 32]), 5, 3), (PublicKey([4; 32]), 10, 3)],
+            fractions: vec![
+                (PublicKey([1; 32]), 3, 3),
+                (PublicKey([2; 32]), 6, 3),
+                (PublicKey([3; 32]), 5, 3),
+                (PublicKey([4; 32]), 10, 3),
+            ],
             ..ValidatorInputs::default()
         };
-        assert_eq!(roster_from_inputs(&inputs).unwrap(), Some(vec![(PublicKey([1; 32]), 3), (PublicKey([2; 32]), 6), (PublicKey([3; 32]), 5), (PublicKey([4; 32]), 10)]));
+        assert_eq!(
+            roster_from_inputs(&inputs).unwrap(),
+            Some(vec![
+                (PublicKey([1; 32]), 3),
+                (PublicKey([2; 32]), 6),
+                (PublicKey([3; 32]), 5),
+                (PublicKey([4; 32]), 10)
+            ])
+        );
     }
 
     #[test]
     fn rejects_duplicates_and_overflow() {
         let key = PublicKey([1; 32]);
-        let mut inputs = ValidatorInputs { fractions: vec![(key, 1, 1), (key, 1, 1)], ..ValidatorInputs::default() };
-        assert!(matches!(roster_from_inputs(&inputs), Err(CoordinationError::InvalidValidatorSet)));
+        let mut inputs = ValidatorInputs {
+            fractions: vec![(key, 1, 1), (key, 1, 1)],
+            ..ValidatorInputs::default()
+        };
+        assert!(matches!(
+            roster_from_inputs(&inputs),
+            Err(CoordinationError::InvalidValidatorSet)
+        ));
         inputs.fractions = vec![(key, u128::MAX, 1)];
-        assert!(matches!(roster_from_inputs(&inputs), Err(CoordinationError::InvalidValidatorSet)));
+        assert!(matches!(
+            roster_from_inputs(&inputs),
+            Err(CoordinationError::InvalidValidatorSet)
+        ));
     }
 }

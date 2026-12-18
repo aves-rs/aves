@@ -5,6 +5,27 @@ use std::sync::{Arc, OnceLock};
 use crate::auth::{AuthBootOptions, AvesAuthError, ConstructionResult};
 use crate::bus::BusRpcContext;
 
+#[cfg(test)]
+mod coordination_composition_tests {
+    use super::{ConstructionFacade, ConstructionInputs, ServiceSlotRegistry};
+    use crate::bus::{BusRpcContext, EventBus};
+    use crate::coordination::{CoordinationBroadcast, CoordinationDomain};
+    use crate::runtime::DomainDescriptor;
+
+    #[tokio::test]
+    #[should_panic(expected = "Coordination application must be supplied explicitly")]
+    async fn coordination_requires_an_explicit_application_input() {
+        let mut bus = EventBus::<CoordinationBroadcast>::new();
+        let mut services = ServiceSlotRegistry::new();
+        let inputs = ConstructionInputs::new();
+        let mut facade =
+            ConstructionFacade::new_with_root_context(&mut bus, &mut services, &inputs, BusRpcContext::unavailable());
+        DomainDescriptor::for_domain::<CoordinationDomain>("coordination")
+            .construct(&mut facade)
+            .await;
+    }
+}
+
 /// Typed construction inputs shared by independently owned runtime domains.
 #[derive(Default)]
 pub struct ConstructionInputs {

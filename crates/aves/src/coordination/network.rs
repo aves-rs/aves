@@ -34,13 +34,10 @@ pub(super) enum ApplicationEvent {
 }
 
 /// Encodes the application envelope and checks the iroh 0.101 neighbor frame size.
-pub(super) fn encode_transaction(
-    transaction: &str,
-    max_message_size: usize,
-) -> Result<Vec<u8>, ChainNetworkError> {
-    let transaction = serde_json::value::RawValue::from_string(transaction.to_owned()).map_err(ChainPayloadError::from)?;
-    let payload = serde_json::to_vec(&ChainWireMessage::Transaction(transaction))
-        .map_err(ChainPayloadError::from)?;
+pub(super) fn encode_transaction(transaction: &str, max_message_size: usize) -> Result<Vec<u8>, ChainNetworkError> {
+    let transaction =
+        serde_json::value::RawValue::from_string(transaction.to_owned()).map_err(ChainPayloadError::from)?;
+    let payload = serde_json::to_vec(&ChainWireMessage::Transaction(transaction)).map_err(ChainPayloadError::from)?;
     // The 0.101 stream header carries the topic; the frame holds tags, hash, length and scope.
     let mut length = payload.len();
     let mut varint_bytes = 1usize;
@@ -345,10 +342,7 @@ impl CoordinationNetwork {
                         let wire: ChainWireMessage = serde_json::from_value(value).map_err(ChainPayloadError::from)?;
                         if let ChainWireMessage::Transaction(transaction) = wire {
                             application
-                                .try_send(ApplicationEvent::Transaction(
-                                    message.delivered_from,
-                                    Box::new(*transaction),
-                                ))
+                                .try_send(ApplicationEvent::Transaction(message.delivered_from, transaction))
                                 .map_err(|_| ChainNetworkError::ApplicationQueueUnavailable)?;
                         }
                         continue;

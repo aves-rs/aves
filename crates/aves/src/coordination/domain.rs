@@ -14,7 +14,9 @@ use super::handle::Handle;
 pub struct CoordinationAppInput(pub CoordinationAppFactory);
 impl CoordinationAppInput {
     /// Supplies the factory for hosted coordination applications.
-    pub fn new(factory: CoordinationAppFactory) -> Self { Self(factory) }
+    pub fn new(factory: CoordinationAppFactory) -> Self {
+        Self(factory)
+    }
 }
 use super::messages::{
     CoordinationBroadcast, CoordinationPrivilegedSignMachineRecord, CoordinationPrivilegedStartAllServers,

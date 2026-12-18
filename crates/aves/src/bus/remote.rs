@@ -17,8 +17,8 @@ use thiserror::Error;
 use tokio::task::JoinSet;
 
 use crate::auth::{
-    AuthAdmissionRegistry, AvesAuthError, ConnectionSlot, Jwt, MachineIssuerId, NativeProtocol, connect_known,
-    issuer_from_jwt,
+    AuthAdmissionRegistry, AvesAuthError, ConnectionSlot, Jwt, MachineIssuerId, NativeProtocol, SharedConnectionError,
+    issuer_from_jwt, shared_connection,
 };
 
 use super::messages::{BusIngress, BusRpcContext};
@@ -78,22 +78,34 @@ impl IrohProtocolHandler {
 
 impl ProtocolHandler for IrohProtocolHandler {
     /// Serves each operation stream concurrently, so callers sharing one connection
-    /// never wait on each other. A failed operation closes the connection.
+    /// never wait on each other. A failed operation is isolated to its stream.
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let remote_node_id = connection.remote_id();
         let mut operations = JoinSet::new();
-        loop {
+        let outcome = loop {
             tokio::select! {
                 accepted = connection.accept_bi() => match accepted {
                     Ok((send, recv)) => {
                         operations.spawn(self.clone().serve(remote_node_id, send, recv));
                     }
-                    Err(ConnectionError::LocallyClosed) | Err(ConnectionError::ApplicationClosed(_)) => return Ok(()),
-                    Err(source) => return Err(AcceptError::from_err(source)),
+                    Err(ConnectionError::LocallyClosed) | Err(ConnectionError::ApplicationClosed(_)) => break Ok(()),
+                    Err(source) => break Err(AcceptError::from_err(source)),
                 },
-                Some(result) = operations.join_next() => result.map_err(AcceptError::from_err)??,
+                Some(result) = operations.join_next() => match result {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => tracing::debug!(%error, "Bus operation failed"),
+                    Err(error) => tracing::warn!(%error, "Bus operation task failed"),
+                },
+            }
+        };
+        while let Some(result) = operations.join_next().await {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::debug!(%error, "Bus operation failed"),
+                Err(error) => tracing::warn!(%error, "Bus operation task failed"),
             }
         }
+        outcome
     }
 }
 
@@ -111,22 +123,15 @@ async fn connection(
         .entry((endpoint.id(), expected))
         .or_default()
         .clone();
-    let mut cached = slot.lock().await;
-    if let Some(connection) = cached
-        .as_ref()
-        .filter(|connection| connection.close_reason().is_none() && Some(connection.stable_id()) != stale)
-    {
-        return Ok(connection.clone());
-    }
-    let connection = connect_known(endpoint, target, BUS_ALPN)
+    shared_connection(&slot, endpoint, target, BUS_ALPN, stale)
         .await
-        .map_err(|error| RemoteOperationError::Connect(Box::new(error)))?;
-    let actual = connection.remote_id();
-    if actual != expected {
-        return Err(RemoteOperationError::IdentityMismatch { expected, actual });
-    }
-    *cached = Some(connection.clone());
-    Ok(connection)
+        .map(|(connection, _)| connection)
+        .map_err(|error| match error {
+            SharedConnectionError::Connect(error) => RemoteOperationError::Connect(Box::new(error)),
+            SharedConnectionError::IdentityMismatch { expected, actual } => {
+                RemoteOperationError::IdentityMismatch { expected, actual }
+            }
+        })
 }
 
 /// The minimal wire request for one generated public Bus operation.
@@ -360,6 +365,178 @@ mod tests {
     use super::*;
     use crate::auth::{ApprovedIssuer, OperationGrants, PeerGrants, QualifiedOperation, RelationshipKey};
     use crate::bus::{OperationDispatchFuture, RequestOperationKind};
+
+    #[derive(Debug, Clone)]
+    struct ObservedHandler {
+        inner: IrohProtocolHandler,
+        connections: tokio::sync::mpsc::UnboundedSender<Connection>,
+    }
+
+    impl ProtocolHandler for ObservedHandler {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            let _ = self.connections.send(connection.clone());
+            self.inner.accept(connection).await
+        }
+    }
+
+    async fn loopback() -> Endpoint {
+        use iroh::{RelayMode, endpoint::presets};
+        Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .clear_relay_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn calls_reuse_and_replace_connections_without_replaying_written_requests() {
+        use iroh::protocol::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = loopback().await;
+        let client = loopback().await;
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let handler = IrohProtocolHandler::new(Arc::new({
+            let invocations = invocations.clone();
+            move |_, request| {
+                let invocations = invocations.clone();
+                Box::pin(async move {
+                    invocations.fetch_add(1, Ordering::SeqCst);
+                    if request == b"\"fail\"" {
+                        return Err(Box::new(IoError::other("intentional failure")) as Box<dyn StdError + Send + Sync>);
+                    }
+                    Ok(request)
+                })
+            }
+        }));
+        let (accepted, mut connections) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::builder(server.clone())
+            .accept(
+                BUS_ALPN,
+                ObservedHandler {
+                    inner: handler,
+                    connections: accepted,
+                },
+            )
+            .spawn();
+        let target = server.addr();
+        assert_eq!(
+            call::<_, String>(&client, target.clone(), &"one")
+                .await
+                .unwrap(),
+            "one"
+        );
+        let first = connection(&client, target.clone(), None).await.unwrap();
+        assert_eq!(
+            call::<_, String>(&client, target.clone(), &"two")
+                .await
+                .unwrap(),
+            "two"
+        );
+        assert_eq!(
+            first.stable_id(),
+            connection(&client, target.clone(), None)
+                .await
+                .unwrap()
+                .stable_id()
+        );
+        assert!(
+            call::<_, String>(&client, target.clone(), &"fail")
+                .await
+                .is_err()
+        );
+        assert_eq!(invocations.load(Ordering::SeqCst), 3);
+
+        let peer_connection = connections.recv().await.unwrap();
+        peer_connection.close(0u32.into(), b"test close");
+        first.closed().await;
+        let replacement = connection(&client, target.clone(), None).await.unwrap();
+        assert_ne!(first.stable_id(), replacement.stable_id());
+        assert_eq!(
+            call::<_, String>(&client, target.clone(), &"three")
+                .await
+                .unwrap(),
+            "three"
+        );
+        assert_eq!(
+            replacement.stable_id(),
+            connection(&client, target.clone(), None)
+                .await
+                .unwrap()
+                .stable_id()
+        );
+        let fresh = connection(&client, target, Some(replacement.stable_id()))
+            .await
+            .unwrap();
+        assert_ne!(replacement.stable_id(), fresh.stable_id());
+        assert_eq!(invocations.load(Ordering::SeqCst), 4);
+        router.shutdown().await.unwrap();
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn failed_stream_does_not_interrupt_other_operations() {
+        use iroh::{RelayMode, endpoint::presets, protocol::Router};
+        use std::net::Ipv4Addr;
+        use tokio::sync::Notify;
+
+        let bind = || async {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .clear_ip_transports()
+                .clear_relay_transports()
+                .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                .unwrap()
+                .bind()
+                .await
+                .unwrap()
+        };
+        let server = bind().await;
+        let client = bind().await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let handler = IrohProtocolHandler::new(Arc::new({
+            let started = started.clone();
+            let release = release.clone();
+            move |_, request| {
+                let started = started.clone();
+                let release = release.clone();
+                Box::pin(async move {
+                    if request == b"\"pending\"" {
+                        started.notify_one();
+                        release.notified().await;
+                    } else if request == b"\"fail\"" {
+                        return Err(Box::new(IoError::other("failed")) as Box<dyn StdError + Send + Sync>);
+                    }
+                    Ok(request)
+                })
+            }
+        }));
+        let router = Router::builder(server.clone())
+            .accept(BUS_ALPN, handler)
+            .spawn();
+        let target = server.addr();
+        let pending = tokio::spawn({
+            let client = client.clone();
+            let target = target.clone();
+            async move { call::<_, String>(&client, target, &"pending").await }
+        });
+        started.notified().await;
+        assert!(
+            call::<_, String>(&client, target.clone(), &"fail")
+                .await
+                .is_err()
+        );
+        release.notify_one();
+        assert_eq!(pending.await.unwrap().unwrap(), "pending");
+        assert_eq!(call::<_, String>(&client, target, &"later").await.unwrap(), "later");
+        router.shutdown().await.unwrap();
+        client.close().await;
+    }
 
     fn dispatch_test(_: BusRpcContext, _: serde_json::Value) -> OperationDispatchFuture<String> {
         Box::pin(async { Ok(serde_json::json!("invoked")) })

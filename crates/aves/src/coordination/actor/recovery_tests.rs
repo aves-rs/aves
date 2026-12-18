@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use super::*;
 use super::super::application::{ApplicationTransaction, CoordinationApp, CoordinationAppRejection};
 use super::super::signing::ChainSigner;
 use super::super::transaction::test_genesis;
 use super::super::types::RegisteredTransaction;
+use super::*;
 
 struct FixtureApp;
 
@@ -17,7 +17,12 @@ impl CoordinationApp for FixtureApp {
         Ok(())
     }
 
-    fn apply(&self, state: &mut serde_json::Value, body: &serde_json::Value, _height: Height) -> Result<(), CoordinationAppRejection> {
+    fn apply(
+        &self,
+        state: &mut serde_json::Value,
+        body: &serde_json::Value,
+        _height: Height,
+    ) -> Result<(), CoordinationAppRejection> {
         *state = body.clone();
         Ok(())
     }
@@ -55,19 +60,24 @@ async fn explicitly_legacy_state_is_readable_but_cannot_accept_work() {
     drop(app);
 
     let mut app = open(directory.path()).await;
-    assert_eq!(app.get_chain().unwrap().domain, domain);
+    assert_eq!(app.state.domain, Some(domain));
+    assert_eq!(app.state.committed.height, Height(0));
     assert!(
         matches!(app.active_chain_consensus_params(), Err(CoordinationError::LegacyChainReadOnly { domain: d }) if d == domain)
     );
-    let body = ApplicationTransaction { body: serde_json::json!(1) };
+    let body = ApplicationTransaction {
+        body: serde_json::json!(1),
+    };
     let mut preimage = ApplicationTransaction::PURPOSE.as_bytes().to_vec();
     preimage.extend_from_slice(domain.as_bytes());
     serde_json::to_writer(&mut preimage, &body).unwrap();
-    let record = SignedBody { body, signer: key, sig: signer.sign(&preimage).0 };
-    assert!(
-        matches!(app.submit(serde_json::json!({ "Application": record })).await,
-        Err(CoordinationError::LegacyChainReadOnly { domain: d }) if d == domain)
-    );
+    let record = SignedBody {
+        body,
+        signer: key,
+        sig: signer.sign(&preimage).0,
+    };
+    assert!(matches!(app.submit(serde_json::json!({ "Application": record })).await,
+        Err(CoordinationError::LegacyChainReadOnly { domain: d }) if d == domain));
     assert!(matches!(app.create_genesis(test_genesis(domain, vec![(key, 1)])).await,
         Err(CoordinationError::LegacyChainReadOnly { domain: d }) if d == domain));
 }

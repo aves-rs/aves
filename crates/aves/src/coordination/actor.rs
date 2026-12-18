@@ -35,7 +35,10 @@ use super::persistence::CoordinationStore;
 use super::serialization::CoordinationJsonCodec;
 use super::signing::{CoordinationSigner, CoordinationVerifier};
 use super::transaction::ConsensusMessageAdapter;
-use super::types::{ChainRecord, CoordinationContext, CoordinationError, CoordinationEventId, CoordinationNodeConfig, DomainId, PublicKey};
+use super::types::{
+    ChainRecord, CoordinationContext, CoordinationError, CoordinationEventId, CoordinationNodeConfig, DomainId,
+    PublicKey,
+};
 
 struct HostEvent {
     domain: DomainId,
@@ -156,40 +159,70 @@ impl Actor {
     }
 
     async fn handle_app_command(&mut self, command: AppCommand) {
-            match command {
-                AppCommand::Sign(domain, record, reply) => {
-                    let services = self.peer_services();
-                    let result = if let Some(host) = self.hosts.get(&domain) {
-                        let pending: Vec<_> = host.abci.state.pending.iter().map(|(id, p)| (*id, p.payload.clone())).collect();
-                        super::signing::sign_machine_record(services.as_deref(), host.abci.app.as_ref(), domain, record, true, &pending).await
-                    } else {
-                        let app = (self.app_factory)();
-                        super::signing::sign_machine_record(services.as_deref(), app.as_ref(), domain, record, false, &[]).await
-                    };
-                    let _ = reply.send(result);
-                }
-                AppCommand::Submit(domain, body, reply) => {
-                    let result = if let Some(mut host) = self.hosts.remove(&domain) {
+        match command {
+            AppCommand::Sign(domain, record, reply) => {
+                let services = self.peer_services();
+                let result = if let Some(host) = self.hosts.get(&domain) {
+                    let pending: Vec<_> = host
+                        .abci
+                        .state
+                        .pending
+                        .iter()
+                        .map(|(id, p)| (*id, p.payload.clone()))
+                        .collect();
+                    super::signing::sign_machine_record(
+                        services.as_deref(),
+                        host.abci.app.as_ref(),
+                        domain,
+                        record,
+                        true,
+                        &pending,
+                    )
+                    .await
+                } else {
+                    let app = (self.app_factory)();
+                    super::signing::sign_machine_record(services.as_deref(), app.as_ref(), domain, record, false, &[])
+                        .await
+                };
+                let _ = reply.send(result);
+            }
+            AppCommand::Submit(domain, body, reply) => {
+                let result = if let Some(mut host) = self.hosts.remove(&domain) {
                     let result = if host.abci.app.authorize_successor(&body).is_ok() {
                         self.regenesis(&mut host, body).await
                     } else {
                         self.submit(&mut host, body).await
                     };
-                    self.hosts.insert(host.abci.state.domain.unwrap_or(domain), host);
-                        result
-                    } else { Err(CoordinationError::ChainNotHosted { domain }) };
-                    let _ = reply.send(result);
-                }
-                AppCommand::Status(domain, event_id, reply) => {
-                    let result = self.hosts.get(&domain).ok_or(CoordinationError::ChainNotHosted { domain }).and_then(|host| host.abci.submission_status(event_id));
-                    let _ = reply.send(result);
-                }
-                AppCommand::Query(domain, key, reply) => {
-                    let result = self.hosts.get(&domain).ok_or(CoordinationError::ChainNotHosted { domain }).map(|host| host.abci.app.query(&host.abci.state.committed.application, &key));
-                    let _ = reply.send(result);
-                }
+                    self.hosts
+                        .insert(host.abci.state.domain.unwrap_or(domain), host);
+                    result
+                } else {
+                    Err(CoordinationError::ChainNotHosted { domain })
+                };
+                let _ = reply.send(result);
+            }
+            AppCommand::Status(domain, event_id, reply) => {
+                let result = self
+                    .hosts
+                    .get(&domain)
+                    .ok_or(CoordinationError::ChainNotHosted { domain })
+                    .and_then(|host| host.abci.submission_status(event_id));
+                let _ = reply.send(result);
+            }
+            AppCommand::Query(domain, key, reply) => {
+                let result = self
+                    .hosts
+                    .get(&domain)
+                    .ok_or(CoordinationError::ChainNotHosted { domain })
+                    .map(|host| {
+                        host.abci
+                            .app
+                            .query(&host.abci.state.committed.application, &key)
+                    });
+                let _ = reply.send(result);
             }
         }
+    }
 
     fn peer_services(&self) -> Option<Arc<dyn MachinePeerService>> {
         self.sync_services_reader
@@ -199,125 +232,240 @@ impl Actor {
     }
 
     /// Routes typed coordination operations to the configured chain-host interface.
-    async fn handle_message(&mut self,
-    payload: CoordinationRequestPayload,) -> Result<CoordinationResponse, CoordinationError> {
-            if matches!(payload, CoordinationRequestPayload::StartAllServers | CoordinationRequestPayload::StopAllServers) {
-                let start = matches!(payload, CoordinationRequestPayload::StartAllServers);
-                let domains: Vec<_> = self.hosts.keys().copied().collect();
-                for domain in domains {
-                    if let Some(mut host) = self.hosts.remove(&domain) {
-                        if start {
-                            host.server_requested = true;
-                            if let Err(error) = self.start_server(&mut host).await {
-                                if !matches!(error, CoordinationError::PeerServicesPending) { tracing::warn!(%error, "coordination startup failed; retrying"); }
-                                self.schedule_retry(&mut host);
+    async fn handle_message(
+        &mut self,
+        payload: CoordinationRequestPayload,
+    ) -> Result<CoordinationResponse, CoordinationError> {
+        if matches!(
+            payload,
+            CoordinationRequestPayload::StartAllServers | CoordinationRequestPayload::StopAllServers
+        ) {
+            let start = matches!(payload, CoordinationRequestPayload::StartAllServers);
+            let domains: Vec<_> = self.hosts.keys().copied().collect();
+            for domain in domains {
+                if let Some(mut host) = self.hosts.remove(&domain) {
+                    if start {
+                        host.server_requested = true;
+                        if let Err(error) = self.start_server(&mut host).await {
+                            if !matches!(error, CoordinationError::PeerServicesPending) {
+                                tracing::warn!(%error, "coordination startup failed; retrying");
                             }
-                        } else {
-                            host.server_requested = false;
-                            host.restart_after_recovery = false;
-                            if let Err(error) = self.stop_server(&mut host).await { tracing::error!(%error, "coordination shutdown failed"); }
+                            self.schedule_retry(&mut host);
                         }
-                        self.hosts.insert(domain, host);
+                    } else {
+                        host.server_requested = false;
+                        host.restart_after_recovery = false;
+                        if let Err(error) = self.stop_server(&mut host).await {
+                            tracing::error!(%error, "coordination shutdown failed");
+                        }
                     }
+                    self.hosts.insert(domain, host);
                 }
-                return Ok(if start { CoordinationResponse::ServerStarted } else { CoordinationResponse::ServerStopped });
             }
-            let domain = match &payload {
-                CoordinationRequestPayload::GetEffectiveRoster { domain, .. } | CoordinationRequestPayload::SignMachineRecord { domain, .. } | CoordinationRequestPayload::StartServer { domain } | CoordinationRequestPayload::StopServer { domain } | CoordinationRequestPayload::Genesis { domain, .. } | CoordinationRequestPayload::ExportSnapshot { domain } | CoordinationRequestPayload::AdoptSnapshot { domain, .. } | CoordinationRequestPayload::GetChain { domain } | CoordinationRequestPayload::GetSubmissionStatus { domain, .. } => *domain,
-                CoordinationRequestPayload::JoinChain { descriptor, .. } => descriptor.body.domain,
-                CoordinationRequestPayload::StartAllServers | CoordinationRequestPayload::StopAllServers => unreachable!(),
-            };
-            match &payload {
-                CoordinationRequestPayload::Genesis { genesis, .. } if genesis.body.domain != domain => return Err(CoordinationError::InvalidSnapshot),
-                CoordinationRequestPayload::Genesis { .. } | CoordinationRequestPayload::JoinChain { .. } if self.store.load_retired(domain).await?.is_some() => return Err(CoordinationError::DomainRetired { domain }),
-                CoordinationRequestPayload::AdoptSnapshot { snapshot, .. } if snapshot.domain != domain => return Err(CoordinationError::InvalidSnapshot),
-                CoordinationRequestPayload::ExportSnapshot { .. } if !self.hosts.contains_key(&domain) => {
-                    let recovery = self.store.load_retired(domain).await?.ok_or(CoordinationError::ChainNotHosted { domain })?;
-                    let mut abci = CoordinationApplication::with_store(self.store.clone(), (self.app_factory)(), None);
-                    abci.state = CoordinationApplication::restore_startup(recovery, abci.app.as_ref())?;
-                    return abci.export_snapshot(Some(domain)).map(|snapshot| CoordinationResponse::Snapshot { snapshot });
-                }
-                CoordinationRequestPayload::SignMachineRecord { record, .. } if !self.hosts.contains_key(&domain) => {
-                    let app = (self.app_factory)();
-                    let services = self.peer_services();
-                    let (signed_bytes, event_id) = super::signing::sign_machine_record(services.as_deref(), app.as_ref(), domain, record.clone(), false, &[]).await?;
-                    return Ok(CoordinationResponse::SignedMachineRecord { signed_bytes, event_id });
-                }
-                _ => {}
+            return Ok(if start {
+                CoordinationResponse::ServerStarted
+            } else {
+                CoordinationResponse::ServerStopped
+            });
+        }
+        let domain = match &payload {
+            CoordinationRequestPayload::GetEffectiveRoster { domain, .. }
+            | CoordinationRequestPayload::SignMachineRecord { domain, .. }
+            | CoordinationRequestPayload::StartServer { domain }
+            | CoordinationRequestPayload::StopServer { domain }
+            | CoordinationRequestPayload::Genesis { domain, .. }
+            | CoordinationRequestPayload::ExportSnapshot { domain }
+            | CoordinationRequestPayload::AdoptSnapshot { domain, .. }
+            | CoordinationRequestPayload::GetChain { domain }
+            | CoordinationRequestPayload::GetSubmissionStatus { domain, .. } => *domain,
+            CoordinationRequestPayload::JoinChain { descriptor, .. } => descriptor.body.domain,
+            CoordinationRequestPayload::StartAllServers | CoordinationRequestPayload::StopAllServers => unreachable!(),
+        };
+        match &payload {
+            CoordinationRequestPayload::Genesis { genesis, .. } if genesis.body.domain != domain => {
+                return Err(CoordinationError::InvalidSnapshot);
             }
-            let new_host = !self.hosts.contains_key(&domain) && matches!(&payload, CoordinationRequestPayload::Genesis { .. } | CoordinationRequestPayload::AdoptSnapshot { .. } | CoordinationRequestPayload::JoinChain { .. });
+            CoordinationRequestPayload::Genesis { .. } | CoordinationRequestPayload::JoinChain { .. }
+                if self.store.load_retired(domain).await?.is_some() =>
+            {
+                return Err(CoordinationError::DomainRetired { domain });
+            }
+            CoordinationRequestPayload::AdoptSnapshot { snapshot, .. } if snapshot.domain != domain => {
+                return Err(CoordinationError::InvalidSnapshot);
+            }
+            CoordinationRequestPayload::ExportSnapshot { .. } if !self.hosts.contains_key(&domain) => {
+                let recovery = self
+                    .store
+                    .load_retired(domain)
+                    .await?
+                    .ok_or(CoordinationError::ChainNotHosted { domain })?;
+                let mut abci = CoordinationApplication::with_store(self.store.clone(), (self.app_factory)(), None);
+                abci.state = CoordinationApplication::restore_startup(recovery, abci.app.as_ref())?;
+                return abci
+                    .export_snapshot(Some(domain))
+                    .map(|snapshot| CoordinationResponse::Snapshot { snapshot });
+            }
+            CoordinationRequestPayload::SignMachineRecord { record, .. } if !self.hosts.contains_key(&domain) => {
+                let app = (self.app_factory)();
+                let services = self.peer_services();
+                let (signed_bytes, event_id) = super::signing::sign_machine_record(
+                    services.as_deref(),
+                    app.as_ref(),
+                    domain,
+                    record.clone(),
+                    false,
+                    &[],
+                )
+                .await?;
+                return Ok(CoordinationResponse::SignedMachineRecord { signed_bytes, event_id });
+            }
+            _ => {}
+        }
+        let new_host = !self.hosts.contains_key(&domain)
+            && matches!(
+                &payload,
+                CoordinationRequestPayload::Genesis { .. }
+                    | CoordinationRequestPayload::AdoptSnapshot { .. }
+                    | CoordinationRequestPayload::JoinChain { .. }
+            );
+        if new_host {
+            let abci = CoordinationApplication::with_store(self.store.clone(), (self.app_factory)(), None);
+            self.hosts.insert(domain, ChainHost::new(abci));
+        }
+        let mut host = self
+            .hosts
+            .remove(&domain)
+            .ok_or(CoordinationError::ChainNotHosted { domain })?;
+        let result = self.handle_host_message(&mut host, payload).await;
+        if matches!(result, Err(CoordinationError::GenesisConflict { .. })) {
+            host.server_requested = false;
+            host.restart_after_recovery = false;
+            let _ = self.stop_server(&mut host).await;
+        }
+        let final_domain = host.abci.state.domain.unwrap_or(domain);
+        if !new_host || result.is_ok() {
             if new_host {
-                let abci = CoordinationApplication::with_store(self.store.clone(), (self.app_factory)(), None);
-                self.hosts.insert(domain, ChainHost::new(abci));
+                host.abci.app.on_install(final_domain);
             }
-            let mut host = self.hosts.remove(&domain).ok_or(CoordinationError::ChainNotHosted { domain })?;
-            let result = self.handle_host_message(&mut host, payload).await;
-            if matches!(result, Err(CoordinationError::GenesisConflict { .. })) {
+            self.hosts.insert(final_domain, host);
+        }
+        result
+    }
+
+    async fn handle_host_message(
+        &mut self,
+        host: &mut ChainHost,
+        payload: CoordinationRequestPayload,
+    ) -> Result<CoordinationResponse, CoordinationError> {
+        match payload {
+            CoordinationRequestPayload::GetEffectiveRoster { height, .. } => {
+                let (height, validators, halted) = super::roster::effective_roster(&host.abci.state.committed, height)?;
+                Ok(CoordinationResponse::EffectiveRoster {
+                    height,
+                    validators,
+                    halted,
+                })
+            }
+            CoordinationRequestPayload::SignMachineRecord { domain, record } => {
+                let services = self.peer_services();
+                let pending: Vec<_> = host
+                    .abci
+                    .state
+                    .pending
+                    .iter()
+                    .map(|(id, p)| (*id, p.payload.clone()))
+                    .collect();
+                let (signed_bytes, event_id) = super::signing::sign_machine_record(
+                    services.as_deref(),
+                    host.abci.app.as_ref(),
+                    domain,
+                    record,
+                    true,
+                    &pending,
+                )
+                .await?;
+                Ok(CoordinationResponse::SignedMachineRecord { signed_bytes, event_id })
+            }
+            CoordinationRequestPayload::StartAllServers | CoordinationRequestPayload::StopAllServers => unreachable!(),
+            CoordinationRequestPayload::StartServer { .. } => {
+                let result = self.start_server(host).await;
+                if result.is_ok() || matches!(&result, Err(CoordinationError::PeerServicesPending)) {
+                    host.server_requested = true;
+                }
+                if result.is_err() && host.server_requested {
+                    self.schedule_retry(host);
+                }
+                result.map(|()| CoordinationResponse::ServerStarted)
+            }
+            CoordinationRequestPayload::StopServer { .. } => {
                 host.server_requested = false;
                 host.restart_after_recovery = false;
-                let _ = self.stop_server(&mut host).await;
+                self.stop_server(host)
+                    .await
+                    .map(|()| CoordinationResponse::ServerStopped)
             }
-            let final_domain = host.abci.state.domain.unwrap_or(domain);
-            if !new_host || result.is_ok() {
-                if new_host { host.abci.app.on_install(final_domain); }
-                self.hosts.insert(final_domain, host);
+            CoordinationRequestPayload::Genesis { genesis, .. } => host
+                .abci
+                .create_genesis(genesis)
+                .await
+                .map(|record| CoordinationResponse::Chain { record }),
+            CoordinationRequestPayload::JoinChain {
+                descriptor,
+                expected_snapshot_hash,
+                participants,
+            } => {
+                let record = host
+                    .abci
+                    .join_chain(descriptor, expected_snapshot_hash, participants)
+                    .await?;
+                host.server_requested = true;
+                if let Err(error) = self.start_server(host).await {
+                    if !matches!(error, CoordinationError::PeerServicesPending) {
+                        tracing::warn!(%error, "coordination join attachment failed; retrying");
+                    }
+                    self.schedule_retry(host);
+                }
+                Ok(CoordinationResponse::Chain { record })
             }
-            result
-        }
-
-    async fn handle_host_message(&mut self,
-    host: &mut ChainHost,
-    payload: CoordinationRequestPayload,) -> Result<CoordinationResponse, CoordinationError> {
-            match payload {
-                CoordinationRequestPayload::GetEffectiveRoster { height, .. } => {
-                    let (height, validators, halted) = super::roster::effective_roster(&host.abci.state.committed, height)?;
-                    Ok(CoordinationResponse::EffectiveRoster { height, validators, halted })
+            CoordinationRequestPayload::ExportSnapshot { domain } => host
+                .abci
+                .export_chain_snapshot(Some(domain))
+                .await
+                .map(|snapshot| CoordinationResponse::Snapshot { snapshot }),
+            CoordinationRequestPayload::AdoptSnapshot {
+                snapshot,
+                expected_hash,
+                ..
+            } => {
+                self.stop_server(host).await?;
+                let result = host.abci.adopt_snapshot(snapshot, expected_hash).await;
+                if host.server_requested
+                    && let Err(error) = self.start_server(host).await
+                {
+                    tracing::warn!(%error, "coordination restart after snapshot failed");
+                    self.schedule_retry(host);
                 }
-                CoordinationRequestPayload::SignMachineRecord { domain, record } => {
-                    let services = self.peer_services();
-                    let pending: Vec<_> = host.abci.state.pending.iter().map(|(id, p)| (*id, p.payload.clone())).collect();
-                    let (signed_bytes, event_id) = super::signing::sign_machine_record(services.as_deref(), host.abci.app.as_ref(), domain, record, true, &pending).await?;
-                    Ok(CoordinationResponse::SignedMachineRecord { signed_bytes, event_id })
-                }
-                CoordinationRequestPayload::StartAllServers | CoordinationRequestPayload::StopAllServers => unreachable!(),
-                CoordinationRequestPayload::StartServer { .. } => {
-                    let result = self.start_server(host).await;
-                    if result.is_ok() || matches!(&result, Err(CoordinationError::PeerServicesPending)) { host.server_requested = true; }
-                    if result.is_err() && host.server_requested { self.schedule_retry(host); }
-                    result.map(|()| CoordinationResponse::ServerStarted)
-                }
-                CoordinationRequestPayload::StopServer { .. } => {
-                    host.server_requested = false;
-                    host.restart_after_recovery = false;
-                    self.stop_server(host).await.map(|()| CoordinationResponse::ServerStopped)
-                }
-                CoordinationRequestPayload::Genesis { genesis, .. } => host.abci.create_genesis(genesis).await.map(|record| CoordinationResponse::Chain { record }),
-                CoordinationRequestPayload::JoinChain { descriptor, expected_snapshot_hash, participants } => {
-                    let record = host.abci.join_chain(descriptor, expected_snapshot_hash, participants).await?;
-                    host.server_requested = true;
-                    if let Err(error) = self.start_server(host).await {
-                        if !matches!(error, CoordinationError::PeerServicesPending) { tracing::warn!(%error, "coordination join attachment failed; retrying"); }
-                        self.schedule_retry(host);
-                    }
-                    Ok(CoordinationResponse::Chain { record })
-                }
-                CoordinationRequestPayload::ExportSnapshot { domain } => host.abci.export_chain_snapshot(Some(domain)).await.map(|snapshot| CoordinationResponse::Snapshot { snapshot }),
-                CoordinationRequestPayload::AdoptSnapshot { snapshot, expected_hash, .. } => {
-                    self.stop_server(host).await?;
-                    let result = host.abci.adopt_snapshot(snapshot, expected_hash).await;
-                    if host.server_requested && let Err(error) = self.start_server(host).await {
-                        tracing::warn!(%error, "coordination restart after snapshot failed");
-                        self.schedule_retry(host);
-                    }
-                    result.map(|record| CoordinationResponse::Chain { record })
-                }
+                result.map(|record| CoordinationResponse::Chain { record })
+            }
             CoordinationRequestPayload::GetChain { .. } => {
-                let domain = host.abci.state.domain.ok_or(CoordinationError::NotImplemented)?;
-                Ok(CoordinationResponse::Chain { record: ChainRecord { domain, height: host.abci.state.committed.height } })
+                let domain = host
+                    .abci
+                    .state
+                    .domain
+                    .ok_or(CoordinationError::NotImplemented)?;
+                Ok(CoordinationResponse::Chain {
+                    record: ChainRecord {
+                        domain,
+                        height: host.abci.state.committed.height,
+                    },
+                })
             }
-                CoordinationRequestPayload::GetSubmissionStatus { event_id, .. } => host.abci.submission_status(event_id).map(|status| CoordinationResponse::SubmissionStatus { status }),
-            }
+            CoordinationRequestPayload::GetSubmissionStatus { event_id, .. } => host
+                .abci
+                .submission_status(event_id)
+                .map(|status| CoordinationResponse::SubmissionStatus { status }),
         }
+    }
 
     fn schedule_retry(&mut self, host: &mut ChainHost) {
         if host.pending_start || !host.server_requested {
@@ -607,22 +755,28 @@ impl Actor {
             .clone()
             .ok_or(CoordinationError::NotImplemented)?;
         let participants = {
-                    let state = &host.abci.state.committed;
-                    let keys = host.abci.app.participant_keys();
-                    let mut participants = keys.members;
-                    if state.height.0 == 0 && let Some(genesis) = &host.abci.state.genesis {
-                        participants.extend(genesis.participants.iter().copied());
-                    }
-                    if let Ok(inputs) = host.abci.app.validator_inputs(&state.application, None)
-                        && let Ok(Some(roster)) = super::roster::roster_from_inputs(&inputs) {
-                        participants.extend(roster.into_iter().map(|(key, _)| key));
-                    }
-                    participants.extend(keys.owner_machines);
-                    if participants.is_empty() && !keys.has_initial_roster && let Some(roster) = &host.abci.state.genesis_validators {
-                        participants.extend(roster.iter().map(|(key, _)| *key));
-                    }
-                    participants
-                };
+            let state = &host.abci.state.committed;
+            let keys = host.abci.app.participant_keys();
+            let mut participants = keys.members;
+            if state.height.0 == 0
+                && let Some(genesis) = &host.abci.state.genesis
+            {
+                participants.extend(genesis.participants.iter().copied());
+            }
+            if let Ok(inputs) = host.abci.app.validator_inputs(&state.application, None)
+                && let Ok(Some(roster)) = super::roster::roster_from_inputs(&inputs)
+            {
+                participants.extend(roster.into_iter().map(|(key, _)| key));
+            }
+            participants.extend(keys.owner_machines);
+            if participants.is_empty()
+                && !keys.has_initial_roster
+                && let Some(roster) = &host.abci.state.genesis_validators
+            {
+                participants.extend(roster.iter().map(|(key, _)| *key));
+            }
+            participants
+        };
         let mut transport = NetworkAttachment::start(services.as_ref(), admission, domain, &participants).await?;
         match self.build_engine(host, transport.actor.clone()).await {
             Ok((callbacks, engine)) => {
@@ -785,15 +939,21 @@ impl Actor {
     }
 
     /// Acknowledges an admitted transaction only after the ABCI durably records it.
-    async fn submit(&mut self, host: &mut ChainHost, transaction: serde_json::Value) -> Result<CoordinationEventId, CoordinationError> {
-            let event_json = host.abci.app.payload_json(&transaction)?;
-            let encoded = self.encode_for_network(host, &event_json).await?;
-            let event_id = host.abci.submit(transaction).await?;
-            if let (Some(running), Some(encoded)) = (&host.running, encoded) && running.transport.transactions.send(encoded).await.is_err() {
-                tracing::warn!("coordination transport closed before transaction publication");
-            }
-            Ok(event_id)
+    async fn submit(
+        &mut self,
+        host: &mut ChainHost,
+        transaction: serde_json::Value,
+    ) -> Result<CoordinationEventId, CoordinationError> {
+        let event_json = host.abci.app.payload_json(&transaction)?;
+        let encoded = self.encode_for_network(host, &event_json).await?;
+        let event_id = host.abci.submit(transaction).await?;
+        if let (Some(running), Some(encoded)) = (&host.running, encoded)
+            && running.transport.transactions.send(encoded).await.is_err()
+        {
+            tracing::warn!("coordination transport closed before transaction publication");
         }
+        Ok(event_id)
+    }
 
     async fn encode_for_network(
         &mut self,
@@ -817,43 +977,106 @@ impl Actor {
 
     /// Relays member transactions while replaying pending records only to validators.
     async fn handle_application_event(&mut self, host: &mut ChainHost, event: Option<ApplicationEvent>) {
-            let Some(event) = event else {
-                tracing::error!("coordination application event channel closed");
-                if let Err(error) = self.stop_server(host).await { tracing::error!(%error, "coordination transport cleanup failed"); }
-                self.schedule_retry(host);
-                return;
-            };
-            let peer = match &event { ApplicationEvent::NeighborUp(peer) | ApplicationEvent::Transaction(peer, _) => *peer };
-            let admitted = self.admission.as_ref().is_some_and(|registry| registry.current_issuers().iter().any(|issuer| issuer.issuer.public_key() == peer));
-            if !admitted { return; }
-            let validator = host.abci.active_chain_consensus_params().ok().is_some_and(|(_, validators)| validators.get_by_address(&PublicKey(*peer.as_bytes())).is_some());
-            match event {
-                ApplicationEvent::NeighborUp(_) => {
-                    if !validator { return; }
-                    if let Some(running) = &host.running {
-                        for (_, transaction) in &host.abci.state.pending {
-                            match encode_transaction(&transaction.event_json, running.transport.max_message_size) {
-                                Ok(encoded) => if running.transport.transactions.send(encoded).await.is_err() { tracing::warn!("coordination transport closed during pending replay"); break; },
-                                Err(error) => tracing::warn!(%error, "coordination pending transaction cannot be published"),
+        let Some(event) = event else {
+            tracing::error!("coordination application event channel closed");
+            if let Err(error) = self.stop_server(host).await {
+                tracing::error!(%error, "coordination transport cleanup failed");
+            }
+            self.schedule_retry(host);
+            return;
+        };
+        let peer = match &event {
+            ApplicationEvent::NeighborUp(peer) | ApplicationEvent::Transaction(peer, _) => *peer,
+        };
+        let admitted = self.admission.as_ref().is_some_and(|registry| {
+            registry
+                .current_issuers()
+                .iter()
+                .any(|issuer| issuer.issuer.public_key() == peer)
+        });
+        if !admitted {
+            return;
+        }
+        let validator = host
+            .abci
+            .active_chain_consensus_params()
+            .ok()
+            .is_some_and(|(_, validators)| {
+                validators
+                    .get_by_address(&PublicKey(*peer.as_bytes()))
+                    .is_some()
+            });
+        match event {
+            ApplicationEvent::NeighborUp(_) => {
+                if !validator {
+                    return;
+                }
+                if let Some(running) = &host.running {
+                    for (_, transaction) in &host.abci.state.pending {
+                        match encode_transaction(&transaction.event_json, running.transport.max_message_size) {
+                            Ok(encoded) => {
+                                if running.transport.transactions.send(encoded).await.is_err() {
+                                    tracing::warn!("coordination transport closed during pending replay");
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "coordination pending transaction cannot be published")
                             }
                         }
                     }
                 }
-                ApplicationEvent::Transaction(_, transaction) => {
-                    if !host.abci.app.admits_peer(PublicKey(*peer.as_bytes())) { return; }
-                    let payload: serde_json::Value = match serde_json::from_str(transaction.get()) { Ok(value) => value, Err(_) => return };
-                    let event_id = match host.abci.app.payload_event_id(&payload) { Ok(id) => id, Err(_) => return };
-                    let already_known = host.abci.state.committed.applied_events.contains(&event_id) || host.abci.state.committed.rejected_events.contains_key(&event_id) || host.abci.state.pending.iter().any(|(id, _)| *id == event_id);
-                    let event_json = match host.abci.app.payload_json(&payload) { Ok(json) => json, Err(_) => return };
-                    let encoded = match self.encode_for_network(host, &event_json).await { Ok(value) => value, Err(error) => { tracing::warn!(%error, "coordination transaction refused"); return; } };
-                    match host.abci.submit(payload).await {
-                        Ok(_) if !already_known => if let (Some(running), Some(encoded)) = (&host.running, encoded) && running.transport.transactions.send(encoded).await.is_err() { tracing::warn!("coordination transport closed before transaction relay"); },
-                        Ok(_) => {},
-                        Err(error) => tracing::warn!(%error, "coordination transaction refused"),
+            }
+            ApplicationEvent::Transaction(_, transaction) => {
+                if !host.abci.app.admits_peer(PublicKey(*peer.as_bytes())) {
+                    return;
+                }
+                let payload: serde_json::Value = match serde_json::from_str(transaction.get()) {
+                    Ok(value) => value,
+                    Err(_) => return,
+                };
+                let event_id = match host.abci.app.payload_event_id(&payload) {
+                    Ok(id) => id,
+                    Err(_) => return,
+                };
+                let already_known = host.abci.state.committed.applied_events.contains(&event_id)
+                    || host
+                        .abci
+                        .state
+                        .committed
+                        .rejected_events
+                        .contains_key(&event_id)
+                    || host
+                        .abci
+                        .state
+                        .pending
+                        .iter()
+                        .any(|(id, _)| *id == event_id);
+                let event_json = match host.abci.app.payload_json(&payload) {
+                    Ok(json) => json,
+                    Err(_) => return,
+                };
+                let encoded = match self.encode_for_network(host, &event_json).await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(%error, "coordination transaction refused");
+                        return;
                     }
+                };
+                match host.abci.submit(payload).await {
+                    Ok(_) if !already_known => {
+                        if let (Some(running), Some(encoded)) = (&host.running, encoded)
+                            && running.transport.transactions.send(encoded).await.is_err()
+                        {
+                            tracing::warn!("coordination transport closed before transaction relay");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "coordination transaction refused"),
                 }
             }
         }
+    }
 
     fn handle_reply(reply: Option<Result<(), JoinError>>) {
         if let Some(Err(error)) = reply {
@@ -878,26 +1101,43 @@ impl Actor {
     }
 
     /// Stops the predecessor before atomically preparing and starting its successor.
-    async fn regenesis(&mut self, host: &mut ChainHost, record: serde_json::Value) -> Result<CoordinationEventId, CoordinationError> {
-            let plan = host.abci.app.authorize_successor(&record)?;
-            if self.hosts.contains_key(&plan.successor) { return Err(CoordinationError::InvalidSnapshot); }
-            let previous = host.abci.state.domain;
-            host.restart_after_recovery |= host.running.is_some();
-            self.stop_server(host).await?;
-            let result = host.abci.begin_successor(record).await;
-            if result.is_ok() && let Some(previous) = previous && host.abci.state.domain != Some(previous) {
-                host.abci.app.on_remove(previous);
-                if let Some(domain) = host.abci.state.domain { host.abci.app.on_install(domain); }
+    async fn regenesis(
+        &mut self,
+        host: &mut ChainHost,
+        record: serde_json::Value,
+    ) -> Result<CoordinationEventId, CoordinationError> {
+        let plan = host.abci.app.authorize_successor(&record)?;
+        if self.hosts.contains_key(&plan.successor) {
+            return Err(CoordinationError::InvalidSnapshot);
+        }
+        let previous = host.abci.state.domain;
+        host.restart_after_recovery |= host.running.is_some();
+        self.stop_server(host).await?;
+        let result = host.abci.begin_successor(record).await;
+        if result.is_ok()
+            && let Some(previous) = previous
+            && host.abci.state.domain != Some(previous)
+        {
+            host.abci.app.on_remove(previous);
+            if let Some(domain) = host.abci.state.domain {
+                host.abci.app.on_install(domain);
             }
-            if host.restart_after_recovery {
-                match self.start_server(host).await {
-                    Ok(()) => host.restart_after_recovery = false,
-                    Err(error) => { tracing::error!(%error, "coordination recovery engine start failed"); self.schedule_retry(host); return Err(error); }
+        }
+        if host.restart_after_recovery {
+            match self.start_server(host).await {
+                Ok(()) => host.restart_after_recovery = false,
+                Err(error) => {
+                    tracing::error!(%error, "coordination recovery engine start failed");
+                    self.schedule_retry(host);
+                    return Err(error);
                 }
             }
-            if host.running.is_none() { self.schedule_retry(host); }
-            result
         }
+        if host.running.is_none() {
+            self.schedule_retry(host);
+        }
+        result
+    }
 
     /// Stops the owned engine while keeping its database and native endpoint available.
     async fn stop_server(&mut self, host: &mut ChainHost) -> Result<(), CoordinationError> {
@@ -996,6 +1236,3 @@ pub(super) async fn run_actor(mut actor: Actor) {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod sharing_tests;

@@ -14,8 +14,8 @@ use tokio::sync::mpsc;
 use super::abci::StoredGenesis;
 use super::application::{CommitCandidate, CoordinationApp, NeutralEventSets, PayloadOutcome, PendingPayload};
 use super::types::{
-    ConsensusProposalPart, ConsensusValue, CoordinationContext, CoordinationError, CoordinationEventId, DomainId, Height,
-    PublicKey,
+    ConsensusProposalPart, ConsensusValue, CoordinationContext, CoordinationError, CoordinationEventId, DomainId,
+    Height, PublicKey,
 };
 
 /// Forwards Malachite's application requests into the coordination actor's channel.
@@ -141,7 +141,9 @@ pub(super) fn test_genesis(
     roster: Vec<(PublicKey, u64)>,
 ) -> super::types::SignedBody<super::types::GenesisDescriptor> {
     use super::signing::ChainSigner;
-    use super::types::{AUTHORITY_RULES_VERSION, ChainKind, GenesisDescriptor, RegisteredTransaction, SignedBody, UserId};
+    use super::types::{
+        AUTHORITY_RULES_VERSION, ChainKind, GenesisDescriptor, RegisteredTransaction, SignedBody, UserId,
+    };
 
     let signer = ChainSigner::new(iroh::SecretKey::from_bytes(&[42; 32]));
     let owner_root = PublicKey::from(signer.public_key());
@@ -157,5 +159,9 @@ pub(super) fn test_genesis(
     let mut preimage = GenesisDescriptor::PURPOSE.as_bytes().to_vec();
     preimage.extend_from_slice(domain.as_bytes());
     serde_json::to_writer(&mut preimage, &body).unwrap();
-    SignedBody { body, signer: owner_root, sig: signer.sign(&preimage).0 }
+    SignedBody {
+        body,
+        signer: owner_root,
+        sig: signer.sign(&preimage).0,
+    }
 }

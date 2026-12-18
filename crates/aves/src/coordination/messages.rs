@@ -51,7 +51,10 @@ pub enum CoordinationRequestPayload {
     StopServer { domain: DomainId },
     /// Creates a new empty chain with the caller-selected initial validator powers.
     #[operation(name = "genesis", kind = "mutation", response = ChainOutput, response_variant = "Chain")]
-    Genesis { domain: DomainId, genesis: SignedBody<GenesisDescriptor> },
+    Genesis {
+        domain: DomainId,
+        genesis: SignedBody<GenesisDescriptor>,
+    },
     /// Locally pins and joins a delivered chain; this operation is not remotely published.
     #[operation(name = "joinChain", kind = "mutation", response = ChainOutput, response_variant = "Chain")]
     JoinChain {
@@ -64,13 +67,20 @@ pub enum CoordinationRequestPayload {
     ExportSnapshot { domain: DomainId },
     /// Adopts a snapshot against an independently trusted expected hash.
     #[operation(name = "adoptSnapshot", kind = "mutation", response = ChainOutput, response_variant = "Chain")]
-    AdoptSnapshot { domain: DomainId, snapshot: CommittedSnapshot, expected_hash: RecordHash },
+    AdoptSnapshot {
+        domain: DomainId,
+        snapshot: CommittedSnapshot,
+        expected_hash: RecordHash,
+    },
     /// Reads the chain identifier and committed tip.
     #[operation(name = "getChain", kind = "query", response = ChainOutput, response_variant = "Chain")]
     GetChain { domain: DomainId },
     /// Reads the durable disposition of a submitted event.
     #[operation(name = "getSubmissionStatus", kind = "query", response = SubmissionStatusOutput, response_variant = "SubmissionStatus")]
-    GetSubmissionStatus { domain: DomainId, event_id: CoordinationEventId },
+    GetSubmissionStatus {
+        domain: DomainId,
+        event_id: CoordinationEventId,
+    },
 }
 
 /// Durable disposition of an event on one hosted chain.
@@ -83,7 +93,10 @@ pub enum SubmissionStatus {
     /// The event was applied at this height.
     Committed { height: Height },
     /// The event was deterministically rejected at this height.
-    Rejected { reason: SubmissionRejectionReason, height: Height },
+    Rejected {
+        reason: SubmissionRejectionReason,
+        height: Height,
+    },
 }
 
 /// Deterministic reason a submitted event was rejected.
@@ -126,9 +139,16 @@ pub enum CoordinationBroadcast {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum CoordinationResponse {
     /// Height-specific validators and the chain's current halted state.
-    EffectiveRoster { height: u64, validators: Vec<EffectiveValidator>, halted: Option<ChainHalted> },
+    EffectiveRoster {
+        height: u64,
+        validators: Vec<EffectiveValidator>,
+        halted: Option<ChainHalted>,
+    },
     /// Immutable signed body bytes and their durable event identity.
-    SignedMachineRecord { signed_bytes: Vec<u8>, event_id: CoordinationEventId },
+    SignedMachineRecord {
+        signed_bytes: Vec<u8>,
+        event_id: CoordinationEventId,
+    },
     /// Coordination server startup completed.
     ServerStarted,
     /// Coordination server shutdown completed.

@@ -2,13 +2,13 @@ use arc_malachitebft_app_channel::AppMsg;
 use arc_malachitebft_app_channel::app::types::PeerId;
 use arc_malachitebft_app_channel::app::types::core::{CommitCertificate, Round, Validity, VoteExtensions};
 use arc_malachitebft_codec::{Codec, HasEncodedLen};
-use arc_malachitebft_core_consensus::{MisbehaviorEvidence, SignedConsensusMsg};
+use arc_malachitebft_core_consensus::SignedConsensusMsg;
 use arc_malachitebft_core_types::{
     ExtendedCommitCertificate, ExtendedCommitSignature, NilOrVal, PolkaCertificate, PolkaSignature, SignedMessage,
     ValidatorSet as _, Value as _,
 };
 use arc_malachitebft_engine::{
-    host::{Next, ProposedValue},
+    host::ProposedValue,
     network::Status as NetworkStatus,
     util::streaming::{StreamContent, StreamId, StreamMessage},
 };
@@ -21,8 +21,8 @@ use serde::Serialize;
 use crate::auth::{ApprovedIssuer, AuthAdmissionRegistry};
 use crate::machine::{MachinePeerServices, PeerConnectivity};
 
-use super::super::messages::{CoordinationRequestPayload, CoordinationResponse};
 use super::super::application::{ApplicationTransaction, CoordinationApp, CoordinationAppRejection};
+use super::super::messages::{CoordinationRequestPayload, CoordinationResponse};
 use super::super::network::NetworkAttachment;
 use super::super::serialization::{ChainPayloadError, CoordinationJsonCodec};
 use super::super::signing::{ChainSignature, ChainSigner, CoordinationSigner};
@@ -58,11 +58,21 @@ impl super::super::application::CoordinationApp for FixtureApp {
         serde_json::json!({ "value": 0 })
     }
 
-    fn validate_payload(&self, body: &serde_json::Value) -> Result<(), super::super::application::CoordinationAppRejection> {
-        body.as_i64().map(|_| ()).ok_or(super::super::application::CoordinationAppRejection::InvalidPayload)
+    fn validate_payload(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<(), super::super::application::CoordinationAppRejection> {
+        body.as_i64()
+            .map(|_| ())
+            .ok_or(super::super::application::CoordinationAppRejection::InvalidPayload)
     }
 
-    fn apply(&self, state: &mut serde_json::Value, body: &serde_json::Value, _height: Height) -> Result<(), super::super::application::CoordinationAppRejection> {
+    fn apply(
+        &self,
+        state: &mut serde_json::Value,
+        body: &serde_json::Value,
+        _height: Height,
+    ) -> Result<(), super::super::application::CoordinationAppRejection> {
         self.validate_payload(body)?;
         if body.as_i64() == Some(-1) {
             return Err(CoordinationAppRejection::ConflictingAction);
@@ -85,10 +95,17 @@ impl CoordinationApp for SlotApp {
     }
 
     fn validate_payload(&self, body: &serde_json::Value) -> Result<(), CoordinationAppRejection> {
-        body.as_i64().map(|_| ()).ok_or(CoordinationAppRejection::InvalidPayload)
+        body.as_i64()
+            .map(|_| ())
+            .ok_or(CoordinationAppRejection::InvalidPayload)
     }
 
-    fn apply(&self, state: &mut serde_json::Value, body: &serde_json::Value, _height: Height) -> Result<(), CoordinationAppRejection> {
+    fn apply(
+        &self,
+        state: &mut serde_json::Value,
+        body: &serde_json::Value,
+        _height: Height,
+    ) -> Result<(), CoordinationAppRejection> {
         self.validate_payload(body)?;
         state["value"] = body.clone();
         Ok(())
@@ -99,24 +116,164 @@ impl CoordinationApp for SlotApp {
     }
 }
 
+#[derive(Default)]
+struct FailingSaveApp {
+    discards: std::sync::atomic::AtomicUsize,
+}
+
+impl CoordinationApp for FailingSaveApp {
+    fn genesis_state(&self) -> serde_json::Value {
+        SlotApp.genesis_state()
+    }
+    fn validate_payload(&self, body: &serde_json::Value) -> Result<(), CoordinationAppRejection> {
+        SlotApp.validate_payload(body)
+    }
+    fn apply(
+        &self,
+        state: &mut serde_json::Value,
+        body: &serde_json::Value,
+        height: Height,
+    ) -> Result<(), CoordinationAppRejection> {
+        SlotApp.apply(state, body, height)
+    }
+    fn query(&self, state: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+        SlotApp.query(state, key)
+    }
+    fn recovery_json(
+        &self,
+        extension: &serde_json::Value,
+        book: &super::super::application::NeutralBookkeeping,
+        candidate: Option<&super::super::application::CommitCandidate>,
+    ) -> Result<String, CoordinationError> {
+        if candidate.is_some() {
+            Err(CoordinationError::Encoding)
+        } else {
+            SlotApp.recovery_json(extension, book, None)
+        }
+    }
+    fn discard_commit(&self, _candidate: super::super::application::CommitCandidate) {
+        self.discards
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn failed_candidate_save_discards_without_changing_durable_or_live_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = std::sync::Arc::new(FailingSaveApp::default());
+    let factory_app = app.clone();
+    let (_, requests) = tokio::sync::mpsc::channel(4);
+    let (broadcasts, _) = tokio::sync::mpsc::channel(4);
+    let mut actor = Actor::new(
+        requests,
+        dir.path().to_path_buf(),
+        None,
+        None,
+        broadcasts,
+        std::sync::Arc::new(move || factory_app.clone()),
+    )
+    .await;
+    let owner = signer(22);
+    let key = PublicKey::from(owner.public_key());
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 1)]),
+        })
+        .await
+        .unwrap();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .submit(application_payload(23, &owner, DOMAIN))
+        .await
+        .unwrap();
+    let (network, _receiver) = tokio::sync::mpsc::channel(4);
+    let (reply, proposed) = tokio::sync::oneshot::channel();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .handle_app_msg(
+            AppMsg::GetValue {
+                height: Height(1),
+                round: Round::new(0),
+                timeout: std::time::Duration::ZERO,
+                reply,
+            },
+            &network,
+        )
+        .await
+        .unwrap();
+    let value = proposed.await.unwrap().value;
+    let before = actor.store.load(DOMAIN).await.unwrap().unwrap();
+    let certificate = certificate(22, DOMAIN, &value).await;
+    let (reply, _decided) = tokio::sync::oneshot::channel();
+    assert!(
+        actor
+            .hosts
+            .get_mut(&DOMAIN)
+            .unwrap()
+            .abci
+            .handle_app_msg(
+                AppMsg::Decided {
+                    certificate,
+                    extensions: VoteExtensions::default(),
+                    reply
+                },
+                &network
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(app.discards.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(actor.store.load(DOMAIN).await.unwrap().unwrap(), before);
+    let abci = &actor.hosts[&DOMAIN].abci;
+    assert_eq!(abci.state.committed.height, Height(0));
+    assert_eq!(
+        app.query(&abci.state.committed.application, "value"),
+        Some(serde_json::json!(0))
+    );
+}
+
 #[test]
 fn default_hooks_accept_signed_application_payloads_and_reject_unknown_kinds() {
     use super::super::application::{NeutralEventSets, PayloadOutcome};
 
     let app = SlotApp;
-    let record = signed(ApplicationTransaction { body: serde_json::json!(42) }, &signer(35), DOMAIN);
+    let record = signed(
+        ApplicationTransaction {
+            body: serde_json::json!(42),
+        },
+        &signer(35),
+        DOMAIN,
+    );
     let payload = serde_json::json!({ "Application": record });
     let event_id = app.payload_event_id(&payload).unwrap();
-    assert_eq!(serde_json::from_str::<serde_json::Value>(&app.payload_body_json(&payload).unwrap()).unwrap(), payload["Application"]);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&app.payload_body_json(&payload).unwrap()).unwrap(),
+        payload["Application"]
+    );
     assert!(app.verify_payload(DOMAIN, &payload).is_ok());
     assert!(app.validate_admission(&payload).is_ok());
     let applied = std::collections::HashSet::new();
     let rejected = std::collections::BTreeMap::new();
-    let sets = NeutralEventSets { applied: &applied, rejected: &rejected };
-    let (candidate, outcomes) = app.begin_commit(DOMAIN, Height(1), &app.genesis_state(), &[(event_id, payload)], &sets).unwrap();
+    let sets = NeutralEventSets {
+        applied: &applied,
+        rejected: &rejected,
+    };
+    let (candidate, outcomes) = app
+        .begin_commit(DOMAIN, Height(1), &app.genesis_state(), &[(event_id, payload)], &sets)
+        .unwrap();
     assert_eq!(outcomes, vec![(event_id, PayloadOutcome::Applied)]);
     assert_eq!(app.query(candidate.extension(), "value"), Some(serde_json::json!(42)));
-    assert!(app.payload_event_id(&serde_json::json!({"Unknown": {}})).is_err());
+    assert!(
+        app.payload_event_id(&serde_json::json!({"Unknown": {}}))
+            .is_err()
+    );
 }
 
 #[test]
@@ -136,14 +293,30 @@ async fn effective_roster_is_domain_and_height_scoped_and_reports_halt() {
     let directory = tempfile::tempdir().unwrap();
     let mut actor = new_actor(directory.path()).await;
     let key = PublicKey::from(signer(42).public_key());
-    actor.handle_message(CoordinationRequestPayload::Genesis { domain: DOMAIN, genesis: test_genesis(DOMAIN, vec![(key, 3)]) }).await.unwrap();
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 3)]),
+        })
+        .await
+        .unwrap();
     let state = &mut actor.hosts.get_mut(&DOMAIN).unwrap().abci.state.committed;
     state.height = Height(1);
     state.roster_history.insert(2, Vec::new());
     state.roster_owners.insert(2, Vec::new());
-    let response = actor.handle_message(CoordinationRequestPayload::GetEffectiveRoster { domain: DOMAIN, height: Some(1) }).await.unwrap();
+    let response = actor
+        .handle_message(CoordinationRequestPayload::GetEffectiveRoster {
+            domain: DOMAIN,
+            height: Some(1),
+        })
+        .await
+        .unwrap();
     match response {
-        CoordinationResponse::EffectiveRoster { height, validators, halted } => {
+        CoordinationResponse::EffectiveRoster {
+            height,
+            validators,
+            halted,
+        } => {
             assert_eq!(height, 1);
             assert_eq!(validators.len(), 1);
             assert_eq!(validators[0].machine_key, key);
@@ -152,9 +325,13 @@ async fn effective_roster_is_domain_and_height_scoped_and_reports_halt() {
         }
         _ => panic!("unexpected roster response"),
     }
-    assert!(matches!(actor.handle_message(CoordinationRequestPayload::GetEffectiveRoster { domain: DOMAIN, height: None }).await.unwrap(), CoordinationResponse::EffectiveRoster { height: 2, validators, halted: Some(_) } if validators.is_empty()));
+    assert!(
+        matches!(actor.handle_message(CoordinationRequestPayload::GetEffectiveRoster { domain: DOMAIN, height: None }).await.unwrap(), CoordinationResponse::EffectiveRoster { height: 2, validators, halted: Some(_) } if validators.is_empty())
+    );
     let unknown = DomainId::from_bytes([2; 32]);
-    assert!(matches!(actor.handle_message(CoordinationRequestPayload::GetEffectiveRoster { domain: unknown, height: None }).await, Err(CoordinationError::ChainNotHosted { domain }) if domain == unknown));
+    assert!(
+        matches!(actor.handle_message(CoordinationRequestPayload::GetEffectiveRoster { domain: unknown, height: None }).await, Err(CoordinationError::ChainNotHosted { domain }) if domain == unknown)
+    );
 }
 
 #[tokio::test]
@@ -163,12 +340,22 @@ async fn offline_admission_is_durable_deduplicated_and_checks_domain() {
     let owner = signer(42);
     let key = PublicKey::from(owner.public_key());
     let mut actor = new_actor(directory.path()).await;
-    actor.handle_message(CoordinationRequestPayload::Genesis { domain: DOMAIN, genesis: test_genesis(DOMAIN, vec![(key, 3)]) }).await.unwrap();
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 3)]),
+        })
+        .await
+        .unwrap();
     let payload = application_payload(43, &owner, DOMAIN);
     let abci = &mut actor.hosts.get_mut(&DOMAIN).unwrap().abci;
     let id = abci.submit(payload.clone()).await.unwrap();
     assert_eq!(id, abci.submit(payload).await.unwrap());
-    assert!(abci.submit(application_payload(43, &owner, DomainId::from_bytes([99; 32]))).await.is_err());
+    assert!(
+        abci.submit(application_payload(43, &owner, DomainId::from_bytes([99; 32])))
+            .await
+            .is_err()
+    );
     assert_eq!(abci.state.pending.len(), 1);
     drop(actor);
     let restored = new_actor(directory.path()).await;
@@ -189,12 +376,23 @@ fn default_value_validation_keeps_invalid_payloads_as_typed_rejections() {
     let event_id = app.payload_event_id(&payload).unwrap();
     let applied = std::collections::HashSet::new();
     let rejected = std::collections::BTreeMap::new();
-    let sets = NeutralEventSets { applied: &applied, rejected: &rejected };
+    let sets = NeutralEventSets {
+        applied: &applied,
+        rejected: &rejected,
+    };
     let payloads = [(event_id, payload)];
-    assert!(app.validate_value(DOMAIN, Height(1), &app.genesis_state(), &payloads, &sets).is_ok());
-    let (candidate, outcomes) = app.begin_commit(DOMAIN, Height(1), &app.genesis_state(), &payloads, &sets).unwrap();
+    assert!(
+        app.validate_value(DOMAIN, Height(1), &app.genesis_state(), &payloads, &sets)
+            .is_ok()
+    );
+    let (candidate, outcomes) = app
+        .begin_commit(DOMAIN, Height(1), &app.genesis_state(), &payloads, &sets)
+        .unwrap();
     assert_eq!(candidate.extension(), &app.genesis_state());
-    assert_eq!(outcomes, vec![(event_id, PayloadOutcome::Rejected(RejectionReason::InvalidPayload))]);
+    assert_eq!(
+        outcomes,
+        vec![(event_id, PayloadOutcome::Rejected(RejectionReason::InvalidPayload))]
+    );
 }
 
 fn signer(seed: u8) -> ChainSigner {
@@ -249,6 +447,20 @@ pub(super) async fn new_actor(config_dir: &std::path::Path) -> Actor {
         None,
         broadcasts,
         std::sync::Arc::new(|| std::sync::Arc::new(FixtureApp::default())),
+    )
+    .await
+}
+
+async fn new_slot_actor(config_dir: &std::path::Path) -> Actor {
+    let (_sender, receiver) = tokio::sync::mpsc::channel(4);
+    let (broadcasts, _broadcast_rx) = tokio::sync::mpsc::channel(4);
+    Actor::new(
+        receiver,
+        config_dir.to_path_buf(),
+        None,
+        None,
+        broadcasts,
+        std::sync::Arc::new(|| std::sync::Arc::new(SlotApp)),
     )
     .await
 }
@@ -364,11 +576,13 @@ async fn retired_domain_cannot_be_recreated() {
         .await
         .unwrap();
     let host = actor.hosts.remove(&DOMAIN).unwrap();
-    let previous = super::CoordinationApplication::recovery_state(&host.abci.state, host.abci.app.as_ref(), None).unwrap();
+    let previous =
+        super::CoordinationApplication::recovery_state(&host.abci.state, host.abci.app.as_ref(), None).unwrap();
     let successor = DomainId::from_bytes([9; 32]);
     let mut successor_state = host.abci.state.clone();
     successor_state.domain = Some(successor);
-    let successor_recovery = super::CoordinationApplication::recovery_state(&successor_state, host.abci.app.as_ref(), None).unwrap();
+    let successor_recovery =
+        super::CoordinationApplication::recovery_state(&successor_state, host.abci.app.as_ref(), None).unwrap();
     actor
         .store
         .save_successor(DOMAIN, &previous, successor, &successor_recovery)
@@ -548,7 +762,14 @@ async fn idle_proposal_does_not_block_history_callbacks() {
         .unwrap();
     assert!(values.await.unwrap().is_empty());
     actor.hosts.insert(DOMAIN, host);
-    actor.hosts.get_mut(&DOMAIN).unwrap().abci.submit(application_payload(70, &owner, DOMAIN)).await.unwrap();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .submit(application_payload(70, &owner, DOMAIN))
+        .await
+        .unwrap();
     let value = tokio::time::timeout(std::time::Duration::from_secs(1), proposed)
         .await
         .unwrap()
@@ -559,6 +780,10 @@ async fn idle_proposal_does_not_block_history_callbacks() {
 
 impl NativeFixture {
     async fn new(seed: u8, lookup: &MemoryLookup) -> Self {
+        Self::with_limit(seed, lookup, 64 * 1024 * 1024).await
+    }
+
+    async fn with_limit(seed: u8, lookup: &MemoryLookup, limit: usize) -> Self {
         let root = tempfile::tempdir().unwrap();
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(iroh::SecretKey::from_bytes(&[seed; 32]))
@@ -570,7 +795,7 @@ impl NativeFixture {
             .unwrap();
         lookup.add_endpoint_info(endpoint.addr());
         let gossip = iroh_gossip::Gossip::builder()
-            .max_message_size(64 * 1024 * 1024)
+            .max_message_size(limit)
             .spawn(endpoint.clone());
         let blobs = iroh_blobs::store::fs::FsStore::load(root.path().join("blobs"))
             .await
@@ -616,6 +841,180 @@ impl NativeFixture {
         }
         registry
     }
+}
+
+async fn native_actor(
+    path: &std::path::Path,
+    native: &NativeFixture,
+    admission: AuthAdmissionRegistry,
+    app: std::sync::Arc<FixtureApp>,
+) -> Actor {
+    let (_, requests) = tokio::sync::mpsc::channel(4);
+    let (broadcasts, _) = tokio::sync::mpsc::channel(4);
+    Actor::new(
+        requests,
+        path.to_path_buf(),
+        Some(std::sync::Arc::new(native.services.clone())),
+        Some(admission),
+        broadcasts,
+        std::sync::Arc::new(move || app.clone()),
+    )
+    .await
+}
+
+async fn pump_neighbors(left: &mut Actor, right: &mut Actor) {
+    use futures_util::StreamExt;
+    let (is_left, event) = tokio::select! {
+        event = left.mux.next() => (true, event),
+        event = right.mux.next() => (false, event),
+    };
+    if is_left {
+        left.handle_host_event(event).await;
+    } else {
+        right.handle_host_event(event).await;
+    }
+}
+
+#[tokio::test]
+async fn oversized_transaction_is_rejected_before_persistence() {
+    let lookup = MemoryLookup::new();
+    let native = NativeFixture::with_limit(71, &lookup, 512).await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = std::sync::Arc::new(FixtureApp::default());
+    let mut actor = native_actor(dir.path(), &native, NativeFixture::admission(71, &[72]), app.clone()).await;
+    let owner = signer(71);
+    let key = PublicKey::from(owner.public_key());
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 1)]),
+        })
+        .await
+        .unwrap();
+    let payload = serde_json::json!({"Application": signed(ApplicationTransaction { body: serde_json::json!("x".repeat(1024)) }, &owner, DOMAIN)});
+    let encoded = app.payload_json(&payload).unwrap();
+    assert!(super::super::network::encode_transaction(&encoded, 512).is_err());
+    let mut host = actor.hosts.remove(&DOMAIN).unwrap();
+    assert!(actor.submit(&mut host, payload).await.is_err());
+    assert!(host.abci.state.pending.is_empty());
+    actor.hosts.insert(DOMAIN, host);
+    drop(actor);
+    let restored = native_actor(dir.path(), &native, NativeFixture::admission(71, &[72]), app).await;
+    assert!(restored.hosts[&DOMAIN].abci.state.pending.is_empty());
+    drop(restored);
+    native.router.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn admitted_neighbors_share_replay_and_reject_invalid_and_revoked() {
+    let lookup = MemoryLookup::new();
+    let native_a = NativeFixture::new(51, &lookup).await;
+    let native_b = NativeFixture::new(52, &lookup).await;
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let app_a = std::sync::Arc::new(FixtureApp::default());
+    let app_b = std::sync::Arc::new(FixtureApp::default());
+    let signer_a = signer(51);
+    let signer_b = signer(52);
+    let key_a = PublicKey::from(signer_a.public_key());
+    let key_b = PublicKey::from(signer_b.public_key());
+    for app in [&app_a, &app_b] {
+        app.admitted.lock().unwrap().extend([key_a, key_b]);
+    }
+    let mut a = native_actor(dir_a.path(), &native_a, NativeFixture::admission(51, &[52]), app_a).await;
+    let admission_b = NativeFixture::admission(52, &[51]);
+    let mut b = native_actor(dir_b.path(), &native_b, admission_b.clone(), app_b.clone()).await;
+    let third = PublicKey::from(signer(53).public_key());
+    for actor in [&mut a, &mut b] {
+        actor
+            .handle_message(CoordinationRequestPayload::Genesis {
+                domain: DOMAIN,
+                genesis: test_genesis(DOMAIN, vec![(key_a, 1), (key_b, 1), (third, 5)]),
+            })
+            .await
+            .unwrap();
+    }
+    let mut host = b.hosts.remove(&DOMAIN).unwrap();
+    b.submit(&mut host, application_payload(61, &signer_b, DOMAIN))
+        .await
+        .unwrap();
+    b.hosts.insert(DOMAIN, host);
+    drop(b);
+    let mut b = native_actor(dir_b.path(), &native_b, admission_b, app_b.clone()).await;
+    for actor in [&mut a, &mut b] {
+        actor
+            .handle_message(CoordinationRequestPayload::StartServer { domain: DOMAIN })
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while a.hosts[&DOMAIN].abci.state.pending.len() != 1 {
+            pump_neighbors(&mut a, &mut b).await;
+        }
+    })
+    .await
+    .expect("offline admission must replay to the neighbor");
+    let mut host = b.hosts.remove(&DOMAIN).unwrap();
+    b.submit(&mut host, application_payload(62, &signer_b, DOMAIN))
+        .await
+        .unwrap();
+    b.hosts.insert(DOMAIN, host);
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while a.hosts[&DOMAIN].abci.state.pending.len() != 2 {
+            pump_neighbors(&mut a, &mut b).await;
+        }
+    })
+    .await
+    .expect("new admission must reach the neighbor");
+    let invalid = application_payload(63, &signer_b, DomainId::from_bytes([8; 32]));
+    let tx = b.hosts[&DOMAIN]
+        .running
+        .as_ref()
+        .unwrap()
+        .transport
+        .transactions
+        .clone();
+    tx.send(
+        super::super::network::encode_transaction(&serde_json::to_string(&invalid).unwrap(), 64 * 1024 * 1024).unwrap(),
+    )
+    .await
+    .unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        loop {
+            pump_neighbors(&mut a, &mut b).await;
+        }
+    })
+    .await;
+    assert_eq!(a.hosts[&DOMAIN].abci.state.pending.len(), 2);
+    app_b.admitted.lock().unwrap().remove(&key_a);
+    let revoked = application_payload(65, &signer_a, DOMAIN);
+    a.hosts[&DOMAIN]
+        .running
+        .as_ref()
+        .unwrap()
+        .transport
+        .transactions
+        .send(
+            super::super::network::encode_transaction(&serde_json::to_string(&revoked).unwrap(), 64 * 1024 * 1024)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), async {
+        loop {
+            pump_neighbors(&mut a, &mut b).await;
+        }
+    })
+    .await;
+    assert_eq!(b.hosts[&DOMAIN].abci.state.pending.len(), 2);
+    for actor in [&mut a, &mut b] {
+        actor
+            .handle_message(CoordinationRequestPayload::StopServer { domain: DOMAIN })
+            .await
+            .unwrap();
+    }
+    native_a.router.shutdown().await.unwrap();
+    native_b.router.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1198,44 +1597,105 @@ async fn unsupported_genesis_is_not_persisted() {
 #[tokio::test]
 async fn genesis_admission_and_decision_survive_reconstruction() {
     let dir = tempfile::tempdir().unwrap();
-    let mut actor = new_actor(dir.path()).await;
+    let mut actor = new_slot_actor(dir.path()).await;
     let owner = signer(22);
     let key = PublicKey::from(owner.public_key());
-    actor.handle_message(CoordinationRequestPayload::Genesis { domain: DOMAIN, genesis: test_genesis(DOMAIN, vec![(key, 3)]) }).await.unwrap();
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 3)]),
+        })
+        .await
+        .unwrap();
     let payload = application_payload(23, &owner, DOMAIN);
-    let id = actor.hosts.get_mut(&DOMAIN).unwrap().abci.submit(payload.clone()).await.unwrap();
+    let id = actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .submit(payload.clone())
+        .await
+        .unwrap();
     drop(actor);
-    let mut actor = new_actor(dir.path()).await;
+    let mut actor = new_slot_actor(dir.path()).await;
     assert_eq!(actor.hosts[&DOMAIN].abci.state.pending[0].0, id);
     assert_eq!(actor.hosts[&DOMAIN].abci.state.pending[0].1.payload, payload);
-    assert_eq!(actor.hosts[&DOMAIN].abci.state.committed.application, serde_json::json!({"value": 0}));
+    assert_eq!(
+        actor.hosts[&DOMAIN].abci.state.committed.application,
+        serde_json::json!({"value": 0})
+    );
     let (network, _receiver) = tokio::sync::mpsc::channel(4);
     let (reply, proposed) = tokio::sync::oneshot::channel();
-    actor.hosts.get_mut(&DOMAIN).unwrap().abci.handle_app_msg(AppMsg::GetValue { height: Height(1), round: Round::new(0), timeout: std::time::Duration::ZERO, reply }, &network).await.unwrap();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .handle_app_msg(
+            AppMsg::GetValue {
+                height: Height(1),
+                round: Round::new(0),
+                timeout: std::time::Duration::ZERO,
+                reply,
+            },
+            &network,
+        )
+        .await
+        .unwrap();
     let value = proposed.await.unwrap().value;
     let cert = certificate(22, DOMAIN, &value).await;
     let (reply, decided) = tokio::sync::oneshot::channel();
-    actor.hosts.get_mut(&DOMAIN).unwrap().abci.handle_app_msg(AppMsg::Decided { certificate: cert.clone(), extensions: VoteExtensions::default(), reply }, &network).await.unwrap();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .handle_app_msg(
+            AppMsg::Decided {
+                certificate: cert.clone(),
+                extensions: VoteExtensions::default(),
+                reply,
+            },
+            &network,
+        )
+        .await
+        .unwrap();
     decided.await.unwrap();
     assert_eq!(actor.hosts[&DOMAIN].abci.state.committed.height, Height(1));
     drop(actor);
-    let actor = new_actor(dir.path()).await;
+    let actor = new_slot_actor(dir.path()).await;
     let abci = &actor.hosts[&DOMAIN].abci;
     assert_eq!(abci.state.committed.height, Height(1));
     assert!(abci.state.pending.is_empty());
-    assert_eq!(abci.app.query(&abci.state.committed.application, "value"), Some(serde_json::json!(23)));
+    assert_eq!(
+        abci.app.query(&abci.state.committed.application, "value"),
+        Some(serde_json::json!(23))
+    );
     assert_eq!(abci.state.committed_values[&1].certificate.value_id, cert.value_id);
-    assert_eq!(abci.state.committed_values[&1].value_bytes.as_ref(), serde_json::to_vec(&value).unwrap().as_slice());
+    assert_eq!(
+        abci.state.committed_values[&1].value_bytes.as_ref(),
+        serde_json::to_vec(&value).unwrap().as_slice()
+    );
 }
 
 #[tokio::test]
 async fn chain_operations_fail_closed_until_the_host_activates_its_domain() {
     let dir = tempfile::tempdir().unwrap();
     let mut actor = new_actor(dir.path()).await;
-    assert!(matches!(actor.handle_message(CoordinationRequestPayload::GetChain { domain: DOMAIN }).await, Err(CoordinationError::ChainNotHosted { domain }) if domain == DOMAIN));
+    assert!(
+        matches!(actor.handle_message(CoordinationRequestPayload::GetChain { domain: DOMAIN }).await, Err(CoordinationError::ChainNotHosted { domain }) if domain == DOMAIN)
+    );
     let key = PublicKey::from(signer(1).public_key());
-    actor.handle_message(CoordinationRequestPayload::Genesis { domain: DOMAIN, genesis: test_genesis(DOMAIN, vec![(key, 1)]) }).await.unwrap();
-    assert!(matches!(actor.handle_message(CoordinationRequestPayload::GetChain { domain: DOMAIN }).await, Ok(CoordinationResponse::Chain { record }) if record.domain == DOMAIN && record.height == Height(0)));
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 1)]),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(actor.handle_message(CoordinationRequestPayload::GetChain { domain: DOMAIN }).await, Ok(CoordinationResponse::Chain { record }) if record.domain == DOMAIN && record.height == Height(0))
+    );
 }
 
 #[tokio::test]
@@ -1244,11 +1704,23 @@ async fn admission_returns_only_pending_before_commit() {
     let mut actor = new_actor(dir.path()).await;
     let owner = signer(3);
     let key = PublicKey::from(owner.public_key());
-    actor.handle_message(CoordinationRequestPayload::Genesis { domain: DOMAIN, genesis: test_genesis(DOMAIN, vec![(key, 1)]) }).await.unwrap();
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 1)]),
+        })
+        .await
+        .unwrap();
     let abci = &mut actor.hosts.get_mut(&DOMAIN).unwrap().abci;
-    let id = abci.submit(application_payload(4, &owner, DOMAIN)).await.unwrap();
+    let id = abci
+        .submit(application_payload(4, &owner, DOMAIN))
+        .await
+        .unwrap();
     assert_eq!(abci.state.pending[0].0, id);
-    assert_eq!(abci.app.query(&abci.state.committed.application, "value"), Some(serde_json::json!(0)));
+    assert_eq!(
+        abci.app.query(&abci.state.committed.application, "value"),
+        Some(serde_json::json!(0))
+    );
 }
 
 #[tokio::test]
@@ -1257,10 +1729,19 @@ async fn invalid_signatures_are_rejected_before_admission() {
     let mut actor = new_actor(dir.path()).await;
     let owner = signer(5);
     let key = PublicKey::from(owner.public_key());
-    actor.handle_message(CoordinationRequestPayload::Genesis { domain: DOMAIN, genesis: test_genesis(DOMAIN, vec![(key, 1)]) }).await.unwrap();
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 1)]),
+        })
+        .await
+        .unwrap();
     let payload = application_payload(7, &owner, DomainId::from_bytes([6; 32]));
     let abci = &mut actor.hosts.get_mut(&DOMAIN).unwrap().abci;
-    assert!(matches!(abci.submit(payload).await, Err(CoordinationError::SignatureInvalid)));
+    assert!(matches!(
+        abci.submit(payload).await,
+        Err(CoordinationError::SignatureInvalid)
+    ));
     assert!(abci.state.pending.is_empty());
 }
 
@@ -1272,8 +1753,19 @@ fn duplicate_events_are_applied_once_by_the_neutral_app() {
     let id = app.payload_event_id(&payload).unwrap();
     let applied = std::collections::HashSet::new();
     let rejected = std::collections::BTreeMap::new();
-    let sets = NeutralEventSets { applied: &applied, rejected: &rejected };
-    let (candidate, outcomes) = app.begin_commit(DOMAIN, Height(1), &app.genesis_state(), &[(id, payload.clone()), (id, payload)], &sets).unwrap();
+    let sets = NeutralEventSets {
+        applied: &applied,
+        rejected: &rejected,
+    };
+    let (candidate, outcomes) = app
+        .begin_commit(
+            DOMAIN,
+            Height(1),
+            &app.genesis_state(),
+            &[(id, payload.clone()), (id, payload)],
+            &sets,
+        )
+        .unwrap();
     assert_eq!(outcomes, vec![(id, PayloadOutcome::Applied)]);
     assert_eq!(app.query(candidate.extension(), "value"), Some(serde_json::json!(7)));
 }
@@ -1284,13 +1776,24 @@ async fn duplicate_admission_is_idempotent() {
     let mut actor = new_actor(dir.path()).await;
     let owner = signer(8);
     let key = PublicKey::from(owner.public_key());
-    actor.handle_message(CoordinationRequestPayload::Genesis { domain: DOMAIN, genesis: test_genesis(DOMAIN, vec![(key, 1)]) }).await.unwrap();
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 1)]),
+        })
+        .await
+        .unwrap();
     let payload = application_payload(9, &owner, DOMAIN);
     let abci = &mut actor.hosts.get_mut(&DOMAIN).unwrap().abci;
     let first = abci.submit(payload.clone()).await.unwrap();
     assert_eq!(first, abci.submit(payload).await.unwrap());
     assert_eq!(abci.state.pending.len(), 1);
-    assert!(matches!(actor.handle_message(CoordinationRequestPayload::StopServer { domain: DOMAIN }).await, Ok(CoordinationResponse::ServerStopped)));
+    assert!(matches!(
+        actor
+            .handle_message(CoordinationRequestPayload::StopServer { domain: DOMAIN })
+            .await,
+        Ok(CoordinationResponse::ServerStopped)
+    ));
     assert!(actor.hosts[&DOMAIN].running.is_none());
 }
 
@@ -1310,22 +1813,98 @@ async fn app_channel_callbacks_propose_decide_and_finalize_signed_records() {
     let mut actor = new_actor(dir.path()).await;
     let owner = signer(10);
     let key = PublicKey::from(owner.public_key());
-    actor.handle_message(CoordinationRequestPayload::Genesis { domain: DOMAIN, genesis: test_genesis(DOMAIN, vec![(key, 1)]) }).await.unwrap();
-    actor.hosts.get_mut(&DOMAIN).unwrap().abci.submit(application_payload(11, &owner, DOMAIN)).await.unwrap();
+    actor
+        .handle_message(CoordinationRequestPayload::Genesis {
+            domain: DOMAIN,
+            genesis: test_genesis(DOMAIN, vec![(key, 1)]),
+        })
+        .await
+        .unwrap();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .submit(application_payload(11, &owner, DOMAIN))
+        .await
+        .unwrap();
     let (network, _receiver) = tokio::sync::mpsc::channel(4);
     let (reply, proposed) = tokio::sync::oneshot::channel();
-    actor.hosts.get_mut(&DOMAIN).unwrap().abci.handle_app_msg(AppMsg::GetValue { height: Height(1), round: Round::new(0), timeout: std::time::Duration::ZERO, reply }, &network).await.unwrap();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .handle_app_msg(
+            AppMsg::GetValue {
+                height: Height(1),
+                round: Round::new(0),
+                timeout: std::time::Duration::ZERO,
+                reply,
+            },
+            &network,
+        )
+        .await
+        .unwrap();
     let value = proposed.await.unwrap().value;
-    let proposal = ConsensusProposal { height: Height(1), round: 0, value: value.clone(), pol_round: -1, proposer: key };
-    let accepted = receive_proposal_parts(&mut actor, DOMAIN, &proposal, StreamId::new(vec![1, 2, 3].into()), peer_id(&owner)).await.unwrap();
+    let proposal = ConsensusProposal {
+        height: Height(1),
+        round: 0,
+        value: value.clone(),
+        pol_round: -1,
+        proposer: key,
+    };
+    let accepted = receive_proposal_parts(
+        &mut actor,
+        DOMAIN,
+        &proposal,
+        StreamId::new(vec![1, 2, 3].into()),
+        peer_id(&owner),
+    )
+    .await
+    .unwrap();
     assert_eq!(accepted.validity, Validity::Valid);
     assert_eq!(accepted.value, value);
+    let invalid = ConsensusProposal {
+        height: Height(1),
+        round: 0,
+        value: ConsensusValue(serde_json::json!([{ "Unknown": {} }]).to_string()),
+        pol_round: -1,
+        proposer: key,
+    };
+    let verdict = receive_proposal_parts(
+        &mut actor,
+        DOMAIN,
+        &invalid,
+        StreamId::new(vec![4, 5, 6].into()),
+        peer_id(&owner),
+    )
+    .await
+    .unwrap();
+    assert_eq!(verdict.validity, Validity::Invalid);
     let certificate = certificate(10, DOMAIN, &value).await;
     let (reply, decided) = tokio::sync::oneshot::channel();
-    actor.hosts.get_mut(&DOMAIN).unwrap().abci.handle_app_msg(AppMsg::Decided { certificate, extensions: VoteExtensions::default(), reply }, &network).await.unwrap();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .handle_app_msg(
+            AppMsg::Decided {
+                certificate,
+                extensions: VoteExtensions::default(),
+                reply,
+            },
+            &network,
+        )
+        .await
+        .unwrap();
     decided.await.unwrap();
     assert_eq!(actor.hosts[&DOMAIN].abci.state.committed.height, Height(1));
-    assert_eq!(actor.hosts[&DOMAIN].abci.state.committed.application, serde_json::json!({"value": 11}));
+    assert_eq!(
+        actor.hosts[&DOMAIN].abci.state.committed.application,
+        serde_json::json!({"value": 11})
+    );
 }
 
 #[tokio::test]
@@ -1337,25 +1916,87 @@ async fn submission_status_is_domain_scoped_and_survives_restart() {
     let owner = signer(22);
     let key = PublicKey::from(owner.public_key());
     for domain in [DOMAIN, other] {
-        actor.handle_message(CoordinationRequestPayload::Genesis { domain, genesis: test_genesis(domain, vec![(key, 1)]) }).await.unwrap();
+        actor
+            .handle_message(CoordinationRequestPayload::Genesis {
+                domain,
+                genesis: test_genesis(domain, vec![(key, 1)]),
+            })
+            .await
+            .unwrap();
     }
     let abci = &mut actor.hosts.get_mut(&DOMAIN).unwrap().abci;
-    let accepted = abci.submit(application_payload(40, &owner, DOMAIN)).await.unwrap();
-    let rejected = abci.submit(application_payload(-1, &owner, DOMAIN)).await.unwrap();
+    let accepted = abci
+        .submit(application_payload(40, &owner, DOMAIN))
+        .await
+        .unwrap();
+    let rejected = abci
+        .submit(application_payload(-1, &owner, DOMAIN))
+        .await
+        .unwrap();
     assert_eq!(abci.submission_status(accepted).unwrap(), SubmissionStatus::Pending);
-    assert_eq!(actor.hosts[&other].abci.submission_status(accepted).unwrap(), SubmissionStatus::Absent);
+    assert_eq!(
+        actor.hosts[&other]
+            .abci
+            .submission_status(accepted)
+            .unwrap(),
+        SubmissionStatus::Absent
+    );
     let (network, _receiver) = tokio::sync::mpsc::channel(4);
     let (reply, proposed) = tokio::sync::oneshot::channel();
-    actor.hosts.get_mut(&DOMAIN).unwrap().abci.handle_app_msg(AppMsg::GetValue { height: Height(1), round: Round::new(0), timeout: std::time::Duration::ZERO, reply }, &network).await.unwrap();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .handle_app_msg(
+            AppMsg::GetValue {
+                height: Height(1),
+                round: Round::new(0),
+                timeout: std::time::Duration::ZERO,
+                reply,
+            },
+            &network,
+        )
+        .await
+        .unwrap();
     let value = proposed.await.unwrap().value;
     let certificate = certificate(22, DOMAIN, &value).await;
     let (reply, decided) = tokio::sync::oneshot::channel();
-    actor.hosts.get_mut(&DOMAIN).unwrap().abci.handle_app_msg(AppMsg::Decided { certificate, extensions: VoteExtensions::default(), reply }, &network).await.unwrap();
+    actor
+        .hosts
+        .get_mut(&DOMAIN)
+        .unwrap()
+        .abci
+        .handle_app_msg(
+            AppMsg::Decided {
+                certificate,
+                extensions: VoteExtensions::default(),
+                reply,
+            },
+            &network,
+        )
+        .await
+        .unwrap();
     decided.await.unwrap();
     drop(actor);
     let actor = new_actor(dir.path()).await;
     let abci = &actor.hosts[&DOMAIN].abci;
-    assert_eq!(abci.submission_status(accepted).unwrap(), SubmissionStatus::Committed { height: Height(1) });
-    assert_eq!(abci.submission_status(rejected).unwrap(), SubmissionStatus::Rejected { reason: SubmissionRejectionReason::ConflictingAction, height: Height(1) });
-    assert_eq!(actor.hosts[&other].abci.submission_status(accepted).unwrap(), SubmissionStatus::Absent);
+    assert_eq!(
+        abci.submission_status(accepted).unwrap(),
+        SubmissionStatus::Committed { height: Height(1) }
+    );
+    assert_eq!(
+        abci.submission_status(rejected).unwrap(),
+        SubmissionStatus::Rejected {
+            reason: SubmissionRejectionReason::ConflictingAction,
+            height: Height(1)
+        }
+    );
+    assert_eq!(
+        actor.hosts[&other]
+            .abci
+            .submission_status(accepted)
+            .unwrap(),
+        SubmissionStatus::Absent
+    );
 }

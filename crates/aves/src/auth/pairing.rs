@@ -44,15 +44,69 @@ pub(crate) async fn connect_known(
     target: EndpointAddr,
     alpn: &[u8],
 ) -> Result<Connection, ConnectError> {
+    connect_known_with(target, |address| endpoint.connect(address, alpn)).await
+}
+
+async fn connect_known_with<F, Fut>(target: EndpointAddr, mut dial: F) -> Result<Connection, ConnectError>
+where
+    F: FnMut(EndpointAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<Connection, ConnectError>>,
+{
     let peer = target.id;
     let hinted = has_hints(&target);
-    match endpoint.connect(target, alpn).await {
+    match dial(target).await {
         Err(error) if hinted => {
             tracing::debug!(%error, "Remembered peer addresses failed; dialing by key");
-            endpoint.connect(peer, alpn).await
+            dial(peer.into()).await
         }
         result => result,
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum SharedConnectionError {
+    Connect(ConnectError),
+    IdentityMismatch { expected: PublicKey, actual: PublicKey },
+}
+
+/// Reuses a live slot or replaces it with a newly authenticated connection.
+pub(crate) async fn shared_connection(
+    slot: &ConnectionSlot,
+    endpoint: &Endpoint,
+    target: EndpointAddr,
+    alpn: &[u8],
+    stale: Option<usize>,
+) -> Result<(Connection, bool), SharedConnectionError> {
+    shared_connection_with(slot, target, stale, |target| connect_known(endpoint, target, alpn)).await
+}
+
+async fn shared_connection_with<F, Fut>(
+    slot: &ConnectionSlot,
+    target: EndpointAddr,
+    stale: Option<usize>,
+    dial: F,
+) -> Result<(Connection, bool), SharedConnectionError>
+where
+    F: FnOnce(EndpointAddr) -> Fut,
+    Fut: std::future::Future<Output = Result<Connection, ConnectError>>,
+{
+    let mut cached = slot.lock().await;
+    if let Some(connection) = cached.as_ref().filter(|connection| {
+        connection.close_reason().is_none()
+            && Some(connection.stable_id()) != stale
+            && connection.remote_id() == target.id
+    }) {
+        return Ok((connection.clone(), true));
+    }
+    *cached = None;
+    let expected = target.id;
+    let connection = dial(target).await.map_err(SharedConnectionError::Connect)?;
+    let actual = connection.remote_id();
+    if actual != expected {
+        return Err(SharedConnectionError::IdentityMismatch { expected, actual });
+    }
+    *cached = Some(connection.clone());
+    Ok((connection, false))
 }
 
 /// A short-lived invitation used by the local pairing UI.
@@ -655,21 +709,14 @@ impl PairingCoordinator {
         peer_endpoint: &EndpointAddr,
         stale: Option<usize>,
     ) -> Result<(Connection, bool), AvesAuthError> {
-        let mut cached = slot.lock().await;
-        if let Some(connection) = cached
-            .as_ref()
-            .filter(|connection| connection.close_reason().is_none() && Some(connection.stable_id()) != stale)
-        {
-            return Ok((connection.clone(), true));
-        }
-        let connection = connect_known(endpoint, peer_endpoint.clone(), AUTH_ALPN)
+        shared_connection(slot, endpoint, peer_endpoint.clone(), AUTH_ALPN, stale)
             .await
-            .map_err(|error| rejected(format!("{error}")))?;
-        if connection.remote_id() != peer_endpoint.id {
-            return Err(rejected("confirmed peer identity changed".to_owned()));
-        }
-        *cached = Some(connection.clone());
-        Ok((connection, false))
+            .map_err(|error| match error {
+                SharedConnectionError::Connect(error) => rejected(format!("{error}")),
+                SharedConnectionError::IdentityMismatch { .. } => {
+                    rejected("confirmed peer identity changed".to_owned())
+                }
+            })
     }
 
     /// Refreshes the audience on the peer's reused Auth connection and records the
@@ -844,7 +891,7 @@ impl fmt::Debug for AuthFirstContactHandler {
 
 impl ProtocolHandler for AuthFirstContactHandler {
     /// Serves every exchange a peer opens on one connection, so a confirmed peer
-    /// refreshes its audience without dialing again. A failed exchange closes the connection.
+    /// refreshes its audience without dialing again. Exchange failures remain local.
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let mut exchanges = JoinSet::new();
         let mut served = false;
@@ -860,11 +907,19 @@ impl ProtocolHandler for AuthFirstContactHandler {
                     Err(error) if !served => return Err(error.into()),
                     Err(_) => break,
                 },
-                Some(result) = exchanges.join_next() => result.map_err(AcceptError::from_err)??,
+                Some(result) = exchanges.join_next() => match result {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) => tracing::debug!(%error, "Auth exchange failed"),
+                    Err(error) => tracing::warn!(%error, "Auth exchange task failed"),
+                },
             }
         }
         while let Some(result) = exchanges.join_next().await {
-            result.map_err(AcceptError::from_err)??;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::debug!(%error, "Auth exchange failed"),
+                Err(error) => tracing::warn!(%error, "Auth exchange task failed"),
+            }
         }
         Ok(())
     }
@@ -941,6 +996,388 @@ impl AuthFirstContactHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug, Clone)]
+    struct RefreshStub {
+        response: Vec<u8>,
+        calls: Arc<AtomicUsize>,
+        failures: Arc<AtomicUsize>,
+    }
+
+    impl ProtocolHandler for RefreshStub {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                let stub = self.clone();
+                tokio::spawn(async move {
+                    if recv.read_to_end(FIRST_CONTACT_PAYLOAD_LIMIT).await.is_err() {
+                        return;
+                    }
+                    stub.calls.fetch_add(1, Ordering::SeqCst);
+                    let fail = stub
+                        .failures
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok();
+                    let response = if fail { b"invalid".as_slice() } else { &stub.response };
+                    if send.write_all(response).await.is_ok() {
+                        let _ = send.finish();
+                    }
+                });
+            }
+            Ok(())
+        }
+    }
+
+    async fn loopback() -> Endpoint {
+        use iroh::{RelayMode, endpoint::presets};
+        Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .clear_relay_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    fn coordinator(endpoint: &Endpoint, path: &Path) -> PairingCoordinator {
+        let local = MachineIssuerId::from(endpoint.id());
+        let registry = AuthAdmissionRegistry::new(ApprovedIssuer {
+            issuer: local.clone(),
+            relationships: Default::default(),
+        });
+        let mut coordinator = PairingCoordinator::load(path, registry, local, uuid::Uuid::new_v4()).unwrap();
+        coordinator.attach_endpoint(endpoint.clone(), endpoint.addr());
+        coordinator
+    }
+
+    fn test_path() -> PathBuf {
+        std::env::temp_dir()
+            .join(uuid::Uuid::new_v4().to_string())
+            .join("peers.json")
+    }
+
+    #[tokio::test]
+    async fn refresh_retries_only_a_reused_connection_once() {
+        use iroh::protocol::Router;
+        let server = loopback().await;
+        let client = loopback().await;
+        let path = test_path();
+        let peer = MachineIssuerId::from(server.id());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let failures = Arc::new(AtomicUsize::new(1));
+        let metadata = FirstContactMetadata {
+            machine_id: peer.clone(),
+            secret: None,
+            endpoint: server.addr(),
+            audience: uuid::Uuid::new_v4(),
+            refresh: true,
+            wait_for_confirmation: false,
+        };
+        let stub = RefreshStub {
+            response: serde_json::to_vec(&metadata).unwrap(),
+            calls: calls.clone(),
+            failures: failures.clone(),
+        };
+        let router = Router::builder(server.clone())
+            .accept(AUTH_ALPN, stub)
+            .spawn();
+        let mut local = coordinator(&client, &path);
+        local.seed_confirmed_peer_for_test(&peer);
+        local.remember_endpoint(server.id(), server.addr());
+        let owner = Arc::new(Mutex::new(local));
+        assert!(
+            PairingCoordinator::refresh_audience(&owner, &peer)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        failures.store(1, Ordering::SeqCst);
+        let (_, audience) = PairingCoordinator::refresh_audience(&owner, &peer)
+            .await
+            .unwrap();
+        assert_eq!(audience, metadata.audience);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        failures.store(2, Ordering::SeqCst);
+        assert!(
+            PairingCoordinator::refresh_audience(&owner, &peer)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        router.shutdown().await.unwrap();
+        client.close().await;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[tokio::test]
+    async fn slot_never_reuses_a_connection_for_the_wrong_identity() {
+        use iroh::protocol::Router;
+        let first = loopback().await;
+        let second = loopback().await;
+        let client = loopback().await;
+        let stub = || RefreshStub {
+            response: Vec::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+            failures: Arc::new(AtomicUsize::new(0)),
+        };
+        let first_router = Router::builder(first.clone())
+            .accept(AUTH_ALPN, stub())
+            .spawn();
+        let second_router = Router::builder(second.clone())
+            .accept(AUTH_ALPN, stub())
+            .spawn();
+        let wrong = client.connect(first.addr(), AUTH_ALPN).await.unwrap();
+        let slot: ConnectionSlot = Arc::new(tokio::sync::Mutex::new(None));
+        let mismatch = shared_connection_with(&slot, second.addr(), None, |_| async { Ok(wrong.clone()) }).await;
+        assert!(matches!(mismatch, Err(SharedConnectionError::IdentityMismatch { .. })));
+        assert!(slot.lock().await.is_none());
+        *slot.lock().await = Some(wrong);
+        let (connection, reused) = shared_connection(&slot, &client, second.addr(), AUTH_ALPN, None)
+            .await
+            .unwrap();
+        assert!(!reused);
+        assert_eq!(connection.remote_id(), second.id());
+        let (again, reused) = shared_connection(&slot, &client, second.addr(), AUTH_ALPN, None)
+            .await
+            .unwrap();
+        assert!(reused);
+        assert_eq!(again.remote_id(), second.id());
+        first_router.shutdown().await.unwrap();
+        second_router.shutdown().await.unwrap();
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn known_dial_falls_back_to_key_after_hinted_failure() {
+        use iroh::{RelayMode, address_lookup::MemoryLookup, endpoint::presets, protocol::Router};
+        let server = loopback().await;
+        let lookup = MemoryLookup::new();
+        let client = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .clear_relay_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .address_lookup(lookup.clone())
+            .bind()
+            .await
+            .unwrap();
+        let closed = loopback().await;
+        closed.close().await;
+        let router = Router::builder(server.clone())
+            .accept(
+                AUTH_ALPN,
+                RefreshStub {
+                    response: Vec::new(),
+                    calls: Arc::new(AtomicUsize::new(0)),
+                    failures: Arc::new(AtomicUsize::new(0)),
+                },
+            )
+            .spawn();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let result = connect_known_with(server.addr(), {
+            let attempts = attempts.clone();
+            let client = client.clone();
+            let closed = closed.clone();
+            let reachable = server.addr();
+            let lookup = lookup.clone();
+            move |address| {
+                let first = {
+                    let mut attempts = attempts.lock().unwrap();
+                    attempts.push(address.clone());
+                    attempts.len() == 1
+                };
+                let endpoint = if first { closed.clone() } else { client.clone() };
+                if !first {
+                    lookup.add_endpoint_info(reachable.clone());
+                }
+                async move { endpoint.connect(address, AUTH_ALPN).await }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.remote_id(), server.id());
+        let attempts = attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(has_hints(&attempts[0]));
+        assert_eq!(attempts[1], EndpointAddr::new(server.id()));
+        drop(attempts);
+        router.shutdown().await.unwrap();
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn refresh_stream_failures_are_isolated_and_invitation_still_works() {
+        use iroh::protocol::Router;
+        let server = loopback().await;
+        let client = loopback().await;
+        let path = test_path();
+        let mut coordinator = coordinator(&server, &path);
+        let peer = MachineIssuerId::from(client.id());
+        coordinator.seed_confirmed_peer_for_test(&peer);
+        let invitation = coordinator.new_invitation(60).unwrap();
+        let owner = Arc::new(Mutex::new(coordinator));
+        let router = Router::builder(server.clone())
+            .accept(AUTH_ALPN, AuthFirstContactHandler::new(owner.clone()))
+            .spawn();
+        let connection = client.connect(server.addr(), AUTH_ALPN).await.unwrap();
+        let metadata = FirstContactMetadata {
+            machine_id: peer.clone(),
+            secret: None,
+            endpoint: client.addr(),
+            audience: uuid::Uuid::new_v4(),
+            refresh: true,
+            wait_for_confirmation: false,
+        };
+
+        let (mut pending_send, mut pending_recv) = connection.open_bi().await.unwrap();
+        let bytes = serde_json::to_vec(&metadata).unwrap();
+        pending_send.write_all(&bytes[..1]).await.unwrap();
+        let (mut invalid_send, mut invalid_recv) = connection.open_bi().await.unwrap();
+        invalid_send.write_all(b"not json").await.unwrap();
+        invalid_send.finish().unwrap();
+        let _ = invalid_recv.read_to_end(FIRST_CONTACT_PAYLOAD_LIMIT).await;
+        pending_send.write_all(&bytes[1..]).await.unwrap();
+        pending_send.finish().unwrap();
+        let response = pending_recv
+            .read_to_end(FIRST_CONTACT_PAYLOAD_LIMIT)
+            .await
+            .unwrap();
+        let response: FirstContactMetadata = serde_json::from_slice(&response).unwrap();
+        assert_eq!(response.machine_id.public_key(), server.id());
+        let second = PairingCoordinator::outbound_exchange(connection.clone(), &metadata, rejected)
+            .await
+            .unwrap();
+        assert_eq!(second.audience, response.audience);
+
+        let first_contact = FirstContactMetadata {
+            secret: Some(*invitation.secret()),
+            refresh: false,
+            ..metadata
+        };
+        let response = PairingCoordinator::outbound_exchange(connection.clone(), &first_contact, rejected)
+            .await
+            .unwrap();
+        assert_eq!(response.machine_id.public_key(), server.id());
+        assert!(owner.lock().unwrap().pending_candidates().contains(&peer));
+        assert!(
+            PairingCoordinator::outbound_exchange(connection, &first_contact, rejected)
+                .await
+                .is_err()
+        );
+        router.shutdown().await.unwrap();
+        client.close().await;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[tokio::test]
+    async fn remembered_addresses_require_confirmed_matching_hints_and_persist() {
+        let local = loopback().await;
+        let remote = loopback().await;
+        let other = loopback().await;
+        let path = test_path();
+        let mut pairing = coordinator(&local, &path);
+        let peer = MachineIssuerId::from(remote.id());
+        pairing.remember_endpoint(remote.id(), remote.addr());
+        assert!(pairing.confirmed_endpoint(&peer).is_none());
+        pairing.seed_confirmed_peer_for_test(&peer);
+        let original = pairing.confirmed_endpoint(&peer).unwrap();
+        pairing.remember_endpoint(remote.id(), other.addr());
+        pairing.remember_endpoint(remote.id(), EndpointAddr::new(remote.id()));
+        assert_eq!(pairing.confirmed_endpoint(&peer), Some(original));
+        pairing.remember_endpoint(remote.id(), remote.addr());
+        assert_eq!(pairing.confirmed_endpoint(&peer), Some(remote.addr()));
+        assert_eq!(
+            PeerConfig::load(&path).unwrap().peers[0]
+                .endpoint
+                .endpoint(),
+            &remote.addr()
+        );
+        pairing.revoke(peer.clone()).unwrap();
+        pairing.remember_endpoint(remote.id(), remote.addr());
+        assert!(pairing.confirmed_endpoint(&peer).is_none());
+        local.close().await;
+        remote.close().await;
+        other.close().await;
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn revoke_and_endpoint_changes_discard_cached_refresh_connections() {
+        use iroh::protocol::Router;
+        let server = loopback().await;
+        let client = loopback().await;
+        let server_path = test_path();
+        let client_path = test_path();
+        let peer = MachineIssuerId::from(server.id());
+        let mut server_coordinator = coordinator(&server, &server_path);
+        server_coordinator.seed_confirmed_peer_for_test(&MachineIssuerId::from(client.id()));
+        let router = Router::builder(server.clone())
+            .accept(
+                AUTH_ALPN,
+                AuthFirstContactHandler::new(Arc::new(Mutex::new(server_coordinator))),
+            )
+            .spawn();
+        let mut local = coordinator(&client, &client_path);
+        local.seed_confirmed_peer_for_test(&peer);
+        local.remember_endpoint(server.id(), server.addr());
+        let owner = Arc::new(Mutex::new(local));
+        PairingCoordinator::refresh_audience(&owner, &peer)
+            .await
+            .unwrap();
+        let first_slot = owner
+            .lock()
+            .unwrap()
+            .refresh_connections
+            .get(&server.id())
+            .unwrap()
+            .clone();
+        owner
+            .lock()
+            .unwrap()
+            .attach_endpoint(client.clone(), client.addr());
+        assert!(owner.lock().unwrap().refresh_connections.is_empty());
+        PairingCoordinator::refresh_audience(&owner, &peer)
+            .await
+            .unwrap();
+        let second_slot = owner
+            .lock()
+            .unwrap()
+            .refresh_connections
+            .get(&server.id())
+            .unwrap()
+            .clone();
+        assert!(!Arc::ptr_eq(&first_slot, &second_slot));
+        owner.lock().unwrap().detach_endpoint();
+        assert!(owner.lock().unwrap().refresh_connections.is_empty());
+        owner
+            .lock()
+            .unwrap()
+            .attach_endpoint(client.clone(), client.addr());
+        PairingCoordinator::refresh_audience(&owner, &peer)
+            .await
+            .unwrap();
+        owner.lock().unwrap().revoke(peer.clone()).unwrap();
+        assert!(owner.lock().unwrap().refresh_connections.is_empty());
+        assert!(
+            PairingCoordinator::refresh_audience(&owner, &peer)
+                .await
+                .is_err()
+        );
+        router.shutdown().await.unwrap();
+        client.close().await;
+        for path in [server_path, client_path] {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
 
     fn machine_id() -> MachineIssuerId {
         iroh::SecretKey::generate().public().into()

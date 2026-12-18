@@ -14,7 +14,7 @@ pub(crate) use domain::AuthDomain;
 pub(crate) use jwt::issuer_from_jwt;
 pub(crate) use pairing::AUTH_ALPN;
 pub(crate) use pairing::PairingCoordinator;
-pub(crate) use pairing::{ConnectionSlot, connect_known};
+pub(crate) use pairing::{ConnectionSlot, SharedConnectionError, connect_known, shared_connection};
 
 pub use domain::AuthBroadcastProjection;
 pub use domain::{AuthBootOptions, AuthSudoService};

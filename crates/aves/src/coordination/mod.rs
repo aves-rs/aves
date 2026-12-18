@@ -19,9 +19,11 @@ mod types;
 
 pub mod messages;
 
-pub use application::{ApplicationTransaction, CommitCandidate, CoordinationApp, CoordinationAppFactory,
-    CoordinationAppRejection, MachineRecordEnvelope, MachineSigningPlan, NeutralBookkeeping, NeutralEventSets,
-    ParticipantKeys, PayloadOutcome, PendingPayload, RejectionReason, RestoredState, SuccessorPlan, ValidatorInputs};
+pub use application::{
+    ApplicationTransaction, CommitCandidate, CoordinationApp, CoordinationAppFactory, CoordinationAppRejection,
+    MachineRecordEnvelope, MachineSigningPlan, NeutralBookkeeping, NeutralEventSets, ParticipantKeys, PayloadOutcome,
+    PendingPayload, RejectionReason, RestoredState, SuccessorPlan, ValidatorInputs,
+};
 pub use chain::validate_validator_roster;
 pub use domain::CoordinationSigningService;
 pub use domain::{CoordinationAppInput, CoordinationDomain};
@@ -31,6 +33,6 @@ pub use roster::roster_from_inputs;
 pub use types::{
     AUTHORITY_RULES_VERSION, BlobHash, ChainHalted, ChainKind, ChainRecord, CommittedSnapshot, CoordinationError,
     CoordinationEventId, CoordinationExecutionId, CoordinationFlowId, DomainId, EffectiveValidator, EncKey,
-    GenesisDescriptor, GenesisFingerprint, Height, InvitationId, MachineId, PublicKey, RecordHash, RegisteredTransaction, SignedBody,
-    SnapshotDecided, UserId, ValidatorSet,
+    GenesisDescriptor, GenesisFingerprint, Height, InvitationId, MachineId, PublicKey, RecordHash,
+    RegisteredTransaction, SignedBody, SnapshotDecided, UserId, ValidatorSet,
 };

@@ -6,20 +6,21 @@ use std::sync::Arc;
 use arc_malachitebft_app_channel::app::types::sync::RawDecidedValue;
 use arc_malachitebft_core_types::{ThresholdParams, ValidatorSet as _};
 use arc_malachitebft_signing::VerifierExt;
-use sha2::{Digest, Sha256};
 use serde::de::{MapAccess, Visitor};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 
 use super::application::{CommitCandidate, CoordinationApp, NeutralEventSets, PendingPayload, RejectionReason};
 use super::chain::validate_validator_roster;
 use super::persistence::{CoordinationStore, DecidedRow, RecoveryState};
 use super::signing::CoordinationVerifier;
-use super::transaction::{decode_payloads, IdleValueReply, NeutralRecovery, ProposalPartAssembly, ProposalRecovery};
+use super::transaction::{IdleValueReply, NeutralRecovery, ProposalPartAssembly, ProposalRecovery, decode_payloads};
 use super::types::{
     ChainRecord, CommittedSnapshot, ConsensusValue, CoordinationContext, CoordinationError, CoordinationEventId,
-    DomainId, GenesisDescriptor, GenesisFingerprint, Height, PublicKey, RecordHash, SignedBody, SnapshotDecided, UserId,
+    DomainId, GenesisDescriptor, GenesisFingerprint, Height, PublicKey, RecordHash, SignedBody, SnapshotDecided,
+    UserId,
 };
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -51,7 +52,9 @@ impl<'de> Deserialize<'de> for SnapshotCommitted {
             }
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
                 let mut fields = Vec::new();
-                while let Some(entry) = map.next_entry()? { fields.push(entry); }
+                while let Some(entry) = map.next_entry()? {
+                    fields.push(entry);
+                }
                 Ok(SnapshotCommitted(fields))
             }
         }
@@ -62,15 +65,23 @@ impl<'de> Deserialize<'de> for SnapshotCommitted {
 impl Serialize for SnapshotCommitted {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (key, value) in &self.0 { map.serialize_entry(key, value)?; }
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
         map.end()
     }
 }
 
 fn normalize_snapshot_committed(value: &RawValue) -> Result<Box<RawValue>, CoordinationError> {
-    let mut committed: SnapshotCommitted = serde_json::from_str(value.get()).map_err(|_| CoordinationError::Encoding)?;
-    let raw = committed.0.iter_mut().find(|(key, _)| key == "applied_events").ok_or(CoordinationError::Encoding)?;
-    let mut applied: Vec<CoordinationEventId> = serde_json::from_str(raw.1.get()).map_err(|_| CoordinationError::Encoding)?;
+    let mut committed: SnapshotCommitted =
+        serde_json::from_str(value.get()).map_err(|_| CoordinationError::Encoding)?;
+    let raw = committed
+        .0
+        .iter_mut()
+        .find(|(key, _)| key == "applied_events")
+        .ok_or(CoordinationError::Encoding)?;
+    let mut applied: Vec<CoordinationEventId> =
+        serde_json::from_str(raw.1.get()).map_err(|_| CoordinationError::Encoding)?;
     applied.sort_by_key(|event| *event.as_bytes());
     raw.1 = serde_json::value::to_raw_value(&applied).map_err(|_| CoordinationError::Encoding)?;
     serde_json::value::to_raw_value(&committed).map_err(|_| CoordinationError::Encoding)
@@ -90,7 +101,16 @@ pub(super) struct CommittedState {
 
 impl Default for CommittedState {
     fn default() -> Self {
-        Self { application: serde_json::Value::Null, initial_roster: Vec::new(), roster_history: BTreeMap::new(), roster_owners: BTreeMap::new(), rejected_events: BTreeMap::new(), event_heights: BTreeMap::new(), height: Height(0), applied_events: HashSet::new() }
+        Self {
+            application: serde_json::Value::Null,
+            initial_roster: Vec::new(),
+            roster_history: BTreeMap::new(),
+            roster_owners: BTreeMap::new(),
+            rejected_events: BTreeMap::new(),
+            event_heights: BTreeMap::new(),
+            height: Height(0),
+            applied_events: HashSet::new(),
+        }
     }
 }
 
@@ -121,31 +141,73 @@ pub(super) struct CoordinationApplication {
 
 impl CoordinationApplication {
     /// Prepares a successor from the committed tip without requiring predecessor consensus.
-    pub(super) async fn begin_successor(&mut self, payload: serde_json::Value) -> Result<CoordinationEventId, CoordinationError> {
-        if let Some(domain) = self.state.domain { self.ensure_live_rules(domain)?; }
+    pub(super) async fn begin_successor(
+        &mut self,
+        payload: serde_json::Value,
+    ) -> Result<CoordinationEventId, CoordinationError> {
+        if let Some(domain) = self.state.domain {
+            self.ensure_live_rules(domain)?;
+        }
         let plan = self.app.authorize_successor(&payload)?;
         if self.state.domain == Some(plan.successor) {
-            if plan.already_committed && self.state.committed.applied_events.contains(&plan.event_id) { return Ok(plan.event_id); }
+            if plan.already_committed && self.state.committed.applied_events.contains(&plan.event_id) {
+                return Ok(plan.event_id);
+            }
             return Err(CoordinationError::InvalidSnapshot);
         }
         let snapshot = self.export_snapshot(None)?;
-        if plan.predecessor != snapshot.domain || plan.predecessor == plan.successor || plan.predecessor_height != snapshot.height || plan.snapshot_hash != snapshot.hash { return Err(CoordinationError::InvalidSnapshot); }
-        if self.store.load_retired(plan.successor).await?.is_some() { return Err(CoordinationError::InvalidSnapshot); }
+        if plan.predecessor != snapshot.domain
+            || plan.predecessor == plan.successor
+            || plan.predecessor_height != snapshot.height
+            || plan.snapshot_hash != snapshot.hash
+        {
+            return Err(CoordinationError::InvalidSnapshot);
+        }
+        if self.store.load_retired(plan.successor).await?.is_some() {
+            return Err(CoordinationError::InvalidSnapshot);
+        }
         validate_validator_roster(&plan.validators)?;
-        let retained = self.state.genesis_validators.as_deref().ok_or(CoordinationError::InvalidValidatorSet)?;
-        if plan.validators.iter().any(|entry| !retained.contains(entry)) { return Err(CoordinationError::InvalidValidatorSet); }
+        let retained = self
+            .state
+            .genesis_validators
+            .as_deref()
+            .ok_or(CoordinationError::InvalidValidatorSet)?;
+        if plan
+            .validators
+            .iter()
+            .any(|entry| !retained.contains(entry))
+        {
+            return Err(CoordinationError::InvalidValidatorSet);
+        }
         let previous = Self::recovery_state(&self.state, self.app.as_ref(), None)?;
-        let app_candidate = self.app.successor_candidate(&self.state.committed.application, &payload)?;
-        let mut candidate = ApplicationState { domain: Some(plan.successor), genesis_validators: Some(plan.validators.clone()), committed: self.state.committed.clone(), ..ApplicationState::default() };
+        let app_candidate = self
+            .app
+            .successor_candidate(&self.state.committed.application, &payload)?;
+        let mut candidate = ApplicationState {
+            domain: Some(plan.successor),
+            genesis_validators: Some(plan.validators.clone()),
+            committed: self.state.committed.clone(),
+            ..ApplicationState::default()
+        };
         candidate.committed.application = app_candidate.extension().clone();
         candidate.committed.height = Height(0);
         candidate.committed.applied_events.insert(plan.event_id);
-        candidate.committed.event_heights.insert(plan.event_id, Height(0));
+        candidate
+            .committed
+            .event_heights
+            .insert(plan.event_id, Height(0));
         let successor = match Self::recovery_state(&candidate, self.app.as_ref(), Some(&app_candidate)) {
             Ok(recovery) => recovery,
-            Err(error) => { self.app.discard_commit(app_candidate); return Err(error); }
+            Err(error) => {
+                self.app.discard_commit(app_candidate);
+                return Err(error);
+            }
         };
-        if let Err(error) = self.store.save_successor(plan.predecessor, &previous, plan.successor, &successor).await {
+        if let Err(error) = self
+            .store
+            .save_successor(plan.predecessor, &previous, plan.successor, &successor)
+            .await
+        {
             self.app.discard_commit(app_candidate);
             return Err(error);
         }
@@ -232,9 +294,7 @@ impl CoordinationApplication {
         }
         let application: NeutralRecovery =
             serde_json::from_str(&snapshot.application_json).map_err(|_| CoordinationError::InvalidSnapshot)?;
-        if application.domain != Some(snapshot.domain)
-            || application.restream_nonce != 0
-        {
+        if application.domain != Some(snapshot.domain) || application.restream_nonce != 0 {
             return Err(CoordinationError::InvalidSnapshot);
         }
         let recovery = RecoveryState {
@@ -254,119 +314,129 @@ impl CoordinationApplication {
         let (mut candidate, restored) = Self::restore_recovery(recovery, self.app.as_ref())?;
         let mut installed = false;
         let result = async {
-        if candidate.committed.height != snapshot.height {
-            return Err(CoordinationError::InvalidSnapshot);
-        }
-        if candidate.legacy {
-            return Err(CoordinationError::LegacyChainReadOnly {
-                domain: snapshot.domain,
-            });
-        }
-        if let Some(genesis) = &candidate.genesis
-            && genesis.descriptor.body.rules_version != super::types::AUTHORITY_RULES_VERSION
-        {
-            return Err(CoordinationError::UnsupportedRulesVersion {
-                found: genesis.descriptor.body.rules_version,
-            });
-        }
-        let roster = candidate
-            .genesis_validators
-            .as_deref()
-            .ok_or(CoordinationError::InvalidSnapshot)?;
-        let validators = Self::validator_set(roster)?;
-        // Malachite's threshold arithmetic multiplies total power by three.
-        if validators.total_voting_power() > u64::MAX / 3 {
-            return Err(CoordinationError::InvalidValidatorSet);
-        }
-        let verifier = CoordinationVerifier::new(snapshot.domain);
-        for value in candidate.committed_values.values() {
-            let height = value.certificate.height.0;
-            let validators = match candidate.committed.roster_history.get(&height) {
-                Some(roster) => Self::validator_set(roster)?,
-                None if candidate.committed.roster_history.is_empty() => validators.clone(),
-                None => return Err(CoordinationError::InvalidSnapshot),
-            };
+            if candidate.committed.height != snapshot.height {
+                return Err(CoordinationError::InvalidSnapshot);
+            }
+            if candidate.legacy {
+                return Err(CoordinationError::LegacyChainReadOnly {
+                    domain: snapshot.domain,
+                });
+            }
+            if let Some(genesis) = &candidate.genesis
+                && genesis.descriptor.body.rules_version != super::types::AUTHORITY_RULES_VERSION
+            {
+                return Err(CoordinationError::UnsupportedRulesVersion {
+                    found: genesis.descriptor.body.rules_version,
+                });
+            }
+            let roster = candidate
+                .genesis_validators
+                .as_deref()
+                .ok_or(CoordinationError::InvalidSnapshot)?;
+            let validators = Self::validator_set(roster)?;
+            // Malachite's threshold arithmetic multiplies total power by three.
             if validators.total_voting_power() > u64::MAX / 3 {
                 return Err(CoordinationError::InvalidValidatorSet);
             }
-            verifier
-                .verify_commit_certificate(
-                    &CoordinationContext,
-                    &value.certificate.trim_vote_extensions(),
-                    &validators,
-                    ThresholdParams::default(),
-                )
-                .await
-                .map_err(|_| CoordinationError::SignatureInvalid)?;
-        }
-        let joined = self.state.genesis.as_ref().filter(|genesis| genesis.joined);
-        if let Some(pin) = joined {
-            if pin
-                .expected_snapshot_hash
-                .is_some_and(|hash| hash != expected_hash)
-                || candidate
+            let verifier = CoordinationVerifier::new(snapshot.domain);
+            for value in candidate.committed_values.values() {
+                let height = value.certificate.height.0;
+                let validators = match candidate.committed.roster_history.get(&height) {
+                    Some(roster) => Self::validator_set(roster)?,
+                    None if candidate.committed.roster_history.is_empty() => validators.clone(),
+                    None => return Err(CoordinationError::InvalidSnapshot),
+                };
+                if validators.total_voting_power() > u64::MAX / 3 {
+                    return Err(CoordinationError::InvalidValidatorSet);
+                }
+                verifier
+                    .verify_commit_certificate(
+                        &CoordinationContext,
+                        &value.certificate.trim_vote_extensions(),
+                        &validators,
+                        ThresholdParams::default(),
+                    )
+                    .await
+                    .map_err(|_| CoordinationError::SignatureInvalid)?;
+            }
+            let joined = self.state.genesis.as_ref().filter(|genesis| genesis.joined);
+            if let Some(pin) = joined {
+                if pin
+                    .expected_snapshot_hash
+                    .is_some_and(|hash| hash != expected_hash)
+                    || candidate
+                        .genesis
+                        .as_ref()
+                        .is_none_or(|genesis| genesis.fingerprint != pin.fingerprint)
+                    || self.state.committed.height != Height(0)
+                    || !self.state.pending.is_empty()
+                    || !self.state.committed_values.is_empty()
+                {
+                    return Err(CoordinationError::InvalidSnapshot);
+                }
+                let genesis = candidate
                     .genesis
-                    .as_ref()
-                    .is_none_or(|genesis| genesis.fingerprint != pin.fingerprint)
-                || self.state.committed.height != Height(0)
-                || !self.state.pending.is_empty()
-                || !self.state.committed_values.is_empty()
+                    .as_mut()
+                    .ok_or(CoordinationError::InvalidSnapshot)?;
+                genesis.joined = true;
+                genesis.expected_snapshot_hash = None;
+                genesis.participants.clone_from(&pin.participants);
+            } else if self.state.domain.is_some() {
+                let current = self.export_snapshot(None)?;
+                if current.domain == snapshot.domain
+                    && current.height == snapshot.height
+                    && current.hash == snapshot.hash
+                {
+                    return Ok(ChainRecord {
+                        domain: snapshot.domain,
+                        height: snapshot.height,
+                    });
+                }
+                return Err(CoordinationError::SnapshotHostNotEmpty);
+            }
+            let existing = &self.state;
+            if joined.is_none()
+                && (existing.genesis_validators.is_some()
+                    || existing.committed.height != Height(0)
+                    || !existing.committed.applied_events.is_empty()
+                    || !existing.committed.rejected_events.is_empty()
+                    || !existing.pending.is_empty()
+                    || !existing.proposals.is_empty()
+                    || !existing.committed_values.is_empty()
+                    || !existing.proposal_parts.is_empty()
+                    || existing.restream_nonce != 0
+                    || !self.idle_value_replies.is_empty())
             {
-                return Err(CoordinationError::InvalidSnapshot);
+                return Err(CoordinationError::SnapshotHostNotEmpty);
             }
-            let genesis = candidate
-                .genesis
-                .as_mut()
-                .ok_or(CoordinationError::InvalidSnapshot)?;
-            genesis.joined = true;
-            genesis.expected_snapshot_hash = None;
-            genesis.participants.clone_from(&pin.participants);
-        } else if self.state.domain.is_some() {
-            let current = self.export_snapshot(None)?;
-            if current.domain == snapshot.domain && current.height == snapshot.height && current.hash == snapshot.hash {
-                return Ok(ChainRecord {
-                    domain: snapshot.domain,
-                    height: snapshot.height,
-                });
-            }
-            return Err(CoordinationError::SnapshotHostNotEmpty);
+            let recovery = Self::recovery_state(&candidate, self.app.as_ref(), Some(&restored))?;
+            self.store.save(snapshot.domain, &recovery).await?;
+            self.state = candidate;
+            installed = true;
+            Ok(ChainRecord {
+                domain: snapshot.domain,
+                height: snapshot.height,
+            })
         }
-        let existing = &self.state;
-        if joined.is_none()
-            && (existing.genesis_validators.is_some()
-                || existing.committed.height != Height(0)
-                || !existing.committed.applied_events.is_empty()
-                || !existing.committed.rejected_events.is_empty()
-                || !existing.pending.is_empty()
-                || !existing.proposals.is_empty()
-                || !existing.committed_values.is_empty()
-                || !existing.proposal_parts.is_empty()
-                || existing.restream_nonce != 0
-                || !self.idle_value_replies.is_empty())
-        {
-            return Err(CoordinationError::SnapshotHostNotEmpty);
-        }
-        let recovery = Self::recovery_state(&candidate, self.app.as_ref(), Some(&restored))?;
-        self.store.save(snapshot.domain, &recovery).await?;
-        self.state = candidate;
-        installed = true;
-        Ok(ChainRecord {
-            domain: snapshot.domain,
-            height: snapshot.height,
-        })
-        }.await;
+        .await;
         match result {
             Ok(record) => {
                 if installed {
                     self.app.confirm_commit(restored);
                     if let Some(genesis) = &self.state.genesis {
                         let body = &genesis.descriptor.body;
-                        self.app.on_genesis(body.owner_user, body.owner_root, body.kind, &body.initial_roster);
+                        self.app
+                            .on_genesis(body.owner_user, body.owner_root, body.kind, &body.initial_roster);
                     }
-                } else { self.app.discard_commit(restored); }
+                } else {
+                    self.app.discard_commit(restored);
+                }
                 Ok(record)
             }
-            Err(error) => { self.app.discard_commit(restored); Err(error) }
+            Err(error) => {
+                self.app.discard_commit(restored);
+                Err(error)
+            }
         }
     }
 
@@ -382,11 +452,22 @@ impl CoordinationApplication {
     }
 
     /// Creates an application instance with the actor-opened store.
-    pub(super) fn with_store(store: Arc<CoordinationStore>, app: Arc<dyn CoordinationApp>, domain: Option<DomainId>) -> Self {
-        let mut state = ApplicationState::default();
-        state.domain = domain;
+    pub(super) fn with_store(
+        store: Arc<CoordinationStore>,
+        app: Arc<dyn CoordinationApp>,
+        domain: Option<DomainId>,
+    ) -> Self {
+        let mut state = ApplicationState {
+            domain,
+            ..ApplicationState::default()
+        };
         state.committed.application = app.genesis_state();
-        Self { state, app, store, idle_value_replies: Vec::new() }
+        Self {
+            state,
+            app,
+            store,
+            idle_value_replies: Vec::new(),
+        }
     }
 
     pub(super) async fn save_state(&self, state: &ApplicationState) -> Result<(), CoordinationError> {
@@ -396,37 +477,59 @@ impl CoordinationApplication {
             .await
     }
 
-    pub(super) async fn save_candidate_state(&self, state: &ApplicationState, candidate: &super::application::CommitCandidate) -> Result<(), CoordinationError> {
+    pub(super) async fn save_candidate_state(
+        &self,
+        state: &ApplicationState,
+        candidate: &super::application::CommitCandidate,
+    ) -> Result<(), CoordinationError> {
         let recovery = Self::recovery_state(state, self.app.as_ref(), Some(candidate))?;
-        self.store.save(state.domain.ok_or(CoordinationError::Encoding)?, &recovery).await
+        self.store
+            .save(state.domain.ok_or(CoordinationError::Encoding)?, &recovery)
+            .await
     }
 
     /// Builds a JSON application value only when admitted transactions exist.
     pub(super) fn build_application_value(&self) -> Result<Option<ConsensusValue>, CoordinationError> {
-        if self.state.pending.is_empty() { return Ok(None); }
-        let parts: Vec<_> = self.state.pending.iter().map(|(_, pending)| pending.event_json.as_str()).collect();
+        if self.state.pending.is_empty() {
+            return Ok(None);
+        }
+        let parts: Vec<_> = self
+            .state
+            .pending
+            .iter()
+            .map(|(_, pending)| pending.event_json.as_str())
+            .collect();
         let value = ConsensusValue(["[", &parts.join(","), "]"].concat());
-        let height = Height(self.state.committed.height.0.checked_add(1).ok_or(CoordinationError::Encoding)?);
+        let height = Height(
+            self.state
+                .committed
+                .height
+                .0
+                .checked_add(1)
+                .ok_or(CoordinationError::Encoding)?,
+        );
         Self::validate_application_value_in_state(&self.state, &value, height, self.app.as_ref())?;
         Ok(Some(value))
     }
 
-    pub(super) fn validate_application_value_in_state(state: &ApplicationState, value: &ConsensusValue, height: Height, app: &dyn CoordinationApp) -> Result<(), CoordinationError> {
+    pub(super) fn validate_application_value_in_state(
+        state: &ApplicationState,
+        value: &ConsensusValue,
+        height: Height,
+        app: &dyn CoordinationApp,
+    ) -> Result<(), CoordinationError> {
         let payloads = decode_payloads(app, value)?;
         let domain = state.domain.ok_or(CoordinationError::NotImplemented)?;
-        let values: Vec<_> = payloads.into_iter().map(|payload| (payload.event_id, payload.payload)).collect();
-        let sets = NeutralEventSets { applied: &state.committed.applied_events, rejected: &state.committed.rejected_events };
+        let values: Vec<_> = payloads
+            .into_iter()
+            .map(|payload| (payload.event_id, payload.payload))
+            .collect();
+        let sets = NeutralEventSets {
+            applied: &state.committed.applied_events,
+            rejected: &state.committed.rejected_events,
+        };
         app.validate_value(domain, height, &state.committed.application, &values, &sets)
     }
-}
-
-pub(super) fn unique_map<K: Ord, V>(entries: Vec<(K, V)>) -> Result<BTreeMap<K, V>, CoordinationError> {
-    let expected_len = entries.len();
-    let values: BTreeMap<_, _> = entries.into_iter().collect();
-    if values.len() != expected_len {
-        return Err(CoordinationError::Encoding);
-    }
-    Ok(values)
 }
 
 #[cfg(test)]

@@ -11,10 +11,10 @@ use serde_json::Value;
 
 use crate::machine::MachinePeerService;
 
-use super::application::{ApplicationTransaction, CoordinationApp, MachineRecordEnvelope};
+use super::application::{CoordinationApp, MachineRecordEnvelope};
 use super::types::{
     ConsensusProposal, ConsensusVote, CoordinationContext, CoordinationError, CoordinationEventId, DomainId,
-    PublicKey as CoordinationPublicKey, RegisteredTransaction, SignedBody,
+    PublicKey as CoordinationPublicKey,
 };
 
 /// Authorizes and signs a machine record using the native transport key.
@@ -41,31 +41,6 @@ pub(super) fn sign_preimage(signer: &ChainSigner, purpose: &str, domain: DomainI
     preimage.extend_from_slice(domain.as_bytes());
     preimage.extend_from_slice(body);
     signer.sign(&preimage).0
-}
-
-fn sign_body<T: RegisteredTransaction + Serialize>(
-    domain: DomainId,
-    body: T,
-    signer: &ChainSigner,
-) -> Result<SignedBody<T>, CoordinationError> {
-    let mut preimage = T::PURPOSE.as_bytes().to_vec();
-    preimage.extend_from_slice(domain.as_bytes());
-    serde_json::to_writer(&mut preimage, &body).map_err(|_| CoordinationError::Encoding)?;
-    Ok(SignedBody {
-        body,
-        signer: signer.public_key().into(),
-        sig: signer.sign(&preimage).0,
-    })
-}
-
-pub(super) async fn sign_application(
-    services: Option<&dyn MachinePeerService>,
-    domain: DomainId,
-    body: ApplicationTransaction,
-) -> Result<SignedBody<ApplicationTransaction>, CoordinationError> {
-    let services = services.ok_or(CoordinationError::PeerServicesPending)?;
-    let endpoint = services.transport().await.0;
-    sign_body(domain, body, &ChainSigner::new(endpoint.secret_key().clone()))
 }
 
 pub type ChainPrivateKey = SecretKey;
@@ -317,7 +292,10 @@ mod tests {
         expected.extend_from_slice(DOMAIN.as_bytes());
         expected.extend_from_slice(body);
         assert!(ChainVerifier.verify(&signer.public_key(), &expected, &ChainSignature(signature)));
-        assert_ne!(signature, sign_preimage(&signer, "test-purpose", DomainId::from_bytes([32; 32]), body));
+        assert_ne!(
+            signature,
+            sign_preimage(&signer, "test-purpose", DomainId::from_bytes([32; 32]), body)
+        );
     }
 
     fn make_signer(seed: u8) -> CoordinationSigner {

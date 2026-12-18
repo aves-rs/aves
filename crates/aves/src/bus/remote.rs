@@ -1,20 +1,25 @@
 //! Native Iroh transport for generated Bus operations.
 
 use std::{
+    collections::HashMap,
     error::Error as StdError,
     future::Future,
     io::{Error as IoError, ErrorKind},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
 };
 
-use iroh::endpoint::{Connection, ConnectionError};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
+use tokio::task::JoinSet;
 
-use crate::auth::{AuthAdmissionRegistry, AvesAuthError, Jwt, MachineIssuerId, NativeProtocol, issuer_from_jwt};
+use crate::auth::{
+    AuthAdmissionRegistry, AvesAuthError, ConnectionSlot, Jwt, MachineIssuerId, NativeProtocol, connect_known,
+    issuer_from_jwt,
+};
 
 use super::messages::{BusIngress, BusRpcContext};
 use super::operations::{DomainPublication, RequestOperationDescriptor};
@@ -26,6 +31,11 @@ const MAX_OPERATION_BYTES: usize = 6 * 1024 * 1024;
 
 type RequestFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, Box<dyn StdError + Send + Sync>>> + Send>>;
 type RequestHandler = dyn Fn(iroh::PublicKey, Vec<u8>) -> RequestFuture + Send + Sync;
+
+/// Outbound Bus connections, one per (local endpoint, peer). An entry closed by its
+/// peer, by idleness or with its endpoint is replaced on the next call.
+static CONNECTIONS: LazyLock<Mutex<HashMap<(EndpointId, EndpointId), ConnectionSlot>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone)]
 pub struct IrohProtocolHandler {
@@ -44,34 +54,79 @@ impl std::fmt::Debug for IrohProtocolHandler {
     }
 }
 
+impl IrohProtocolHandler {
+    async fn serve(self, peer: iroh::PublicKey, mut send: SendStream, mut recv: RecvStream) -> Result<(), AcceptError> {
+        let request = recv
+            .read_to_end(MAX_OPERATION_BYTES)
+            .await
+            .map_err(AcceptError::from_err)?;
+        let response = (self.request_handler)(peer, request)
+            .await
+            .map_err(AcceptError::from_boxed)?;
+        if response.len() > MAX_OPERATION_BYTES {
+            return Err(AcceptError::from_err(IoError::new(
+                ErrorKind::InvalidData,
+                "iroh Bus response exceeds the configured limit",
+            )));
+        }
+        send.write_all(&response)
+            .await
+            .map_err(AcceptError::from_err)?;
+        send.finish().map_err(AcceptError::from_err)
+    }
+}
+
 impl ProtocolHandler for IrohProtocolHandler {
+    /// Serves each operation stream concurrently, so callers sharing one connection
+    /// never wait on each other. A failed operation closes the connection.
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
         let remote_node_id = connection.remote_id();
+        let mut operations = JoinSet::new();
         loop {
-            let (mut send, mut recv) = match connection.accept_bi().await {
-                Ok(streams) => streams,
-                Err(ConnectionError::LocallyClosed) | Err(ConnectionError::ApplicationClosed(_)) => return Ok(()),
-                Err(source) => return Err(AcceptError::from_err(source)),
-            };
-            let request = recv
-                .read_to_end(MAX_OPERATION_BYTES)
-                .await
-                .map_err(AcceptError::from_err)?;
-            let response = (self.request_handler)(remote_node_id, request)
-                .await
-                .map_err(AcceptError::from_boxed)?;
-            if response.len() > MAX_OPERATION_BYTES {
-                return Err(AcceptError::from_err(IoError::new(
-                    ErrorKind::InvalidData,
-                    "iroh Bus response exceeds the configured limit",
-                )));
+            tokio::select! {
+                accepted = connection.accept_bi() => match accepted {
+                    Ok((send, recv)) => {
+                        operations.spawn(self.clone().serve(remote_node_id, send, recv));
+                    }
+                    Err(ConnectionError::LocallyClosed) | Err(ConnectionError::ApplicationClosed(_)) => return Ok(()),
+                    Err(source) => return Err(AcceptError::from_err(source)),
+                },
+                Some(result) = operations.join_next() => result.map_err(AcceptError::from_err)??,
             }
-            send.write_all(&response)
-                .await
-                .map_err(AcceptError::from_err)?;
-            send.finish().map_err(AcceptError::from_err)?;
         }
     }
+}
+
+/// Returns the shared Bus connection to `target`, dialing when none is usable.
+/// `stale` names a connection that just failed and must not be handed out again.
+async fn connection(
+    endpoint: &Endpoint,
+    target: EndpointAddr,
+    stale: Option<usize>,
+) -> Result<Connection, RemoteOperationError> {
+    let expected = target.id;
+    let slot = CONNECTIONS
+        .lock()
+        .expect("Bus connection lock poisoned")
+        .entry((endpoint.id(), expected))
+        .or_default()
+        .clone();
+    let mut cached = slot.lock().await;
+    if let Some(connection) = cached
+        .as_ref()
+        .filter(|connection| connection.close_reason().is_none() && Some(connection.stable_id()) != stale)
+    {
+        return Ok(connection.clone());
+    }
+    let connection = connect_known(endpoint, target, BUS_ALPN)
+        .await
+        .map_err(|error| RemoteOperationError::Connect(Box::new(error)))?;
+    let actual = connection.remote_id();
+    if actual != expected {
+        return Err(RemoteOperationError::IdentityMismatch { expected, actual });
+    }
+    *cached = Some(connection.clone());
+    Ok(connection)
 }
 
 /// The minimal wire request for one generated public Bus operation.
@@ -197,8 +252,10 @@ where
     Ok(bytes)
 }
 
-/// Sends one generated operation directly on a native Iroh bidirectional
-/// stream. The generated request and response types are the wire payloads.
+/// Sends one generated operation on its own stream of the peer's shared Bus
+/// connection. The generated request and response types are the wire payloads.
+/// Only a stream that failed to open is retried: once request bytes are written the
+/// outcome is unknown and the operation is never sent again.
 pub(crate) async fn call<Request, Response>(
     endpoint: &Endpoint,
     target: EndpointAddr,
@@ -215,19 +272,15 @@ where
             actual: bytes.len(),
         });
     }
-    let expected = target.id;
-    let connection = endpoint
-        .connect(target, BUS_ALPN)
-        .await
-        .map_err(|error| RemoteOperationError::Connect(Box::new(error)))?;
-    let actual = connection.remote_id();
-    if actual != expected {
-        return Err(RemoteOperationError::IdentityMismatch { expected, actual });
-    }
-    let (mut send, mut receive) = connection
-        .open_bi()
-        .await
-        .map_err(|error| RemoteOperationError::OpenBi(Box::new(error)))?;
+    let shared = connection(endpoint, target.clone(), None).await?;
+    let (mut send, mut receive) = match shared.open_bi().await {
+        Ok(streams) => streams,
+        Err(_) => connection(endpoint, target, Some(shared.stable_id()))
+            .await?
+            .open_bi()
+            .await
+            .map_err(|error| RemoteOperationError::OpenBi(Box::new(error)))?,
+    };
     send.write_all(&bytes)
         .await
         .map_err(|error| RemoteOperationError::Write(Box::new(error)))?;

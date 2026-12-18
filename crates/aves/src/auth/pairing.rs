@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -5,10 +6,14 @@ use std::sync::{Arc, Mutex};
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
 use iroh::protocol::{AcceptError, ProtocolHandler};
-use iroh::{Endpoint, EndpointAddr, PublicKey, endpoint::Connection};
+use iroh::{
+    Endpoint, EndpointAddr, PublicKey,
+    endpoint::{ConnectError, Connection, RecvStream, SendStream},
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use specta::{Type, Types, datatype::DataType};
+use tokio::task::JoinSet;
 use zeroize::Zeroize;
 
 use super::peer::{PeerConfig, PeerEndpoint, PeerRecord, PeerTrustState};
@@ -20,6 +25,35 @@ pub(crate) const AUTH_ALPN: &[u8] = b"aves_app/auth";
 
 const FIRST_CONTACT_PAYLOAD_LIMIT: usize = 4096;
 const INVITATION_SECRET_BYTES: usize = 32;
+
+/// One reusable connection to a peer; the lock makes concurrent callers share one dial.
+pub(crate) type ConnectionSlot = Arc<tokio::sync::Mutex<Option<Connection>>>;
+
+fn has_hints(endpoint: &EndpointAddr) -> bool {
+    endpoint.relay_urls().next().is_some() || endpoint.ip_addrs().next().is_some()
+}
+
+fn rejected(cause: String) -> AvesAuthError {
+    AvesAuthError::PairingRejected { cause }
+}
+
+/// Dials a known peer with its remembered addresses. Stale addresses fall back to
+/// the endpoint's address lookup, so a remembered address can never make a peer unreachable.
+pub(crate) async fn connect_known(
+    endpoint: &Endpoint,
+    target: EndpointAddr,
+    alpn: &[u8],
+) -> Result<Connection, ConnectError> {
+    let peer = target.id;
+    let hinted = has_hints(&target);
+    match endpoint.connect(target, alpn).await {
+        Err(error) if hinted => {
+            tracing::debug!(%error, "Remembered peer addresses failed; dialing by key");
+            endpoint.connect(peer, alpn).await
+        }
+        result => result,
+    }
+}
 
 /// A short-lived invitation used by the local pairing UI.
 #[derive(Clone, Eq, PartialEq)]
@@ -161,6 +195,7 @@ pub struct PairingCoordinator {
     audience: uuid::Uuid,
     endpoint: Option<Endpoint>,
     endpoint_addr: Option<EndpointAddr>,
+    refresh_connections: HashMap<PublicKey, ConnectionSlot>,
     invitations: Vec<InvitationRecord>,
     confirmation_grants: PeerGrants,
 }
@@ -233,6 +268,7 @@ impl PairingCoordinator {
             audience,
             endpoint: None,
             endpoint_addr: None,
+            refresh_connections: HashMap::new(),
             invitations: Vec::new(),
             confirmation_grants,
         })
@@ -323,6 +359,7 @@ impl PairingCoordinator {
             {
                 return Err(AvesAuthError::PeerNotTrusted);
             }
+            self.remember_endpoint(remote_id, metadata.endpoint);
         } else {
             let secret = metadata
                 .secret
@@ -394,11 +431,46 @@ impl PairingCoordinator {
     pub fn attach_endpoint(&mut self, endpoint: Endpoint, endpoint_addr: EndpointAddr) {
         self.endpoint = Some(endpoint);
         self.endpoint_addr = Some(endpoint_addr);
+        self.refresh_connections.clear();
     }
 
     pub fn detach_endpoint(&mut self) {
         self.endpoint = None;
         self.endpoint_addr = None;
+        self.refresh_connections.clear();
+    }
+
+    /// The latest address a confirmed peer reported for itself.
+    pub fn confirmed_endpoint(&self, peer: &MachineIssuerId) -> Option<EndpointAddr> {
+        self.peers
+            .iter()
+            .find(|record| record.peer == peer.public_key() && record.state == PeerTrustState::Confirmed)
+            .map(|record| record.endpoint.endpoint().clone())
+    }
+
+    /// Keeps a confirmed peer's address current from an authenticated exchange.
+    /// An address without hints never replaces a usable one.
+    fn remember_endpoint(&mut self, peer: PublicKey, endpoint: EndpointAddr) {
+        if endpoint.id != peer || !has_hints(&endpoint) {
+            return;
+        }
+        let mut peers = self.peers.clone();
+        let Some(record) = peers
+            .iter_mut()
+            .find(|record| record.peer == peer && record.state == PeerTrustState::Confirmed)
+        else {
+            return;
+        };
+        if *record.endpoint.endpoint() == endpoint {
+            return;
+        }
+        record.endpoint = PeerEndpoint::new(endpoint);
+        if self.config_path.is_some()
+            && let Err(error) = self.persist(&peers)
+        {
+            tracing::warn!(%error, "Failed to persist a peer's refreshed address");
+        }
+        self.peers = peers;
     }
 
     pub(super) fn is_confirmed(&self, peer: &MachineIssuerId) -> bool {
@@ -575,27 +647,51 @@ impl PairingCoordinator {
         candidates
     }
 
+    /// Returns the peer's shared refresh connection, dialing when none is usable.
+    /// `stale` names a connection that just failed and must not be handed out again.
+    async fn refresh_connection(
+        slot: &ConnectionSlot,
+        endpoint: &Endpoint,
+        peer_endpoint: &EndpointAddr,
+        stale: Option<usize>,
+    ) -> Result<(Connection, bool), AvesAuthError> {
+        let mut cached = slot.lock().await;
+        if let Some(connection) = cached
+            .as_ref()
+            .filter(|connection| connection.close_reason().is_none() && Some(connection.stable_id()) != stale)
+        {
+            return Ok((connection.clone(), true));
+        }
+        let connection = connect_known(endpoint, peer_endpoint.clone(), AUTH_ALPN)
+            .await
+            .map_err(|error| rejected(format!("{error}")))?;
+        if connection.remote_id() != peer_endpoint.id {
+            return Err(rejected("confirmed peer identity changed".to_owned()));
+        }
+        *cached = Some(connection.clone());
+        Ok((connection, false))
+    }
+
+    /// Refreshes the audience on the peer's reused Auth connection and records the
+    /// address the peer reports for itself. The exchange changes nothing on the peer,
+    /// so a failure on a reused connection is retried once on a fresh one.
     pub async fn refresh_audience(
         owner: &PairingOwner,
         target: &MachineIssuerId,
     ) -> Result<(EndpointAddr, uuid::Uuid), AvesAuthError> {
-        let (endpoint, peer_endpoint, local) = {
-            let coordinator = owner
+        let (endpoint, peer_endpoint, local, slot) = {
+            let mut coordinator = owner
                 .lock()
                 .expect("Auth pairing coordinator lock poisoned");
-            let record = coordinator
-                .peers
-                .iter()
-                .find(|record| record.peer == target.public_key() && record.state == PeerTrustState::Confirmed)
+            let peer_endpoint = coordinator
+                .confirmed_endpoint(target)
                 .ok_or(AvesAuthError::PeerNotTrusted)?;
             (
                 coordinator
                     .endpoint
                     .clone()
-                    .ok_or_else(|| AvesAuthError::PairingRejected {
-                        cause: "Auth Iroh endpoint is not attached".to_owned(),
-                    })?,
-                record.endpoint.endpoint().clone(),
+                    .ok_or_else(|| rejected("Auth Iroh endpoint is not attached".to_owned()))?,
+                peer_endpoint,
                 FirstContactMetadata {
                     machine_id: coordinator.local_issuer.clone(),
                     secret: None,
@@ -604,25 +700,34 @@ impl PairingCoordinator {
                     refresh: true,
                     wait_for_confirmation: false,
                 },
+                coordinator
+                    .refresh_connections
+                    .entry(target.public_key())
+                    .or_default()
+                    .clone(),
             )
         };
-        let connection = endpoint
-            .connect(peer_endpoint.clone(), AUTH_ALPN)
-            .await
-            .map_err(|error| AvesAuthError::PairingRejected {
-                cause: format!("{error}"),
-            })?;
-        let remote_id = connection.remote_id();
-        if remote_id != target.public_key() {
-            return Err(AvesAuthError::PairingRejected {
-                cause: "confirmed peer identity changed".to_owned(),
-            });
+        let (connection, reused) = Self::refresh_connection(&slot, &endpoint, &peer_endpoint, None).await?;
+        let stale = connection.stable_id();
+        let response = match Self::outbound_exchange(connection, &local, rejected).await {
+            Err(_) if reused => {
+                let (connection, _) = Self::refresh_connection(&slot, &endpoint, &peer_endpoint, Some(stale)).await?;
+                Self::outbound_exchange(connection, &local, rejected).await?
+            }
+            result => result?,
+        };
+        let mut coordinator = owner
+            .lock()
+            .expect("Auth pairing coordinator lock poisoned");
+        if response.machine_id == *target {
+            coordinator.remember_endpoint(target.public_key(), response.endpoint);
         }
-        let response = Self::outbound_exchange(connection, &local, |error| AvesAuthError::PairingRejected {
-            cause: error,
-        })
-        .await?;
-        Ok((peer_endpoint, response.audience))
+        Ok((
+            coordinator
+                .confirmed_endpoint(target)
+                .unwrap_or(peer_endpoint),
+            response.audience,
+        ))
     }
 
     fn persist(&self, peers: &[PeerRecord]) -> Result<(), AvesAuthError> {
@@ -652,15 +757,18 @@ impl PairingCoordinator {
         self.persist(&peers)?;
         self.admission_registry.remove_remote(&peer)?;
         self.peers = peers;
+        self.refresh_connections.remove(&peer.public_key());
         Ok(())
     }
 
+    /// The endpoint's address as it is now, so peers always receive current hints;
+    /// the address captured at attach time predates relay and address discovery.
     fn local_endpoint(&self) -> Result<EndpointAddr, AvesAuthError> {
-        self.endpoint_addr
-            .clone()
-            .ok_or_else(|| AvesAuthError::PairingRejected {
-                cause: "Auth Iroh endpoint is not attached".to_owned(),
-            })
+        self.endpoint
+            .as_ref()
+            .map(Endpoint::addr)
+            .or_else(|| self.endpoint_addr.clone())
+            .ok_or_else(|| rejected("Auth Iroh endpoint is not attached".to_owned()))
     }
 
     fn local_audience(&self) -> uuid::Uuid {
@@ -682,6 +790,7 @@ impl PairingCoordinator {
             audience,
             endpoint: None,
             endpoint_addr: None,
+            refresh_connections: HashMap::new(),
             invitations: Vec::new(),
             confirmation_grants: PeerGrants::default(),
         }
@@ -734,9 +843,41 @@ impl fmt::Debug for AuthFirstContactHandler {
 }
 
 impl ProtocolHandler for AuthFirstContactHandler {
+    /// Serves every exchange a peer opens on one connection, so a confirmed peer
+    /// refreshes its audience without dialing again. A failed exchange closes the connection.
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let mut exchanges = JoinSet::new();
+        let mut served = false;
+        loop {
+            tokio::select! {
+                accepted = connection.accept_bi() => match accepted {
+                    Ok((send, receive)) => {
+                        served = true;
+                        let handler = self.clone();
+                        let connection = connection.clone();
+                        exchanges.spawn(async move { handler.exchange(&connection, send, receive).await });
+                    }
+                    Err(error) if !served => return Err(error.into()),
+                    Err(_) => break,
+                },
+                Some(result) = exchanges.join_next() => result.map_err(AcceptError::from_err)??,
+            }
+        }
+        while let Some(result) = exchanges.join_next().await {
+            result.map_err(AcceptError::from_err)??;
+        }
+        Ok(())
+    }
+}
+
+impl AuthFirstContactHandler {
+    async fn exchange(
+        &self,
+        connection: &Connection,
+        mut send: SendStream,
+        mut receive: RecvStream,
+    ) -> Result<(), AcceptError> {
         let remote_id = connection.remote_id();
-        let (mut send, mut receive) = connection.accept_bi().await?;
         let payload = receive
             .read_to_end(FIRST_CONTACT_PAYLOAD_LIMIT)
             .await

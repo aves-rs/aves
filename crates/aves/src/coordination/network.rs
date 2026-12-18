@@ -26,20 +26,20 @@ use super::serialization::{
     ChainPayloadError, ChainWireMessage, DirectedMessage, NodeKey, decode_network_event, encode_network_message,
     malachite_peer_id,
 };
-use super::transaction::PendingTransaction;
 use super::types::{ConsensusProposalPart, CoordinationContext as ConsensusContext, DomainId, PublicKey};
 
 pub(super) enum ApplicationEvent {
     NeighborUp(iroh::EndpointId),
-    Transaction(iroh::EndpointId, Box<PendingTransaction>),
+    Transaction(iroh::EndpointId, Box<serde_json::value::RawValue>),
 }
 
 /// Encodes the application envelope and checks the iroh 0.101 neighbor frame size.
 pub(super) fn encode_transaction(
-    transaction: &PendingTransaction,
+    transaction: &str,
     max_message_size: usize,
 ) -> Result<Vec<u8>, ChainNetworkError> {
-    let payload = serde_json::to_vec(&ChainWireMessage::Transaction(Box::new(transaction.clone())))
+    let transaction = serde_json::value::RawValue::from_string(transaction.to_owned()).map_err(ChainPayloadError::from)?;
+    let payload = serde_json::to_vec(&ChainWireMessage::Transaction(transaction))
         .map_err(ChainPayloadError::from)?;
     // The 0.101 stream header carries the topic; the frame holds tags, hash, length and scope.
     let mut length = payload.len();

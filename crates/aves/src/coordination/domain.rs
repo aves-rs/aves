@@ -9,9 +9,13 @@ use crate::utils::errors::SharedInfraError;
 use super::application::CoordinationAppFactory;
 use super::handle::Handle;
 
-/// Optional application factory supplied when constructing the coordination domain.
+/// Required application factory supplied when constructing the coordination domain.
 #[derive(Clone)]
 pub struct CoordinationAppInput(pub CoordinationAppFactory);
+impl CoordinationAppInput {
+    /// Supplies the factory for hosted coordination applications.
+    pub fn new(factory: CoordinationAppFactory) -> Self { Self(factory) }
+}
 use super::messages::{
     CoordinationBroadcast, CoordinationPrivilegedSignMachineRecord, CoordinationPrivilegedStartAllServers,
     CoordinationPrivilegedStopAllServers, CoordinationRequest, CoordinationRequestPayload, CoordinationResponse,
@@ -64,7 +68,9 @@ where
             let app_service = facade.publisher::<super::handle::CoordinationAppService>();
             let app_factory = facade
                 .input::<CoordinationAppInput>()
-                .map(|input| input.0.clone());
+                .cloned()
+                .expect("Coordination application must be supplied explicitly")
+                .0;
             let bus = facade.bus_mut();
             Box::pin(async move {
                 let data_dir = directories

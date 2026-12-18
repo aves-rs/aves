@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use num_integer::Integer;
 
 use super::abci::CommittedState;
-use super::authority::current_member_authority;
+use super::application::ValidatorInputs;
 use super::types::{ChainHalted, CoordinationError, EffectiveValidator, PublicKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,159 +20,45 @@ pub(super) enum RosterError {
     Overflow,
 }
 
-/// Derives the next roster without rounding or retaining revoked machine keys.
-pub(super) fn derive_roster(state: &CommittedState) -> Result<RosterOutcome, RosterError> {
-    let mut fractions = Vec::new();
-    let mut initial_roster = Vec::new();
-    let owner_has_power = state.owner.as_ref().is_some_and(|owner| {
-        state
-            .member_power
-            .get(&owner.user)
-            .is_some_and(|power| power.revision > 0)
-    });
-    if !owner_has_power {
-        let mut initial = state.initial_roster.clone();
-        initial.sort_by_key(|(key, _)| *key);
-        for (key, weight) in initial {
-            let revoked = state.owner.as_ref().is_some_and(|owner| {
-                state
-                    .users
-                    .get(&owner.user)
-                    .is_some_and(|user| user.revoked.is_some())
-                    || state.machines.values().any(|machine| {
-                        machine
-                            .bindings
-                            .iter()
-                            .any(|binding| binding.user == owner.user && binding.machine_key == key)
-                            && machine
-                                .unbindings
-                                .iter()
-                                .any(|unbinding| unbinding.user == owner.user)
-                    })
-                    || state
-                        .member_authorities
-                        .get(&owner.user)
-                        .is_some_and(|authority| {
-                            !authority
-                                .certified_machines
-                                .iter()
-                                .any(|machine| machine.machine_key == key)
-                        })
-            });
-            if revoked {
-                continue;
-            }
-            initial_roster.push((key, weight));
-        }
-    }
-    for (member, power) in &state.member_power {
-        if power.total == 0 {
-            continue;
-        }
-        let Some(authority) = current_member_authority(state, *member) else {
-            continue;
-        };
-        let Some(split) = state.member_splits.get(member) else {
-            continue;
-        };
-        let mut parts = split.splits.clone();
-        parts.sort_by_key(|part| part.machine);
-        let mut seen = BTreeSet::new();
-        let mut eligible = Vec::new();
-        for part in parts {
-            if part.parts == 0 || !seen.insert(part.machine) {
-                return Err(RosterError::InvalidAllocation);
-            }
-            if let Some(machine) = authority
-                .certified_machines
-                .iter()
-                .find(|machine| machine.machine == part.machine)
-            {
-                eligible.push((machine.machine_key, part.parts));
-            }
-        }
-        let denominator = eligible.iter().try_fold(0_u128, |sum, (_, part)| {
-            sum.checked_add(u128::from(*part))
-                .ok_or(RosterError::Overflow)
-        })?;
-        for (key, part) in eligible {
-            let numerator = u128::from(power.total)
-                .checked_mul(u128::from(part))
-                .ok_or(RosterError::Overflow)?;
-            fractions.push((key, numerator, denominator));
-        }
-    }
-    if fractions.is_empty() {
-        if initial_roster.is_empty() {
-            return Ok(RosterOutcome::NoEligibleValidators);
+/// Computes a canonical roster from application-provided eligible allocations.
+pub fn roster_from_inputs(inputs: &ValidatorInputs) -> Result<Option<Vec<(PublicKey, u64)>>, CoordinationError> {
+    let mut initial = inputs.initial_roster.clone();
+    initial.sort_by_key(|(key, _)| *key);
+    if inputs.fractions.is_empty() {
+        if initial.is_empty() {
+            return Ok(None);
         }
         let mut keys = BTreeSet::new();
         let mut total = 0_u64;
-        for (key, weight) in &initial_roster {
+        for (key, weight) in &initial {
             if *weight == 0 || !keys.insert(*key) {
-                return Err(RosterError::InvalidAllocation);
+                return Err(CoordinationError::InvalidValidatorSet);
             }
-            total = total.checked_add(*weight).ok_or(RosterError::Overflow)?;
+            total = total.checked_add(*weight).ok_or(CoordinationError::InvalidValidatorSet)?;
         }
         if total > u64::MAX / 3 {
-            return Err(RosterError::Overflow);
+            return Err(CoordinationError::InvalidValidatorSet);
         }
-        return Ok(RosterOutcome::Validators(initial_roster));
+        return Ok(Some(initial));
     }
-    fractions.extend(
-        initial_roster
-            .iter()
-            .map(|(key, weight)| (*key, u128::from(*weight), 1_u128)),
-    );
+    let mut fractions = inputs.fractions.clone();
+    fractions.extend(initial.iter().map(|(key, weight)| (*key, u128::from(*weight), 1)));
     fractions.sort_by_key(|(key, _, _)| *key);
-    normalize(fractions)
+    match normalize(fractions).map_err(|_| CoordinationError::InvalidValidatorSet)? {
+        RosterOutcome::Validators(roster) => Ok(Some(roster)),
+        RosterOutcome::NoEligibleValidators => Ok(None),
+    }
 }
 
 /// Records the roster effective after a committed height, preserving older heights.
-pub(super) fn record_next_roster(state: &mut CommittedState, height: u64) -> Result<(), RosterError> {
+pub(super) fn record_next_roster(state: &mut CommittedState, height: u64, inputs: &ValidatorInputs) -> Result<(), RosterError> {
     let next = height.checked_add(1).ok_or(RosterError::Overflow)?;
-    let roster = match derive_roster(state) {
-        Ok(RosterOutcome::Validators(roster)) => roster,
-        Ok(RosterOutcome::NoEligibleValidators) | Err(_) => Vec::new(),
-    };
+    let roster = roster_from_inputs(inputs).ok().flatten().unwrap_or_default();
     let mut owners = Vec::with_capacity(roster.len());
     for (key, _) in &roster {
-        let owner = state
-            .owner
-            .as_ref()
-            .filter(|owner| {
-                !state
-                    .member_power
-                    .get(&owner.user)
-                    .is_some_and(|power| power.revision > 0)
-                    && state
-                        .initial_roster
-                        .iter()
-                        .any(|(initial, _)| initial == key)
-            })
-            .map(|owner| owner.user)
-            .or_else(|| {
-                state
-                    .member_power
-                    .iter()
-                    .filter(|(_, power)| power.total > 0)
-                    .find_map(|(member, _)| {
-                        current_member_authority(state, *member)
-                            .filter(|authority| {
-                                authority.certified_machines.iter().any(|machine| {
-                                    machine.machine_key == *key
-                                        && state.member_splits.get(member).is_some_and(|split| {
-                                            split
-                                                .splits
-                                                .iter()
-                                                .any(|part| part.machine == machine.machine)
-                                        })
-                                })
-                            })
-                            .map(|_| *member)
-                    })
-            })
-            .ok_or(RosterError::InvalidAllocation)?;
+        let mut matching = inputs.owners.iter().filter(|(owner_key, _)| owner_key == key);
+        let owner = matching.next().ok_or(RosterError::InvalidAllocation)?.1;
+        if matching.next().is_some() { return Err(RosterError::InvalidAllocation); }
         owners.push((*key, owner));
     }
     state.roster_owners.insert(next, owners);
@@ -269,203 +155,40 @@ fn normalize(fractions: Vec<(PublicKey, u128, u128)>) -> Result<RosterOutcome, R
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::coordination::transaction::{ApplyOutcome, PendingTransaction, RejectionReason};
-    use crate::coordination::types::{
-        DomainId, EncKey, Height, MachineBound, MachineId, MachineRecord, MachineUnbound, MemberAuthority,
-        MemberIdentityProof, MemberPowerRecord, MemberRecord, MemberStatus, MemberValidatorSplitChanged,
-        MemberValidatorSplitRecord, SignedBody, UserId, ValidatorSplitPart,
-    };
-
-    fn member(state: &mut CommittedState, id: u8, total: u64) {
-        let user = UserId([id; 32]);
-        let machine = MachineId([id; 32]);
-        let key = PublicKey([id; 32]);
-        state.members.insert(
-            user,
-            MemberRecord {
-                member: user,
-                status: MemberStatus::Active,
-                revision: 0,
-                root: key,
-                proof: MemberIdentityProof {
-                    source_domain: DomainId([9; 32]),
-                    certificate: SignedBody {
-                        signer: key,
-                        sig: [0; 64],
-                        body: MachineBound {
-                            user,
-                            machine,
-                            machine_key: key,
-                            sonya_key: key,
-                            enc_key: EncKey([id; 32]),
-                            enc_epoch: 1,
-                        },
-                    },
-                },
-            },
-        );
-        state.member_power.insert(
-            user,
-            MemberPowerRecord {
-                member: user,
-                revision: 1,
-                total,
-            },
-        );
-        state.member_splits.insert(
-            user,
-            MemberValidatorSplitRecord {
-                member: user,
-                revision: 1,
-                splits: vec![ValidatorSplitPart { machine, parts: 1 }],
-            },
-        );
-    }
-
-    #[test]
-    fn removed_member_cannot_remain_a_validator() {
-        let mut state = CommittedState::default();
-        member(&mut state, 1, 3);
-        assert_eq!(
-            derive_roster(&state),
-            Ok(RosterOutcome::Validators(vec![(PublicKey([1; 32]), 1)]))
-        );
-        state.members.get_mut(&UserId([1; 32])).unwrap().status = MemberStatus::Removed;
-        assert_eq!(derive_roster(&state), Ok(RosterOutcome::NoEligibleValidators));
-        record_next_roster(&mut state, 1).unwrap();
-        assert!(state.roster_history[&2].is_empty());
-    }
-
-    #[test]
-    fn rejected_revoked_split_does_not_change_the_roster() {
-        let mut state = CommittedState::default();
-        member(&mut state, 1, 3);
-        let user = UserId([1; 32]);
-        let revoked = MachineId([2; 32]);
-        let mut binding = state.members[&user].proof.certificate.body.clone();
-        binding.machine = revoked;
-        binding.machine_key = PublicKey([2; 32]);
-        state.machines.insert(
-            revoked,
-            MachineRecord {
-                machine: revoked,
-                registrations: Vec::new(),
-                bindings: vec![binding],
-                unbindings: vec![MachineUnbound {
-                    user,
-                    machine: revoked,
-                    effective_at: 1,
-                    compromised_from: None,
-                }],
-            },
-        );
-        let before = derive_roster(&state).unwrap();
-        let split = MemberValidatorSplitChanged {
-            domain: DomainId([9; 32]),
-            member: user,
-            previous_revision: 1,
-            revision: 2,
-            splits: vec![ValidatorSplitPart {
-                machine: revoked,
-                parts: 1,
-            }],
-        };
-        let tx = PendingTransaction::MemberValidatorSplitChanged(SignedBody {
-            body: split,
-            signer: PublicKey([1; 32]),
-            sig: [0; 64],
-        });
-        assert_eq!(
-            tx.apply_with_app(&mut state, Height(1), None).unwrap(),
-            ApplyOutcome::Rejected(RejectionReason::InvalidPayload)
-        );
-        assert_eq!(derive_roster(&state).unwrap(), before);
-    }
+    use super::{record_next_roster, roster_from_inputs, CommittedState, CoordinationError, PublicKey, ValidatorInputs};
+    use crate::coordination::types::UserId;
 
     #[test]
     fn changes_take_effect_next_height_and_history_is_retained() {
         let mut state = CommittedState::default();
-        member(&mut state, 1, 3);
-        member(&mut state, 2, 5);
-        record_next_roster(&mut state, 0).unwrap();
+        let mut inputs = ValidatorInputs {
+            fractions: vec![(PublicKey([1; 32]), 3, 1), (PublicKey([2; 32]), 5, 1)],
+            owners: vec![(PublicKey([1; 32]), UserId([1; 32])), (PublicKey([2; 32]), UserId([2; 32]))],
+            ..ValidatorInputs::default()
+        };
+        record_next_roster(&mut state, 0, &inputs).unwrap();
         let old = state.roster_history[&1].clone();
-        state.member_power.get_mut(&UserId([2; 32])).unwrap().total = 7;
-        record_next_roster(&mut state, 1).unwrap();
+        inputs.fractions[1].1 = 7;
+        record_next_roster(&mut state, 1, &inputs).unwrap();
         assert_eq!(state.roster_history[&1], old);
-        assert_eq!(
-            state.roster_history[&2],
-            vec![(PublicKey([1; 32]), 3), (PublicKey([2; 32]), 7)]
-        );
+        assert_eq!(state.roster_history[&2], vec![(PublicKey([1; 32]), 3), (PublicKey([2; 32]), 7)]);
     }
 
     #[test]
     fn exact_common_denominator_and_reduction() {
-        let result = normalize(vec![
-            (PublicKey([1; 32]), 3, 3),
-            (PublicKey([2; 32]), 6, 3),
-            (PublicKey([3; 32]), 5, 3),
-            (PublicKey([4; 32]), 10, 3),
-        ])
-        .unwrap();
-        assert_eq!(
-            result,
-            RosterOutcome::Validators(vec![
-                (PublicKey([1; 32]), 3),
-                (PublicKey([2; 32]), 6),
-                (PublicKey([3; 32]), 5),
-                (PublicKey([4; 32]), 10),
-            ])
-        );
-    }
-
-    #[test]
-    fn derives_two_member_splits_in_canonical_order() {
-        let mut state = CommittedState::default();
-        for (id, total) in [(1, 3), (3, 5)] {
-            member(&mut state, id, total);
-            let user = UserId([id; 32]);
-            let first = state.members[&user].proof.certificate.body.clone();
-            let mut second = first.clone();
-            second.machine = MachineId([id + 1; 32]);
-            second.machine_key = PublicKey([id + 1; 32]);
-            state.member_authorities.insert(
-                user,
-                MemberAuthority {
-                    root: first.machine_key,
-                    certified_machines: vec![second.clone(), first],
-                    proof_revision: 1,
-                    history: Vec::new(),
-                },
-            );
-            state
-                .member_splits
-                .get_mut(&user)
-                .unwrap()
-                .splits
-                .push(ValidatorSplitPart {
-                    machine: second.machine,
-                    parts: 2,
-                });
-        }
-        assert_eq!(
-            derive_roster(&state),
-            Ok(RosterOutcome::Validators(vec![
-                (PublicKey([1; 32]), 3),
-                (PublicKey([2; 32]), 6),
-                (PublicKey([3; 32]), 5),
-                (PublicKey([4; 32]), 10),
-            ]))
-        );
+        let inputs = ValidatorInputs {
+            fractions: vec![(PublicKey([1; 32]), 3, 3), (PublicKey([2; 32]), 6, 3), (PublicKey([3; 32]), 5, 3), (PublicKey([4; 32]), 10, 3)],
+            ..ValidatorInputs::default()
+        };
+        assert_eq!(roster_from_inputs(&inputs).unwrap(), Some(vec![(PublicKey([1; 32]), 3), (PublicKey([2; 32]), 6), (PublicKey([3; 32]), 5), (PublicKey([4; 32]), 10)]));
     }
 
     #[test]
     fn rejects_duplicates_and_overflow() {
         let key = PublicKey([1; 32]);
-        assert_eq!(
-            normalize(vec![(key, 1, 1), (key, 1, 1)]),
-            Err(RosterError::InvalidAllocation)
-        );
-        assert_eq!(normalize(vec![(key, u128::MAX, 1)]), Err(RosterError::Overflow));
+        let mut inputs = ValidatorInputs { fractions: vec![(key, 1, 1), (key, 1, 1)], ..ValidatorInputs::default() };
+        assert!(matches!(roster_from_inputs(&inputs), Err(CoordinationError::InvalidValidatorSet)));
+        inputs.fractions = vec![(key, u128::MAX, 1)];
+        assert!(matches!(roster_from_inputs(&inputs), Err(CoordinationError::InvalidValidatorSet)));
     }
 }

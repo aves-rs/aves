@@ -22,7 +22,6 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::signing::ChainSignature;
-use super::transaction::PendingTransaction;
 use super::types::{
     ConsensusProposal, ConsensusProposalPart, ConsensusValueId, ConsensusVote, CoordinationContext as ConsensusContext,
 };
@@ -748,7 +747,7 @@ mod optional_responses {
 #[derive(Serialize)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 pub(super) enum ChainWireMessage {
-    Transaction(Box<PendingTransaction>),
+    Transaction(Box<serde_json::value::RawValue>),
     Consensus(#[serde(with = "boxed_signed_consensus_msg")] Box<SignedConsensusMsg<ConsensusContext>>),
     Liveness(#[serde(with = "LivenessMsgDef")] LivenessMsg<ConsensusContext>),
     ProposalPart(#[serde(with = "StreamMessageDef")] StreamMessage<ConsensusProposalPart>),
@@ -785,7 +784,7 @@ struct NetworkStatusOwned(#[serde(with = "NetworkStatusDef")] NetworkStatus<Cons
 #[derive(Deserialize)]
 #[serde(tag = "kind", content = "message", rename_all = "snake_case")]
 enum ChainWireMessageOwned {
-    Transaction(Box<PendingTransaction>),
+    Transaction(Box<serde_json::value::RawValue>),
     Consensus(Box<ConsensusOwned>),
     Liveness(LivenessOwned),
     ProposalPart(ProposalPartOwned),

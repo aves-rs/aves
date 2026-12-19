@@ -24,18 +24,19 @@ use super::messages::{
     DiscussPrivilegedCancelTurn, DiscussPrivilegedChangeSessionWorkingDir, DiscussPrivilegedCreateCustomMcp,
     DiscussPrivilegedDeleteCustomMcp, DiscussPrivilegedDisposeInspector, DiscussPrivilegedEnsureAttachedSession,
     DiscussPrivilegedExportSessionHistory, DiscussPrivilegedGetSavedSessionWorkspace,
-    DiscussPrivilegedImportCustomAgentFromUrl, DiscussPrivilegedImportCustomSkillFromUrl,
-    DiscussPrivilegedInstallProviderConfig, DiscussPrivilegedRemoveProviderConfig, DiscussPrivilegedReserveInspector,
-    DiscussPrivilegedResolveSessionIdentity, DiscussPrivilegedSendUserTurn, DiscussPrivilegedSetProviderManagedConfig,
-    DiscussPrivilegedStartAgent, DiscussPrivilegedStartInspector, DiscussPrivilegedTickAgent,
-    DiscussPrivilegedUnassignMcp, DiscussPrivilegedUpdateCustomMcp, DiscussRequest, DiscussRequestPayload,
-    DiscussResponse, DiscussSudoServicePrivilegeMapping, DisposeInspectorInput, EnsureAttachedSessionInput,
-    ExportSessionHistoryInput, GetCustomAgentOutput, GetCustomSkillOutput, GetSavedSessionWorkspaceInput,
+    DiscussPrivilegedGetSessionConnection, DiscussPrivilegedImportCustomAgentFromUrl,
+    DiscussPrivilegedImportCustomSkillFromUrl, DiscussPrivilegedInstallProviderConfig,
+    DiscussPrivilegedRemoveProviderConfig, DiscussPrivilegedReserveInspector, DiscussPrivilegedResolveSessionIdentity,
+    DiscussPrivilegedSendUserTurn, DiscussPrivilegedSetProviderManagedConfig, DiscussPrivilegedStartAgent,
+    DiscussPrivilegedStartInspector, DiscussPrivilegedTickAgent, DiscussPrivilegedUnassignMcp,
+    DiscussPrivilegedUpdateCustomMcp, DiscussRequest, DiscussRequestPayload, DiscussResponse,
+    DiscussSudoServicePrivilegeMapping, DisposeInspectorInput, EnsureAttachedSessionInput, ExportSessionHistoryInput,
+    GetCustomAgentOutput, GetCustomSkillOutput, GetSavedSessionWorkspaceInput, GetSessionConnectionInput,
     ImportCustomAgentFromUrlInput, ImportCustomSkillFromUrlInput, InstallProviderConfigInput,
     RemoveProviderConfigInput, ReserveInspectorInput, ReserveInspectorOutput, ResolveSessionIdentityInput,
-    SavedSessionWorkspaceOutput, SendUserTurnInput, SessionHistoryOutput, SessionIdentityResolvedOutput,
-    SetProviderManagedConfigInput, StartAgentInput, StartInspectorInput, SuccessOutput, TickAgentInput,
-    UnassignMcpInput, UpdateCustomMcpInput,
+    SavedSessionWorkspaceOutput, SendUserTurnInput, SessionConnectionOutput, SessionHistoryOutput,
+    SessionIdentityResolvedOutput, SetProviderManagedConfigInput, StartAgentInput, StartInspectorInput, SuccessOutput,
+    TickAgentInput, UnassignMcpInput, UpdateCustomMcpInput,
 };
 use super::policy::PolicyResolutionPort;
 
@@ -78,6 +79,7 @@ aves::domain! {
         AssignMcp => Success,
         UnassignMcp => Success,
         SendUserTurn => Success,
+        GetSessionConnection => SessionConnection,
         AnswerPermission => Success,
         AnswerElicitation => Success,
         CancelElicitation => Success,
@@ -112,6 +114,9 @@ aves::domain! {
     }
 
     outbound DiscussResponse => DiscussBroadcast {
+        DiscussResponse::SessionConnectionChanged { discuss_session_id, revision, worker_ready, audio_input } => DiscussBroadcast::SessionConnection {
+            discuss_session_id, revision, worker_ready, audio_input,
+        },
         DiscussResponse::SessionActivity { discuss_session_id, active } => DiscussBroadcast::SessionActivity {
             discuss_session_id, active,
         },

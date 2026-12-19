@@ -43,7 +43,7 @@ use super::provider::effective_workspace_copy_sources;
 use super::report_types::DiscussAllowanceProjection;
 use super::session::{
     PendingElicitationCancel, PendingElicitationRegistration, PendingPermissionCancel, PendingPermissionRegistration,
-    SessionCapabilitiesCache, WorkerReady, revoke_worker_jti,
+    SessionCapabilitiesCache, WorkerLaunchId, WorkerReady, revoke_worker_jti,
 };
 use super::storage::{
     CustomInstallationKind, DiscussPersistence, load_discuss_agent_config, load_discuss_session,
@@ -96,6 +96,14 @@ pub(super) struct SharedConnectionReady {
     pub(super) callback_routes: Arc<Mutex<CallbackRouteRegistry>>,
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct ConnectionState {
+    pub(super) launch_id: Option<WorkerLaunchId>,
+    pub(super) worker_ready: bool,
+    pub(super) audio_input: bool,
+    pub(super) revision: u64,
+}
+
 /// Discuss actor that owns session state.
 pub(super) struct Actor {
     pub(super) library: AssetLibrary,
@@ -131,6 +139,7 @@ pub(super) struct Actor {
 
     /// Live worker entries keyed by `discuss_session_id`.
     pub(super) worker_registry: WorkerRegistry,
+    pub(super) session_connections: HashMap<DiscussSessionId, ConnectionState>,
 
     /// Actor-owned Provider supervisors keyed by the exact installed Provider ID.
     /// All lifecycle claims occur on this actor's serialized request loop.
@@ -496,6 +505,7 @@ impl Actor {
             database_path,
             agents_workspace,
             worker_registry: HashMap::new(),
+            session_connections: HashMap::new(),
             provider_supervisors,
             shared_provider_generations: HashMap::new(),
             shared_provider_event_rx,
@@ -1090,6 +1100,30 @@ impl Actor {
             DiscussRequestPayload::GetSessionModes { discuss_session_id } => {
                 self.handle_get_session_modes(discuss_session_id).await
             }
+            DiscussRequestPayload::GetSessionConnection { discuss_session_id } => {
+                if self
+                    .worker_registry
+                    .get(&discuss_session_id)
+                    .is_some_and(|entry| entry.command_tx.is_closed())
+                    && let Some(entry) = self.remove_worker(&discuss_session_id).await
+                {
+                    revoke_worker_jti(self.auth_service.as_ref(), entry.worker_jti, "transient").await;
+                    if let Some(supervisor) = self.provider_supervisors.get_mut(&entry.agent_name) {
+                        supervisor.disassociate_chat(&discuss_session_id);
+                    }
+                    self.worker_capabilities.remove(&discuss_session_id);
+                }
+                let state = self
+                    .session_connections
+                    .get(&discuss_session_id)
+                    .copied()
+                    .unwrap_or_default();
+                Ok(DiscussResponse::SessionConnection {
+                    revision: state.revision,
+                    worker_ready: state.worker_ready,
+                    audio_input: state.audio_input,
+                })
+            }
             DiscussRequestPayload::GetProviderAuthStatus { provider_name } => {
                 self.handle_get_provider_auth_status(&provider_name).await
             }
@@ -1142,9 +1176,10 @@ impl Actor {
                 discuss_session_id,
                 text,
                 images,
+                audio,
                 resource_links,
             } => {
-                self.handle_send_user_turn(discuss_session_id, text, images, resource_links)
+                self.handle_send_user_turn(discuss_session_id, text, images, audio, resource_links)
                     .await
             }
             DiscussRequestPayload::AnswerPermission {
@@ -1280,10 +1315,43 @@ impl Actor {
     /// are told the turn ended instead of waiting on a stop reason that will not arrive.
     pub(super) async fn remove_worker(&mut self, discuss_session_id: &DiscussSessionId) -> Option<WorkerEntry> {
         let entry = self.worker_registry.remove(discuss_session_id)?;
+        if self
+            .session_connections
+            .get(discuss_session_id)
+            .is_some_and(|state| state.launch_id.is_some() || state.worker_ready || state.audio_input)
+        {
+            self.update_session_connection(*discuss_session_id, None, false)
+                .await;
+        }
         if entry.active_turn {
             self.publish_turn_ended(*discuss_session_id).await;
         }
         Some(entry)
+    }
+
+    async fn update_session_connection(
+        &mut self,
+        discuss_session_id: DiscussSessionId,
+        launch_id: Option<WorkerLaunchId>,
+        audio_input: bool,
+    ) {
+        let state = self
+            .session_connections
+            .entry(discuss_session_id)
+            .or_default();
+        state.launch_id = launch_id;
+        state.worker_ready = launch_id.is_some();
+        state.audio_input = audio_input;
+        state.revision += 1;
+        let response = DiscussResponse::SessionConnectionChanged {
+            discuss_session_id,
+            revision: state.revision,
+            worker_ready: state.worker_ready,
+            audio_input: state.audio_input,
+        };
+        if let Err(error) = self.broadcast_tx.send(response).await {
+            tracing::warn!(%discuss_session_id, %error, "Failed to broadcast session connection");
+        }
     }
 
     /// Marks a session's turn as over and broadcasts it, whether or not a worker is live.
@@ -1527,10 +1595,12 @@ impl Actor {
 
         // (c) Abort every live worker immediately. Dropping each worker future
         // closes its ACP connection while leaving persisted sessions intact.
-        let entries: Vec<(DiscussSessionId, WorkerEntry)> = self.worker_registry.drain().collect();
-        for (_, entry) in entries {
-            entry.join_handle.abort();
-            revoke_worker_jti(self.auth_service.as_ref(), entry.worker_jti, "transient").await;
+        let sessions: Vec<_> = self.worker_registry.keys().copied().collect();
+        for session_id in sessions {
+            if let Some(entry) = self.remove_worker(&session_id).await {
+                entry.join_handle.abort();
+                revoke_worker_jti(self.auth_service.as_ref(), entry.worker_jti, "transient").await;
+            }
         }
         self.worker_capabilities.clear();
 
@@ -1643,8 +1713,11 @@ pub(super) async fn run_actor(mut actor: Actor) {
             Some(event) = actor.provider_restart_ready_rx.recv() => {
                 actor.handle_shared_provider_restart_ready(event).await;
             }
-            Some(WorkerReady { discuss_session_id, acp_session_id, announce_desktop_association, supports_config_updates }) = actor.worker_ready_rx.recv() => {
+            Some(WorkerReady { discuss_session_id, launch_id, audio_input, acp_session_id, announce_desktop_association, supports_config_updates }) = actor.worker_ready_rx.recv() => {
                 if !actor.server_running {
+                    continue;
+                }
+                if !actor.worker_registry.get(&discuss_session_id).is_some_and(|entry| entry.launch_id == launch_id && !entry.command_tx.is_closed()) {
                     continue;
                 }
                 // Update the worker entry with the provider ACP session id.
@@ -1659,6 +1732,12 @@ pub(super) async fn run_actor(mut actor: Actor) {
                     .entry(discuss_session_id)
                     .or_default()
                     .set_config_option |= supports_config_updates;
+                let changed = actor.session_connections.get(&discuss_session_id).is_none_or(|state| {
+                    state.launch_id != Some(launch_id) || !state.worker_ready || state.audio_input != audio_input
+                });
+                if changed {
+                    actor.update_session_connection(discuss_session_id, Some(launch_id), audio_input).await;
+                }
                 if should_announce_desktop_association
                     && let Err(error) = actor.announce_desktop_association(discuss_session_id).await
                 {

@@ -23,9 +23,9 @@ use super::storage::{
 };
 use super::supervisor::{ProviderSupervisor, ProviderSupervisorResources};
 use super::types::{
-    DiscussElicitationAnswer, DiscussImageAttachment, DiscussPermissionOption, DiscussResourceLink, DiscussSessionId,
-    DiscussSessionModes, DiscussStreamEvent, ElicitationRequestId, InspectorBinding, PendingElicitation,
-    PermissionRequestId, WorkerCommand,
+    DiscussAudioAttachment, DiscussElicitationAnswer, DiscussImageAttachment, DiscussPermissionOption,
+    DiscussResourceLink, DiscussSessionId, DiscussSessionModes, DiscussStreamEvent, ElicitationRequestId,
+    InspectorBinding, PendingElicitation, PermissionRequestId, WorkerCommand,
 };
 
 async fn forward_worker<T>(
@@ -259,12 +259,47 @@ impl Actor {
         discuss_session_id: DiscussSessionId,
         text: String,
         images: Vec<DiscussImageAttachment>,
+        audio: Vec<DiscussAudioAttachment>,
         resource_links: Vec<DiscussResourceLink>,
     ) -> Result<DiscussResponse, DiscussError> {
         if !self.server_running {
             return Err(DiscussError::ShuttingDown);
         }
         validate_user_turn(&text, &images)?;
+        for attachment in &audio {
+            let valid_mime = attachment
+                .mime_type
+                .split_once('/')
+                .is_some_and(|(kind, subtype)| {
+                    !kind.is_empty()
+                        && !subtype.is_empty()
+                        && !subtype.contains('/')
+                        && !kind.chars().any(char::is_whitespace)
+                        && !subtype.chars().any(char::is_whitespace)
+                });
+            if attachment.data.is_empty() || !valid_mime {
+                return Err(DiscussError::Validation {
+                    message: "audio must have non-empty data and a type/subtype MIME type".to_string(),
+                });
+            }
+        }
+        if !audio.is_empty()
+            && !self
+                .session_connections
+                .get(&discuss_session_id)
+                .is_some_and(|state| {
+                    state.worker_ready
+                        && state.audio_input
+                        && self
+                            .worker_registry
+                            .get(&discuss_session_id)
+                            .is_some_and(|entry| {
+                                state.launch_id == Some(entry.launch_id) && !entry.command_tx.is_closed()
+                            })
+                })
+        {
+            return Err(DiscussError::AudioUnavailable { discuss_session_id });
+        }
         self.revive_saved_session(discuss_session_id).await?;
         let entry = self
             .worker_registry
@@ -283,6 +318,7 @@ impl Actor {
             WorkerCommand::SendUserTurn {
                 text,
                 images,
+                audio,
                 resource_links,
                 reply,
             }

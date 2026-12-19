@@ -52,7 +52,7 @@ use super::session::{
     AgentNodeTerminalState, AttachedInspectorReaders, McpAcpCapabilityWarningState, McpTransportSelection,
     OpenConfiguredSessionOptions, PendingElicitationCancel, PendingElicitationRegistration, PendingPermissionCancel,
     PendingPermissionRegistration, SessionAttachment, SessionCallbackRouter, SessionCapabilitiesCache,
-    SessionWorkerFailure, WorkerReady, WorkerSession, WorkerSessionParams, channel_send_error,
+    SessionWorkerFailure, WorkerLaunchId, WorkerReady, WorkerSession, WorkerSessionParams, channel_send_error,
     ensure_agents_workspace_dir, flush_cancelled_assistant_turn, initialize_request, load_session_request,
     mcp_status_for_transport, open_configured_session, provider_sessions_from_schema, publish_mcp_status,
     reply_unless_closed, select_mcp_transport, spawn_inspector_reader_reap, terminal_auth_methods,
@@ -62,10 +62,10 @@ use super::supervisor::{
     McpRegistrationClaim,
 };
 use super::types::{
-    DiscussConfigOption, DiscussElicitationAnswer, DiscussElicitationClassification, DiscussElicitationRequestPayload,
-    DiscussImageAttachment, DiscussPermissionOption, DiscussResourceLink, DiscussSessionId, DiscussSessionModes,
-    DiscussStreamEvent, DiscussUtilityPayload, DiscussUtilityUpdate, PendingPermission, ProviderSessionInfo,
-    WorkerCommand,
+    DiscussAudioAttachment, DiscussConfigOption, DiscussElicitationAnswer, DiscussElicitationClassification,
+    DiscussElicitationRequestPayload, DiscussImageAttachment, DiscussPermissionOption, DiscussResourceLink,
+    DiscussSessionId, DiscussSessionModes, DiscussStreamEvent, DiscussUtilityPayload, DiscussUtilityUpdate,
+    PendingPermission, ProviderSessionInfo, WorkerCommand,
 };
 
 pub(super) async fn run_isolated(agent: AcpAgent, params: WorkerSessionParams) -> Result<(), SessionWorkerFailure> {
@@ -151,6 +151,7 @@ pub(super) async fn run_connected_session(
         restored_persisted_transcript,
         worker_command_rx,
         worker_ready_tx,
+        launch_id,
         activity_update_tx,
         callback_router,
         callback_routes,
@@ -206,6 +207,8 @@ pub(super) async fn run_connected_session(
         announce_desktop_association,
         opened.supports_config_updates,
         launch_limitations,
+        launch_id,
+        audio_input_supported(&capabilities),
     )
     .await;
     if let Err(error) = acknowledged {
@@ -288,6 +291,11 @@ pub(super) async fn run_connected_session(
     )
     .await;
     result
+}
+
+/// Both isolated and shared workers use the capabilities of their own connection.
+fn audio_input_supported(capabilities: &AgentCapabilities) -> bool {
+    capabilities.prompt_capabilities.audio
 }
 
 struct ConnectedLoopState<'a> {
@@ -465,7 +473,7 @@ async fn pump_connected_session(
             command = worker_command_rx.recv() => {
                 match command {
                     None | Some(WorkerCommand::Stop) => break,
-                    Some(WorkerCommand::SendUserTurn { text, images, resource_links, reply }) => {
+                    Some(WorkerCommand::SendUserTurn { text, images, resource_links, audio, reply }) => {
                         if **awaiting_turn && let Some(claim) = &mut **mcp_claim {
                             refresh_stale_mcp_registration(session, agents_workspace, mcp_descriptors, claim).await;
                         }
@@ -480,9 +488,7 @@ async fn pump_connected_session(
                                 suppress_transcript,
                                 options: latest_config_options,
                             },
-                            text,
-                            images,
-                            resource_links,
+                            UserTurnContent { text, images, resource_links, audio },
                             persistence_queue,
                             discuss_session_id,
                             reply,
@@ -757,6 +763,8 @@ async fn acknowledge_worker_ready(
     announce_desktop_association: bool,
     supports_config_updates: bool,
     launch_limitations: Vec<LaunchLimitation>,
+    launch_id: WorkerLaunchId,
+    audio_input: bool,
 ) -> Result<(), AcpError> {
     let (session_open_tx, session_open_rx) = oneshot::channel();
     persist_ready_item(
@@ -791,6 +799,8 @@ async fn acknowledge_worker_ready(
         .map_err(AcpError::into_internal_error)?;
     worker_ready_tx
         .send(WorkerReady {
+            launch_id,
+            audio_input,
             discuss_session_id,
             acp_session_id: acp_session_id.clone(),
             announce_desktop_association,
@@ -1091,15 +1101,26 @@ struct TurnState<'a> {
     options: &'a [DiscussConfigOption],
 }
 
-async fn handle_send_user_turn(
-    state: TurnState<'_>,
+struct UserTurnContent {
     text: String,
     images: Vec<DiscussImageAttachment>,
     resource_links: Vec<DiscussResourceLink>,
+    audio: Vec<DiscussAudioAttachment>,
+}
+
+async fn handle_send_user_turn(
+    state: TurnState<'_>,
+    content: UserTurnContent,
     persistence_queue: &mpsc::Sender<PersistenceJob>,
     discuss_session_id: DiscussSessionId,
     reply: oneshot::Sender<Result<(), DiscussError>>,
 ) -> Result<(), AcpError> {
+    let UserTurnContent {
+        text,
+        images,
+        resource_links,
+        audio,
+    } = content;
     let TurnState {
         session,
         position_allocator,
@@ -1133,7 +1154,7 @@ async fn handle_send_user_turn(
             .find(|option| option.category == "model")
             .map(|option| option.value.clone()),
     );
-    session.send_user_turn(text, images, resource_links)?;
+    session.send_user_turn(text, images, resource_links, audio)?;
     set_turn_activity(awaiting_turn, false, activity_update_tx, discuss_session_id).await?;
     let _ = reply.send(Ok(()));
     Ok(())
@@ -1852,14 +1873,139 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use agent_client_protocol::v1::schema::{
-        CurrentModeUpdate, SessionId, SessionMode, SessionModeState, SessionUpdate, SetSessionTitleRequest,
-        SetSessionTitleResponse,
+        ContentBlock, CurrentModeUpdate, InitializeResponse, NewSessionResponse, PromptRequest, PromptResponse,
+        SessionId, SessionMode, SessionModeState, SessionUpdate, SetSessionTitleRequest, SetSessionTitleResponse,
+        StopReason,
     };
     use agent_client_protocol::{Agent, Channel, Client, on_receive_request};
+    use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
     use tokio::{spawn, test as async_test};
 
-    use super::{push_provider_title, update_current_mode};
-    use crate::discuss::types::DiscussSessionModes;
+    use super::{
+        TurnState, UserTurnContent, audio_input_supported, handle_send_user_turn, push_provider_title,
+        update_current_mode,
+    };
+    use crate::discuss::agents::TranscriptPositionAllocator;
+    use crate::discuss::session::{SessionAttachment, WorkerSession};
+    use crate::discuss::supervisor::{CallbackRouteTarget, CallbackRouter};
+    use crate::discuss::types::{DiscussAudioAttachment, DiscussSessionId, DiscussSessionModes, WorkerCommand};
+    use crate::discuss::usage::UsageTurnAccumulator;
+
+    #[test]
+    fn owned_and_shared_initialization_audio_capabilities() {
+        for (audio, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+            let mut prompt = serde_json::Map::new();
+            if let Some(audio) = audio {
+                prompt.insert("audio".to_owned(), serde_json::json!(audio));
+            }
+            let response: InitializeResponse = serde_json::from_value(serde_json::json!({
+                "protocolVersion": 1,
+                "agentCapabilities": { "promptCapabilities": prompt }
+            }))
+            .expect("initialize response");
+            // Isolated workers retain this response; shared workers retain its capabilities.
+            assert_eq!(audio_input_supported(&response.agent_capabilities), expected);
+            let shared_capabilities = response.agent_capabilities.clone();
+            assert_eq!(audio_input_supported(&shared_capabilities), expected);
+        }
+    }
+
+    #[async_test]
+    async fn audio_only_worker_turn_reaches_the_acp_prompt() {
+        let (client_side, agent_side) = Channel::duplex();
+        let (prompt_tx, prompt_rx) = oneshot::channel();
+        let prompt_tx = Arc::new(Mutex::new(Some(prompt_tx)));
+        let agent = spawn(
+            Agent
+                .v1()
+                .on_receive_request(
+                    async move |request: PromptRequest, responder, _connection| {
+                        if let Some(sender) = prompt_tx.lock().unwrap().take() {
+                            let _ = sender.send(request.prompt);
+                        }
+                        responder.respond(PromptResponse::new(StopReason::EndTurn))
+                    },
+                    on_receive_request!(),
+                )
+                .connect_to(agent_side),
+        );
+        Client
+            .v1()
+            .connect_with(client_side, async move |connection| {
+                let session_id = DiscussSessionId::new();
+                let mut session = WorkerSession::attach(
+                    connection,
+                    NewSessionResponse::new(SessionId::from("provider-session")),
+                    CallbackRouteTarget::Chat {
+                        discuss_session_id: session_id,
+                    },
+                    Arc::new(AsyncMutex::new(CallbackRouter::default())),
+                    None,
+                    None,
+                    SessionAttachment::Root {
+                        streams_children: false,
+                    },
+                )?;
+                let (persistence, _persistence_rx) = mpsc::channel(1);
+                let (activity, _activity_rx) = mpsc::channel(1);
+                let (reply, reply_rx) = oneshot::channel();
+                let command = WorkerCommand::SendUserTurn {
+                    text: String::new(),
+                    images: vec![],
+                    resource_links: vec![],
+                    audio: vec![DiscussAudioAttachment {
+                        data: "YWJj".into(),
+                        mime_type: "audio/wav".into(),
+                    }],
+                    reply,
+                };
+                let WorkerCommand::SendUserTurn {
+                    text,
+                    images,
+                    resource_links,
+                    audio,
+                    reply,
+                } = command
+                else {
+                    unreachable!()
+                };
+                let mut position_allocator = TranscriptPositionAllocator::new(0);
+                let mut awaiting_turn = true;
+                let mut usage = UsageTurnAccumulator::new(session_id.to_string(), "agent".into(), 0);
+                let mut suppress_transcript = false;
+                handle_send_user_turn(
+                    TurnState {
+                        session: &mut session,
+                        position_allocator: &mut position_allocator,
+                        awaiting_turn: &mut awaiting_turn,
+                        activity_update_tx: &activity,
+                        usage: &mut usage,
+                        suppress_transcript: &mut suppress_transcript,
+                        options: &[],
+                    },
+                    UserTurnContent {
+                        text,
+                        images,
+                        resource_links,
+                        audio,
+                    },
+                    &persistence,
+                    session_id,
+                    reply,
+                )
+                .await?;
+                assert!(reply_rx.await.unwrap().is_ok());
+                let _ = session.read_update().await?;
+                Ok(())
+            })
+            .await
+            .expect("worker prompt succeeds");
+        let prompt = prompt_rx.await.expect("agent received a prompt");
+        assert!(
+            matches!(prompt.as_slice(), [ContentBlock::Audio(audio)] if audio.data == "YWJj" && audio.mime_type == "audio/wav")
+        );
+        agent.abort();
+    }
 
     #[test]
     fn current_mode_update_preserves_advertised_modes() {

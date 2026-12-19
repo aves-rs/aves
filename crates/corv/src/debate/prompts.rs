@@ -194,6 +194,7 @@ impl Actor {
                                     discuss_session_id: session,
                                     text,
                                     images: Vec::new(),
+                                    audio: Vec::new(),
                                     resource_links: Vec::new(),
                                 })
                                 .await

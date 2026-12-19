@@ -192,6 +192,13 @@ pub enum DiscussError {
         discuss_session_id: DiscussSessionId,
     },
 
+    /// The session's current agent cannot accept audio input.
+    #[error("Audio input isn't available for this session's agent.")]
+    AudioUnavailable {
+        /// Session id whose agent cannot accept audio.
+        discuss_session_id: DiscussSessionId,
+    },
+
     /// Provider did not advertise the capability required for the operation.
     #[error("Discuss unsupported capability: {capability}")]
     UnsupportedCapability {
@@ -488,6 +495,7 @@ impl DiscussError {
             DiscussError::InvalidWorkspaceCopySource { .. } => "InvalidWorkspaceCopySource",
             DiscussError::SessionNotFound { .. } => "SessionNotFound",
             DiscussError::SessionBusy { .. } => "SessionBusy",
+            DiscussError::AudioUnavailable { .. } => "AudioUnavailable",
             DiscussError::UnsupportedCapability { .. } => "UnsupportedCapability",
             DiscussError::InspectorUnavailable { .. } => "InspectorUnavailable",
             DiscussError::InspectorLoadFailed { .. } => "InspectorLoadFailed",

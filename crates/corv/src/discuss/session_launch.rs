@@ -26,7 +26,8 @@ use super::messages::DiscussResponse;
 use super::plugins::{self, ConnectionStrategy, DiscussAgentPlugin, LaunchContext, PrimaryAgentSelection};
 use super::session::{
     PendingElicitationCancel, SESSION_WORKER_JWT_EXPIRATION, SessionAnchorMetadata, SessionWorkerFailure,
-    WorkerSessionParams, issue_worker_jwt, revoke_worker_jti, run as run_session_worker, worker_subject,
+    WorkerLaunchId, WorkerSessionParams, issue_worker_jwt, revoke_worker_jti, run as run_session_worker,
+    worker_subject,
 };
 use super::storage::{
     load_discuss_agent_config, load_discuss_chat_turns_window, load_discuss_session, load_discuss_team_installation,
@@ -497,6 +498,7 @@ impl Actor {
 
         let (active_agent_tx, active_agent) = watch::channel(inputs.assigned_agent_name.clone());
         let (agent, worker_params) = self.worker_session_params(inputs, worker_jwt, worker_command_rx, active_agent_tx);
+        let launch_id = worker_params.launch_id;
         let worker_name_for_reporting = worker_params.agent_name.clone();
         let workspace_for_reporting = worker_params.agents_workspace.clone();
         let join_handle = spawn(run_session_worker_with_reporting(
@@ -514,6 +516,7 @@ impl Actor {
         self.worker_registry.insert(
             discuss_session_id,
             WorkerEntry {
+                launch_id,
                 active_agent,
                 agent_name: key.to_string(),
                 worker_jti,
@@ -591,6 +594,7 @@ impl Actor {
             shared_mcp_registrations,
         } = inputs.shared;
         let params = WorkerSessionParams {
+            launch_id: WorkerLaunchId::new(),
             active_agent,
             launch_config: inputs.launch_config,
             launch_meta: inputs.launch_meta,

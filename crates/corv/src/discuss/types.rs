@@ -20,6 +20,7 @@ use super::agent_nodes::{AgentNodeSessionLimits, AgentNodeTerminalResult};
 use super::error::DiscussError;
 use super::launch_types::LaunchLimitation;
 use super::library::{AgentId, SkillId};
+use super::session::WorkerLaunchId;
 
 /// An ACP MCP descriptor containing secrets; never log its contents.
 #[derive(Clone, Serialize, Deserialize, ::schemars::JsonSchema)]
@@ -62,6 +63,15 @@ pub struct DiscussImageAttachment {
     /// MIME type of the encoded image.
     pub mime_type: String,
     /// Base64-encoded image data.
+    pub data: String,
+}
+
+/// A base64-encoded audio recording sent with an interactive user turn.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Type, ::schemars::JsonSchema)]
+pub struct DiscussAudioAttachment {
+    /// MIME type of the encoded audio.
+    pub mime_type: String,
+    /// Base64-encoded audio data.
     pub data: String,
 }
 
@@ -559,6 +569,7 @@ pub(crate) struct PendingElicitation {
 /// `WorkerCommand`s to the worker; the `join_handle` lets `StopServer`
 /// request stop, await termination, and confirm drain.
 pub(crate) struct WorkerEntry {
+    pub(super) launch_id: WorkerLaunchId,
     /// Confirmed display attribution, pinned while a turn runs.
     pub(crate) active_agent: watch::Receiver<Option<String>>,
     /// JTI of the delegated worker token, retained for terminal-path revocation.
@@ -625,6 +636,7 @@ pub(crate) enum WorkerCommand {
     SendUserTurn {
         text: String,
         images: Vec<DiscussImageAttachment>,
+        audio: Vec<DiscussAudioAttachment>,
         resource_links: Vec<DiscussResourceLink>,
         reply: oneshot::Sender<Result<(), DiscussError>>,
     },

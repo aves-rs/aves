@@ -1,6 +1,6 @@
 [package]
 name = "aves-tyto"
-version = "0.48.0"
+version = "0.49.0"
 repository = "https://github.com/aves-rs/aves"
 description = "Specialized messaging domain for the Aves async application runtime"
 authors = { workspace = true }
@@ -24,7 +24,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dev-dependencies]
 # internal
-aves = { path = "../aves", version = "=0.48.0", features = ["test-support"] }
+aves = { path = "../aves", version = "=0.49.0", features = ["test-support"] }
 
 # external
 tempfile = { workspace = true }
@@ -32,8 +32,8 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [dependencies]
 # internal
-aves = { path = "../aves", version = "=0.48.0" }
-aves-kea = { path = "../kea", version = "=0.48.0" }  # needed for "save to" functionality
+aves = { path = "../aves", version = "=0.49.0" }
+aves-kea = { path = "../kea", version = "=0.49.0" }  # needed for "save to" functionality
 
 # external
 async-imap = { workspace = true }

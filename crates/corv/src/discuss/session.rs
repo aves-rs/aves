@@ -10,13 +10,14 @@ use std::{
 };
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, ArchiveSessionRequest, AuthCapabilities, AuthMethod, AuthStatusRequest, CancelNotification,
-    ClientCapabilities, CloseSessionRequest, ContentBlock, CreateElicitationRequest, CreateElicitationResponse,
-    DeleteSessionRequest, ElicitationAction, ElicitationCapabilities, ElicitationFormCapabilities, ElicitationScope,
-    ImageContent, InitializeRequest, LoadSessionRequest, McpServer, Meta, NewSessionRequest, NewSessionResponse,
-    PromptRequest, RequestPermissionRequest, RequestPermissionResponse, ResourceLink, SessionConfigOptionValue,
-    SessionId, SessionInfo, SessionOptionsRequest, SetSessionConfigOptionRequest, SetSessionModeRequest,
-    SubagentCapabilities, SystemPrompt, TextContent, UnarchiveSessionRequest,
+    AgentCapabilities, ArchiveSessionRequest, AudioContent, AuthCapabilities, AuthMethod, AuthStatusRequest,
+    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, DeleteSessionRequest, ElicitationAction, ElicitationCapabilities,
+    ElicitationFormCapabilities, ElicitationScope, ImageContent, InitializeRequest, LoadSessionRequest, McpServer,
+    Meta, NewSessionRequest, NewSessionResponse, PromptRequest, RequestPermissionRequest, RequestPermissionResponse,
+    ResourceLink, SessionConfigOptionValue, SessionId, SessionInfo, SessionOptionsRequest,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, SubagentCapabilities, SystemPrompt, TextContent,
+    UnarchiveSessionRequest,
 };
 // The protocol version is crate-level; v1::schema does not re-export it.
 use agent_client_protocol::schema::ProtocolVersion;
@@ -38,7 +39,7 @@ use tokio::{
 use uuid::Uuid;
 
 use super::agent_nodes::AgentNodeTerminalResult;
-use super::types::{DiscussImageAttachment, DiscussResourceLink, DiscussSessionModes};
+use super::types::{DiscussAudioAttachment, DiscussImageAttachment, DiscussResourceLink, DiscussSessionModes};
 use aves::auth::messages::{IssueJwtInput, RevokeJtiInput};
 use aves::auth::{AuthCapability, AuthSudoService, Jwt};
 use aves::bus::{BusMcpEndpoint, BusRpcContext, BusSudoService};
@@ -110,7 +111,18 @@ impl AgentNodeTerminalState {
     }
 }
 
+/// Identity of one worker launch, independent of its authorization token.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct WorkerLaunchId(Uuid);
+
+impl WorkerLaunchId {
+    pub(super) fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
 pub(super) struct WorkerSessionParams {
+    pub(super) launch_id: WorkerLaunchId,
     pub(super) active_agent: tokio::sync::watch::Sender<Option<String>>,
     pub(super) launch_config: Option<SessionLaunchConfig>,
     pub(super) launch_meta: Option<Meta>,
@@ -160,6 +172,8 @@ pub(super) struct WorkerSessionParams {
 }
 
 pub(super) struct WorkerReady {
+    pub(super) launch_id: WorkerLaunchId,
+    pub(super) audio_input: bool,
     pub(super) discuss_session_id: DiscussSessionId,
     pub(super) acp_session_id: SessionId,
     pub(super) announce_desktop_association: bool,
@@ -1234,8 +1248,9 @@ impl WorkerSession {
         text: String,
         images: Vec<DiscussImageAttachment>,
         resource_links: Vec<DiscussResourceLink>,
+        audio: Vec<DiscussAudioAttachment>,
     ) -> Result<(), AcpError> {
-        self.send_blocks(user_turn_blocks(text, images, resource_links))
+        self.send_blocks(user_turn_blocks(text, images, resource_links, audio))
     }
 
     fn send_blocks(&mut self, blocks: Vec<ContentBlock>) -> Result<(), AcpError> {
@@ -1264,8 +1279,10 @@ fn user_turn_blocks(
     text: String,
     images: Vec<DiscussImageAttachment>,
     resource_links: Vec<DiscussResourceLink>,
+    audio: Vec<DiscussAudioAttachment>,
 ) -> Vec<ContentBlock> {
-    let mut blocks = Vec::with_capacity(images.len() + resource_links.len() + usize::from(!text.is_empty()));
+    let mut blocks =
+        Vec::with_capacity(images.len() + resource_links.len() + audio.len() + usize::from(!text.is_empty()));
     if !text.is_empty() {
         blocks.push(ContentBlock::Text(TextContent::new(text)));
     }
@@ -1279,6 +1296,11 @@ fn user_turn_blocks(
             .into_iter()
             .map(|image| ContentBlock::Image(ImageContent::new(image.data, image.mime_type))),
     );
+    blocks.extend(
+        audio
+            .into_iter()
+            .map(|item| ContentBlock::Audio(AudioContent::new(item.data, item.mime_type))),
+    );
     blocks
 }
 
@@ -1287,6 +1309,22 @@ mod user_turn_tests {
     use super::*;
     use crate::discuss::types::DiscussAuthState;
     use agent_client_protocol::v1::schema::AuthState;
+
+    #[test]
+    fn worker_launch_ids_are_unique_without_a_token() {
+        let first = WorkerLaunchId::new();
+        let second = WorkerLaunchId::new();
+        assert_ne!(first, second);
+        let ready = WorkerReady {
+            launch_id: first,
+            audio_input: false,
+            discuss_session_id: DiscussSessionId::new(),
+            acp_session_id: SessionId::from("provider-session"),
+            announce_desktop_association: false,
+            supports_config_updates: false,
+        };
+        assert_eq!(ready.launch_id, first);
+    }
 
     #[test]
     fn authentication_states_map_unknown_extensions() {
@@ -1319,10 +1357,39 @@ mod user_turn_tests {
                 name: "example".to_string(),
                 mime_type: Some("text/plain".to_string()),
             }],
+            Vec::new(),
         );
         assert!(matches!(&blocks[0], ContentBlock::Text(text) if text.text == "hello"));
         assert!(
             matches!(&blocks[1], ContentBlock::ResourceLink(link) if link.uri == "file:///example" && link.mime_type.as_deref() == Some("text/plain"))
+        );
+    }
+
+    #[test]
+    fn audio_follows_other_content_and_works_alone() {
+        let audio = DiscussAudioAttachment {
+            mime_type: "audio/wav".into(),
+            data: "YWJj".into(),
+        };
+        let only = user_turn_blocks(String::new(), Vec::new(), Vec::new(), vec![audio.clone()]);
+        assert!(
+            matches!(only.as_slice(), [ContentBlock::Audio(item)] if item.data == "YWJj" && item.mime_type == "audio/wav")
+        );
+        let mixed = user_turn_blocks(
+            "hello".into(),
+            vec![DiscussImageAttachment {
+                mime_type: "image/png".into(),
+                data: "aQ==".into(),
+            }],
+            vec![DiscussResourceLink {
+                uri: "file:///example".into(),
+                name: "example".into(),
+                mime_type: None,
+            }],
+            vec![audio],
+        );
+        assert!(
+            matches!(mixed.as_slice(), [ContentBlock::Text(_), ContentBlock::ResourceLink(_), ContentBlock::Image(_), ContentBlock::Audio(item)] if item.data == "YWJj" && item.mime_type == "audio/wav")
         );
     }
 }

@@ -24,12 +24,12 @@ use super::report_types::{
     DiscussUsageReport,
 };
 use super::types::{
-    CleanupWarning, CustomMcpEntry, CustomMcpScope, DiscussAuthAccount, DiscussAuthState, DiscussChatTurnRecord,
-    DiscussConfigOption, DiscussConfigValues, DiscussElicitationAnswer, DiscussImageAttachment, DiscussMcpStatus,
-    DiscussMemberOverrides, DiscussPermissionOption, DiscussProviderConfig, DiscussResourceLink, DiscussSessionId,
-    DiscussSessionInfo, DiscussSessionModes, DiscussSessionSetup, DiscussSubagentRecord, DiscussTranscriptCursor,
-    DiscussTranscriptPage, ElicitationRequestId, InspectorBinding, PermissionRequestId, ProviderRuntimeState,
-    SensitiveMcpDescriptor,
+    CleanupWarning, CustomMcpEntry, CustomMcpScope, DiscussAudioAttachment, DiscussAuthAccount, DiscussAuthState,
+    DiscussChatTurnRecord, DiscussConfigOption, DiscussConfigValues, DiscussElicitationAnswer, DiscussImageAttachment,
+    DiscussMcpStatus, DiscussMemberOverrides, DiscussPermissionOption, DiscussProviderConfig, DiscussResourceLink,
+    DiscussSessionId, DiscussSessionInfo, DiscussSessionModes, DiscussSessionSetup, DiscussSubagentRecord,
+    DiscussTranscriptCursor, DiscussTranscriptPage, ElicitationRequestId, InspectorBinding, PermissionRequestId,
+    ProviderRuntimeState, SensitiveMcpDescriptor,
 };
 
 /// Discuss domain request wrapper.
@@ -141,10 +141,17 @@ pub enum DiscussRequestPayload {
         /// Images sent to the provider without durable storage.
         #[serde(default)]
         images: Vec<DiscussImageAttachment>,
+        /// Audio sent to the provider without durable storage.
+        #[serde(default)]
+        audio: Vec<DiscussAudioAttachment>,
         /// Resource links sent to the provider.
         #[serde(default)]
         resource_links: Vec<DiscussResourceLink>,
     },
+
+    /// Read the current worker connection state for a session.
+    #[privileged(reason = "session connection state is an internal bus-only read")]
+    GetSessionConnection { discuss_session_id: DiscussSessionId },
 
     /// Answer a pending permission request.
 
@@ -764,6 +771,7 @@ pub(super) fn acp_request_kind(payload: &DiscussRequestPayload) -> &'static str 
         DiscussRequestPayload::StartProvider { .. } => "startProvider",
         DiscussRequestPayload::StopProvider { .. } => "stopProvider",
         DiscussRequestPayload::SendUserTurn { .. } => "sendUserTurn",
+        DiscussRequestPayload::GetSessionConnection { .. } => "getSessionConnection",
         DiscussRequestPayload::AnswerPermission { .. } => "answerPermission",
         DiscussRequestPayload::AnswerElicitation { .. } => "answerElicitation",
         DiscussRequestPayload::CancelElicitation { .. } => "cancelElicitation",
@@ -840,6 +848,20 @@ pub(super) fn acp_request_kind(payload: &DiscussRequestPayload) -> &'static str 
 #[aves::bus_responses]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DiscussResponse {
+    /// Current worker connection state for an internal read.
+    SessionConnection {
+        revision: u64,
+        worker_ready: bool,
+        audio_input: bool,
+    },
+    /// Internal broadcast of a changed worker connection state.
+    #[serde(skip)]
+    SessionConnectionChanged {
+        discuss_session_id: DiscussSessionId,
+        revision: u64,
+        worker_ready: bool,
+        audio_input: bool,
+    },
     /// The saved session's optional working directory.
     SavedSessionWorkspace { workspace: Option<PathBuf> },
     /// Provider policy schema and emission support.
@@ -1049,12 +1071,33 @@ pub enum DiscussResponse {
     },
 }
 
+impl PartialEq for SessionConnectionOutput {
+    fn eq(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.worker_ready == other.worker_ready
+            && self.audio_input == other.audio_input
+    }
+}
+
+impl Eq for SessionConnectionOutput {}
+
 /// Events broadcast by the Discuss domain.
 ///
 /// Session lifecycle and warning notifications suitable for the lossy
 /// broadcast channel.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DiscussBroadcast {
+    /// A session's worker connection state changed.
+    SessionConnection {
+        /// Application-owned canonical session identity.
+        discuss_session_id: DiscussSessionId,
+        /// Monotonic revision of the connection state.
+        revision: u64,
+        /// Whether the current worker is ready.
+        worker_ready: bool,
+        /// Whether the current worker negotiated audio input.
+        audio_input: bool,
+    },
     /// Discuss began accepting ACP work.
     ServerStarted,
 

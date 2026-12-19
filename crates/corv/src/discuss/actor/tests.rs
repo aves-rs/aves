@@ -739,6 +739,7 @@ async fn make_actor(
         database_path: temp_dir.path().join("discuss.db"),
         agents_workspace: temp_dir.path().join("agents"),
         worker_registry: HashMap::new(),
+        session_connections: HashMap::new(),
         provider_supervisors,
         shared_provider_generations: HashMap::new(),
         shared_provider_event_rx,
@@ -966,6 +967,7 @@ async fn project_team_install_and_switch_share_the_guarded_writer() {
     actor.worker_registry.insert(
         session,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "opencode".to_owned(),
@@ -4509,6 +4511,7 @@ async fn remove_provider_cascade_deletes_only_matching_sessions() {
     actor.worker_registry.insert(
         session_a,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "provider-a".to_string(),
@@ -4522,6 +4525,7 @@ async fn remove_provider_cascade_deletes_only_matching_sessions() {
     actor.worker_registry.insert(
         session_b,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "provider-b".to_string(),
@@ -4731,6 +4735,7 @@ async fn remove_provider_partial_failure_leaves_provider_present() {
     actor.worker_registry.insert(
         session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "provider-a".to_string(),
@@ -5147,6 +5152,7 @@ async fn make_migrated_actor(
         database_path: temp_dir.path().join("discuss.db"),
         agents_workspace: temp_dir.path().join("agents"),
         worker_registry: HashMap::new(),
+        session_connections: HashMap::new(),
         provider_supervisors: HashMap::new(),
         shared_provider_generations: HashMap::new(),
         shared_provider_event_rx,
@@ -5898,6 +5904,7 @@ async fn set_config_option_fails_closed_when_capability_unset() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
@@ -5959,6 +5966,7 @@ async fn set_config_option_allowed_once_capability_raised() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
@@ -6086,6 +6094,7 @@ async fn assistant_turn_persists_at_stop_boundary_and_loads_after_reseed() {
     rebooted_actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent-a".to_string(),
@@ -6853,6 +6862,7 @@ async fn list_sessions_does_not_materialize_unknown_provider_sessions() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent-a".to_string(),
@@ -7273,6 +7283,7 @@ async fn remove_session_deletes_parent_cascades_turns_and_cleans_worker() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent-a".to_string(),
@@ -7342,6 +7353,7 @@ async fn remove_session_is_idempotent_for_missing_row() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
@@ -7372,33 +7384,50 @@ async fn warm_worker_readiness_does_not_emit_premature_desktop_association() {
     let (bus_requester, _mock) = MockBus::new(8);
     let (broadcast_tx, mut broadcast_rx) = mpsc::channel(2);
     let (_, receiver) = mpsc::channel(1);
-    let actor = make_actor(receiver, HashMap::new(), bus_requester, broadcast_tx).await;
+    let mut actor = make_actor(receiver, HashMap::new(), bus_requester, broadcast_tx).await;
+    let warm_id = DiscussSessionId::new();
+    let new_id = DiscussSessionId::new();
+    let (warm_tx, _warm_rx) = mpsc::channel(1);
+    let (new_tx, _new_rx) = mpsc::channel(1);
+    let warm_entry = test_worker_entry(warm_tx, tokio::spawn(std::future::pending()));
+    let new_entry = test_worker_entry(new_tx, tokio::spawn(std::future::pending()));
+    let warm_launch_id = warm_entry.launch_id;
+    let new_launch_id = new_entry.launch_id;
+    actor.worker_registry.insert(warm_id, warm_entry);
+    actor.worker_registry.insert(new_id, new_entry);
     let ready_tx = actor.worker_ready_tx.clone();
     let actor_task = tokio::spawn(run_actor(actor));
 
-    let warm_id = DiscussSessionId::new();
     ready_tx
         .send(WorkerReady {
             discuss_session_id: warm_id,
+            launch_id: warm_launch_id,
+            audio_input: false,
             acp_session_id: SessionId::from("provider-warm"),
             announce_desktop_association: false,
             supports_config_updates: false,
         })
         .await
         .expect("warm readiness delivered");
-    tokio::task::yield_now().await;
+    assert!(
+        matches!(broadcast_rx.recv().await, Some(DiscussResponse::SessionConnectionChanged { discuss_session_id, worker_ready: true, .. }) if discuss_session_id == warm_id)
+    );
     assert!(matches!(broadcast_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
 
-    let new_id = DiscussSessionId::new();
     ready_tx
         .send(WorkerReady {
             discuss_session_id: new_id,
+            launch_id: new_launch_id,
+            audio_input: false,
             acp_session_id: SessionId::from("provider-new"),
             announce_desktop_association: true,
             supports_config_updates: false,
         })
         .await
         .expect("desktop readiness delivered");
+    assert!(
+        matches!(broadcast_rx.recv().await, Some(DiscussResponse::SessionConnectionChanged { discuss_session_id, worker_ready: true, .. }) if discuss_session_id == new_id)
+    );
     assert!(matches!(
         broadcast_rx.recv().await,
         Some(DiscussResponse::NewSession { session_id }) if session_id == new_id
@@ -7422,6 +7451,7 @@ async fn desktop_attach_reuses_ready_warmed_worker() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
@@ -7476,6 +7506,7 @@ async fn desktop_attach_waits_for_warming_worker_readiness() {
     actor.worker_registry.insert(
         discuss_session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
@@ -7517,17 +7548,28 @@ async fn desktop_attach_waits_for_warming_worker_readiness() {
             .is_some_and(|entry| entry.desktop_association_requested)
     );
 
+    let launch_id = actor
+        .worker_registry
+        .get(&discuss_session_id)
+        .unwrap()
+        .launch_id;
     let ready_tx = actor.worker_ready_tx.clone();
     let actor_task = tokio::spawn(run_actor(actor));
     ready_tx
         .send(WorkerReady {
             discuss_session_id,
+            launch_id,
+            audio_input: false,
             acp_session_id: SessionId::from("provider-session"),
             announce_desktop_association: false,
             supports_config_updates: false,
         })
         .await
         .expect("warm readiness delivered");
+
+    assert!(
+        matches!(broadcast_rx.recv().await, Some(DiscussResponse::SessionConnectionChanged { discuss_session_id: id, worker_ready: true, .. }) if id == discuss_session_id)
+    );
 
     assert!(matches!(
         broadcast_rx.recv().await,
@@ -8582,6 +8624,7 @@ async fn renameable_session(
     actor.worker_registry.insert(
         session_id,
         WorkerEntry {
+            launch_id: WorkerLaunchId::new(),
             active_agent: tokio::sync::watch::channel(None).1,
             active_turn: false,
             agent_name: "agent".to_string(),
@@ -8653,6 +8696,7 @@ async fn rename_without_a_live_worker_is_still_saved() {
 
 fn test_worker_entry(command_tx: mpsc::Sender<WorkerCommand>, join_handle: tokio::task::JoinHandle<()>) -> WorkerEntry {
     WorkerEntry {
+        launch_id: WorkerLaunchId::new(),
         active_agent: tokio::sync::watch::channel(None).1,
         active_turn: false,
         agent_name: "agent".to_string(),
@@ -8662,6 +8706,234 @@ fn test_worker_entry(command_tx: mpsc::Sender<WorkerCommand>, join_handle: tokio
         acp_session_id: None,
         desktop_association_requested: false,
     }
+}
+
+#[tokio::test]
+async fn connection_read_and_removal_broadcast_each_revision_once() {
+    let (bus, _mock) = MockBus::new(8);
+    let (broadcast_tx, mut broadcasts) = mpsc::channel(8);
+    let (_, receiver) = mpsc::channel(1);
+    let mut actor = make_actor(receiver, HashMap::new(), bus, broadcast_tx).await;
+    let session = DiscussSessionId::new();
+    let (command_tx, _commands) = mpsc::channel(1);
+    let entry = test_worker_entry(command_tx, tokio::spawn(std::future::pending()));
+    let launch_id = entry.launch_id;
+    actor.worker_registry.insert(session, entry);
+
+    actor
+        .update_session_connection(session, Some(launch_id), false)
+        .await;
+    assert!(
+        matches!(broadcasts.recv().await, Some(DiscussResponse::SessionConnectionChanged {
+        discuss_session_id, revision: 1, worker_ready: true, audio_input: false
+    }) if discuss_session_id == session)
+    );
+    assert!(matches!(
+        policy_request(
+            &mut actor,
+            DiscussRequestPayload::GetSessionConnection {
+                discuss_session_id: session
+            }
+        )
+        .await,
+        Ok(DiscussResponse::SessionConnection {
+            revision: 1,
+            worker_ready: true,
+            audio_input: false
+        })
+    ));
+
+    actor
+        .update_session_connection(session, Some(launch_id), true)
+        .await;
+    assert!(
+        matches!(broadcasts.recv().await, Some(DiscussResponse::SessionConnectionChanged {
+        discuss_session_id, revision: 2, worker_ready: true, audio_input: true
+    }) if discuss_session_id == session)
+    );
+    let removed = actor.remove_worker(&session).await.unwrap();
+    removed.join_handle.abort();
+    assert!(
+        matches!(broadcasts.recv().await, Some(DiscussResponse::SessionConnectionChanged {
+        discuss_session_id, revision: 3, worker_ready: false, audio_input: false
+    }) if discuss_session_id == session)
+    );
+    assert!(actor.remove_worker(&session).await.is_none());
+    assert!(broadcasts.try_recv().is_err());
+    assert!(matches!(
+        policy_request(
+            &mut actor,
+            DiscussRequestPayload::GetSessionConnection {
+                discuss_session_id: session
+            }
+        )
+        .await,
+        Ok(DiscussResponse::SessionConnection {
+            revision: 3,
+            worker_ready: false,
+            audio_input: false
+        })
+    ));
+}
+
+#[tokio::test]
+async fn superseded_worker_cannot_report_ready() {
+    let (bus, _mock) = MockBus::new(8);
+    let (broadcast_tx, mut broadcasts) = mpsc::channel(8);
+    let (_, receiver) = mpsc::channel(1);
+    let mut actor = make_actor(receiver, HashMap::new(), bus, broadcast_tx).await;
+    let session = DiscussSessionId::new();
+    let (command_tx, _commands) = mpsc::channel(1);
+    let entry = test_worker_entry(command_tx, tokio::spawn(std::future::pending()));
+    let current = entry.launch_id;
+    actor.worker_registry.insert(session, entry);
+    let ready = actor.worker_ready_tx.clone();
+    let actor_task = tokio::spawn(run_actor(actor));
+
+    let fact = |launch_id, audio_input| WorkerReady {
+        discuss_session_id: session,
+        launch_id,
+        audio_input,
+        acp_session_id: SessionId::from("provider-session"),
+        announce_desktop_association: false,
+        supports_config_updates: false,
+    };
+    ready.send(fact(WorkerLaunchId::new(), true)).await.unwrap();
+    ready.send(fact(current, false)).await.unwrap();
+    assert!(
+        matches!(broadcasts.recv().await, Some(DiscussResponse::SessionConnectionChanged {
+        discuss_session_id, revision: 1, worker_ready: true, audio_input: false
+    }) if discuss_session_id == session)
+    );
+    ready.send(fact(WorkerLaunchId::new(), true)).await.unwrap();
+    ready.send(fact(current, true)).await.unwrap();
+    assert!(
+        matches!(broadcasts.recv().await, Some(DiscussResponse::SessionConnectionChanged {
+        discuss_session_id, revision: 2, worker_ready: true, audio_input: true
+    }) if discuss_session_id == session)
+    );
+    actor_task.abort();
+}
+
+#[tokio::test]
+async fn removed_worker_late_ready_is_ignored() {
+    let (bus, _mock) = MockBus::new(8);
+    let (broadcast_tx, mut broadcasts) = mpsc::channel(8);
+    let (requests, receiver) = mpsc::channel(8);
+    let mut actor = make_actor(receiver, HashMap::new(), bus, broadcast_tx).await;
+    let session = DiscussSessionId::new();
+    let sentinel = DiscussSessionId::new();
+    let (command_tx, commands) = mpsc::channel(1);
+    let entry = test_worker_entry(command_tx, tokio::spawn(std::future::pending()));
+    let launch_id = entry.launch_id;
+    actor.worker_registry.insert(session, entry);
+    let (sentinel_tx, _sentinel_commands) = mpsc::channel(1);
+    let sentinel_entry = test_worker_entry(sentinel_tx, tokio::spawn(std::future::pending()));
+    let sentinel_launch = sentinel_entry.launch_id;
+    actor.worker_registry.insert(sentinel, sentinel_entry);
+    let ready = actor.worker_ready_tx.clone();
+    let actor_task = tokio::spawn(run_actor(actor));
+    let fact = |id, launch_id, audio_input| WorkerReady {
+        discuss_session_id: id,
+        launch_id,
+        audio_input,
+        acp_session_id: SessionId::from("provider-session"),
+        announce_desktop_association: false,
+        supports_config_updates: false,
+    };
+    ready.send(fact(session, launch_id, true)).await.unwrap();
+    assert!(
+        matches!(broadcasts.recv().await, Some(DiscussResponse::SessionConnectionChanged {
+        discuss_session_id, revision: 1, worker_ready: true, audio_input: true
+    }) if discuss_session_id == session)
+    );
+    drop(commands);
+    let (reply_to, reply) = oneshot::channel();
+    requests
+        .send(DiscussRequest {
+            payload: DiscussRequestPayload::GetSessionConnection {
+                discuss_session_id: session,
+            },
+            reply_to,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply.await.unwrap(),
+        Ok(DiscussResponse::SessionConnection {
+            revision: 2,
+            worker_ready: false,
+            audio_input: false
+        })
+    ));
+    assert!(
+        matches!(broadcasts.recv().await, Some(DiscussResponse::SessionConnectionChanged {
+        discuss_session_id, revision: 2, worker_ready: false, audio_input: false
+    }) if discuss_session_id == session)
+    );
+    ready.send(fact(session, launch_id, true)).await.unwrap();
+    ready
+        .send(fact(sentinel, sentinel_launch, false))
+        .await
+        .unwrap();
+    assert!(
+        matches!(broadcasts.recv().await, Some(DiscussResponse::SessionConnectionChanged {
+        discuss_session_id, revision: 1, worker_ready: true, audio_input: false
+    }) if discuss_session_id == sentinel)
+    );
+    let (reply_to, reply) = oneshot::channel();
+    requests
+        .send(DiscussRequest {
+            payload: DiscussRequestPayload::GetSessionConnection {
+                discuss_session_id: session,
+            },
+            reply_to,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        reply.await.unwrap(),
+        Ok(DiscussResponse::SessionConnection {
+            revision: 2,
+            worker_ready: false,
+            audio_input: false
+        })
+    ));
+    assert!(broadcasts.try_recv().is_err());
+    actor_task.abort();
+}
+
+#[tokio::test]
+async fn audio_turn_without_negotiated_ready_worker_is_refused_before_forwarding() {
+    let (bus, _mock) = MockBus::new(8);
+    let (broadcast_tx, _broadcasts) = mpsc::channel(8);
+    let (_, receiver) = mpsc::channel(1);
+    let mut actor = make_actor(receiver, HashMap::new(), bus, broadcast_tx).await;
+    let session = DiscussSessionId::new();
+    let (command_tx, mut commands) = mpsc::channel(1);
+    let entry = test_worker_entry(command_tx, tokio::spawn(std::future::pending()));
+    let launch_id = entry.launch_id;
+    actor.worker_registry.insert(session, entry);
+    let audio = DiscussAudioAttachment {
+        mime_type: "audio/wav".into(),
+        data: "YWJj".into(),
+    };
+    for ready_without_audio in [false, true] {
+        if ready_without_audio {
+            actor
+                .update_session_connection(session, Some(launch_id), false)
+                .await;
+        }
+        let result = actor
+            .handle_send_user_turn(session, String::new(), vec![], vec![audio.clone()], vec![])
+            .await;
+        assert!(
+            matches!(result, Err(DiscussError::AudioUnavailable { discuss_session_id }) if discuss_session_id == session)
+        );
+        assert!(commands.try_recv().is_err());
+    }
+    let entry = actor.worker_registry.remove(&session).unwrap();
+    entry.join_handle.abort();
 }
 
 /// Modes a live worker reports are recorded and still answered once the worker is gone.

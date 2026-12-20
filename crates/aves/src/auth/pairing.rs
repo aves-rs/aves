@@ -1014,10 +1014,19 @@ mod tests {
                         return;
                     }
                     stub.calls.fetch_add(1, Ordering::SeqCst);
-                    let fail = stub
-                        .failures
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                        .is_ok();
+                    let mut remaining = stub.failures.load(Ordering::SeqCst);
+                    let fail = loop {
+                        let Some(next) = remaining.checked_sub(1) else {
+                            break false;
+                        };
+                        match stub
+                            .failures
+                            .compare_exchange_weak(remaining, next, Ordering::SeqCst, Ordering::SeqCst)
+                        {
+                            Ok(_) => break true,
+                            Err(observed) => remaining = observed,
+                        }
+                    };
                     let response = if fail { b"invalid".as_slice() } else { &stub.response };
                     if send.write_all(response).await.is_ok() {
                         let _ = send.finish();

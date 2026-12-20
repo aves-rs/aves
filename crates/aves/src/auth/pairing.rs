@@ -1019,12 +1019,10 @@ mod tests {
                         let Some(next) = remaining.checked_sub(1) else {
                             break false;
                         };
-                        match stub.failures.compare_exchange_weak(
-                            remaining,
-                            next,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        ) {
+                        match stub
+                            .failures
+                            .compare_exchange_weak(remaining, next, Ordering::SeqCst, Ordering::SeqCst)
+                        {
                             Ok(_) => break true,
                             Err(observed) => remaining = observed,
                         }

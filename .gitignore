@@ -74,4 +74,7 @@ opencode.jsonc
 ARCHITECTURE.md
 STRUCTURE.md
 .jj
+
 docs/.turbovault
+docs/product
+docs/external

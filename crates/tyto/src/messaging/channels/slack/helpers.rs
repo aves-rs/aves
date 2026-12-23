@@ -18,6 +18,27 @@ use crate::messaging::types::{
     PermissionButtonPayload, SlackSendMetadata,
 };
 
+use super::super::ProviderFormError;
+
+pub(in crate::messaging::channels) fn validate_routine_forms(
+    channels: Option<&[String]>,
+    senders: &[String],
+) -> Result<(), ProviderFormError> {
+    for channel in channels.into_iter().flatten() {
+        validate_channel_id(channel).map_err(|error| ProviderFormError::Channel {
+            reason: error.to_string(),
+        })?;
+    }
+    for sender in senders {
+        if sender.trim().is_empty() {
+            return Err(ProviderFormError::Sender {
+                reason: "Slack user ID cannot be blank".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Validate a Slack channel ID before processing message metadata.
 pub(super) fn validate_channel_id(channel_id: &str) -> Result<(), MessagingSendError> {
     if channel_id.trim().is_empty() {

@@ -20,6 +20,9 @@ use super::channels::{
 use super::database::MessageStore;
 use super::messages::{MessagingRequest, MessagingRequestPayload, MessagingResponse};
 use super::registrations::{NodeCommand, TytoNodeHandle, message_node_registration, permission_node_registration};
+use super::routine::{RoutineFilterSnapshot, RoutineRefusal, RoutineRegistration};
+use super::routine_admission::{LiveConnectionState, admit_against_live_state};
+use super::routine_runtime::{InflowIncarnation, RoutineIntake, RoutineState, remove_routine_registration};
 use super::types::{
     ConnectionTransport, MessagingCredentials, MessagingError, MessagingInteraction, MessagingSendReceipt,
     NormalizedMessage, PersistencePolicy, SubscriptionTriggerConfig,
@@ -29,6 +32,7 @@ pub(super) type Subscribers = Arc<Mutex<HashMap<Uuid, mpsc::Sender<NormalizedMes
 
 pub(super) struct ActorInbound {
     pub(super) connection_id: SpectaUuid,
+    pub(super) incarnation: InflowIncarnation,
     pub(super) event: InboundEvent,
 }
 
@@ -97,10 +101,12 @@ impl Drop for Listener {
 
 pub(super) struct Inflow {
     pub(super) connection_id: SpectaUuid,
+    pub(super) incarnation: InflowIncarnation,
     pub(super) retention_seconds: i64,
     pub(super) plugin: MessagingPluginHandle,
     pub(super) transport: ConnectionTransport,
     pub(super) credentials: MessagingCredentials,
+    pub(super) credential_id: SpectaUuid,
     pub(super) credential_generation: u64,
     pub(super) subscribers: Subscribers,
     pub(super) task: Option<JoinHandle<()>>,
@@ -144,6 +150,7 @@ pub(super) struct Actor {
     pub(super) knowledge_context: BusRpcContext,
     pub(super) listeners: HashMap<Uuid, Listener>,
     pub(super) inflows: HashMap<SpectaUuid, Inflow>,
+    pub(super) routines: RoutineState,
     pub(super) running: bool,
 }
 
@@ -184,6 +191,7 @@ impl Actor {
             knowledge_context,
             listeners: HashMap::new(),
             inflows: HashMap::new(),
+            routines: RoutineState::default(),
             running: false,
         })
     }
@@ -206,6 +214,18 @@ impl Actor {
                 self.credential_generation.remove(&credential_id);
                 self.reconcile().await
             }
+            MessagingRequestPayload::AddRoutineRegistration { registration } => {
+                self.add_routine_registration(registration).await
+            }
+            MessagingRequestPayload::UpdateRoutineRegistration { registration } => {
+                self.update_routine_registration(registration).await
+            }
+            MessagingRequestPayload::RemoveRoutineRegistration { routine_id } => {
+                self.remove_routine_registration(&routine_id)
+            }
+            MessagingRequestPayload::RefreshRoutineRegistrations => self.refresh_routine_registrations().await,
+            MessagingRequestPayload::TakeRoutineReceipts { count } => self.take_routine_receipts(count),
+            MessagingRequestPayload::TriggersChanged => self.routine_triggers_changed().await,
             MessagingRequestPayload::ListConnections => self.list_connections().await,
             MessagingRequestPayload::CreateConnection { input } => self.create_connection(input).await,
             MessagingRequestPayload::TestConnection {
@@ -233,6 +253,62 @@ impl Actor {
             }
         };
         let _ = request.reply_to.send(result);
+    }
+
+    async fn routine_admission(
+        &mut self,
+        registration: &RoutineRegistration,
+    ) -> Result<Result<RoutineFilterSnapshot, RoutineRefusal>, MessagingError> {
+        let connection_id = registration.config.connection_id.to_string();
+        let connection = self.store().await?.get_connection(&connection_id).await?;
+        Ok(admit_against_live_state(
+            registration,
+            LiveConnectionState {
+                connection: connection.as_ref(),
+                credentials: &self.credentials,
+            },
+        ))
+    }
+
+    async fn add_routine_registration(
+        &mut self,
+        registration: RoutineRegistration,
+    ) -> Result<MessagingResponse, MessagingError> {
+        let admission = self.routine_admission(&registration).await?;
+        let snapshot_id = self.routines.desired.add(registration, admission)?;
+        self.reapply_routine_registrations().await;
+        Ok(MessagingResponse::RoutineRegistrationAdded { snapshot_id })
+    }
+
+    async fn update_routine_registration(
+        &mut self,
+        registration: RoutineRegistration,
+    ) -> Result<MessagingResponse, MessagingError> {
+        let admission = self.routine_admission(&registration).await?;
+        let snapshot_id = self.routines.desired.update(registration, admission)?;
+        self.reapply_routine_registrations().await;
+        Ok(MessagingResponse::RoutineRegistrationUpdated { snapshot_id })
+    }
+
+    fn remove_routine_registration(&mut self, routine_id: &str) -> Result<MessagingResponse, MessagingError> {
+        self.routines.desired.remove(routine_id)?;
+        remove_routine_registration(&mut self.routines, routine_id);
+        Ok(MessagingResponse::RoutineRegistrationRemoved)
+    }
+
+    async fn refresh_routine_registrations(&mut self) -> Result<MessagingResponse, MessagingError> {
+        let report = self.reapply_routine_registrations().await;
+        Ok(MessagingResponse::RoutineRegistrationsRefreshed { report })
+    }
+
+    fn take_routine_receipts(&mut self, count: u32) -> Result<MessagingResponse, MessagingError> {
+        let receipts = self.routines.intake.take(count as usize);
+        Ok(MessagingResponse::RoutineReceiptsTaken { receipts })
+    }
+
+    async fn routine_triggers_changed(&mut self) -> Result<MessagingResponse, MessagingError> {
+        self.reapply_routine_registrations().await;
+        Ok(MessagingResponse::Success)
     }
 
     /// Reconciles listeners before starting the periodic maintenance worker.
@@ -274,6 +350,8 @@ impl Actor {
     /// Stops owned tasks and releases the store after maintenance.
     pub(super) async fn stop_server(&mut self) -> Result<MessagingResponse, MessagingError> {
         self.running = false;
+        self.routines.live.clear();
+        self.routines.intake = RoutineIntake::default();
         self.listeners.clear();
         self.inflows.clear();
         if let Some(store) = self.store.take() {

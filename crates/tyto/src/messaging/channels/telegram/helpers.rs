@@ -12,6 +12,36 @@ use crate::messaging::types::{
     PermissionButtonPayload, TelegramSendMetadata,
 };
 
+use super::super::ProviderFormError;
+
+pub(in crate::messaging::channels) fn validate_routine_forms(
+    channels: Option<&[String]>,
+    senders: &[String],
+) -> Result<(), ProviderFormError> {
+    for channel in channels.into_iter().flatten() {
+        parse_chat_id(channel).map_err(|error| ProviderFormError::Channel {
+            reason: error.to_string(),
+        })?;
+    }
+    for sender in senders {
+        let username = sender.strip_prefix('@').unwrap_or(sender);
+        let numeric = sender
+            .parse::<u64>()
+            .is_ok_and(|id| id.to_string() == *sender);
+        let valid_username = !username.is_empty()
+            && !username.bytes().all(|byte| byte.is_ascii_digit())
+            && username
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !numeric && !valid_username {
+            return Err(ProviderFormError::Sender {
+                reason: "Telegram sender must be a canonical decimal user ID or username".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) const REQUEST_DEADLINE_SECS: u64 = 60;
 
 pub(super) fn permission_keyboard(request_id: SpectaUuid) -> InlineKeyboardMarkup {

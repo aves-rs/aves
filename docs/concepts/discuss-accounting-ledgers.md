@@ -1,15 +1,20 @@
 ---
 title: Discuss Accounting Ledgers
 type: concept
-updated: 2026-11-21
+updated: 2026-12-23
 references:
   - crates/corv/migrations/0005_accounting_ledgers.sql
   - crates/corv/src/discuss/usage.rs
+  - crates/corv/src/discuss/session.rs
+  - crates/corv/src/discuss/report_types.rs
   - crates/corv/src/discuss/types.rs
   - crates/corv/src/discuss/pricing.rs
   - crates/corv/src/discuss/allowance.rs
   - crates/corv/src/discuss/plugins/mod.rs
+  - crates/corv/src/discuss/plugins/claude/mod.rs
+  - crates/corv/src/discuss/plugins/codex/mod.rs
   - crates/corv/src/discuss/plugins/grok/mod.rs
+  - crates/corv/src/discuss/plugins/opencode/mod.rs
   - crates/corv/src/discuss/worker.rs
   - crates/corv/src/discuss/boot.rs
 ---
@@ -31,11 +36,13 @@ Token counts are nullable `INTEGER`; costs and prices are exact decimal `TEXT`. 
 
 ## Capture
 
-`usage.rs` owns a worker-local `UsageTurnAccumulator`. `capture_standard_usage` — the default `DiscussAgentPlugin::capture_usage_evidence` — reads `PromptResponse.usage` (per-turn token counts from the typed SDK struct) and the `session/update` `usage_update` (context occupancy `used`/`size` and the cumulative harness `cost`).
+`usage.rs` owns a worker-local `UsageTurnAccumulator`. `capture_standard_usage` — the default `DiscussAgentPlugin::capture_usage_evidence` — reads two `session/update` kinds: `token_usage` (the counts of a completed model call) and `usage_update` (context occupancy `used`/`size` and the cumulative harness `cost`).
 
-A provider may override the default. Grok reads `PromptResponse._meta.usage` with `_meta.modelId`, plus the `x.ai/session/prompt_complete` extension notification, its `usageIsIncomplete` / `costIsPartial` flags, and `costUsdTicks` (10^10 ticks = 1 USD).
+Agents send `token_usage` only because `initialize_request` advertises the `session.tokenUsage` client capability. Calls add up per model within a turn. Input, output and total stay known only while every call reports them. A child session's calls arrive under the child's own session id and are not added to its parent. `usage_update.cumulativeUsage` is not read. An adapter that does not send `token_usage` leaves the turn without token counts or calculated cost.
 
-Raw provider metadata is never retained: `evidence_json` holds only normalized counts, model ids, and cost fields. `evidence_source` records which surface won (`prompt_response`, `prompt_response_meta`, `prompt_complete`).
+A provider may override the default, and its own turn total then replaces the per-call counts. Grok reads `PromptResponse._meta.usage` with `_meta.modelId`, plus the `x.ai/session/prompt_complete` extension notification, its `usageIsIncomplete` / `costIsPartial` flags, and `costUsdTicks` (10^10 ticks = 1 USD).
+
+Raw provider metadata is never retained: `evidence_json` holds only normalized counts, model ids, and cost fields. `evidence_source` records which surface won (`token_usage`, `prompt_response_meta`, `prompt_complete`); `prompt_response` appears only on rows written before ACP 5.10.
 
 ## Per-provider billing semantics
 
@@ -43,13 +50,13 @@ Raw provider metadata is never retained: `evidence_json` holds only normalized c
 
 | Provider | Guaranteed categories | `input_includes_cache` | models.dev id |
 |---|---|---|---|
-| `claude-acp` | input, output, total | `false` | `anthropic` |
-| `codex-acp` | all six | `false` | `openai` |
+| `claude-acp` | input, output, total | `true` | `anthropic` |
+| `codex-acp` | all six | `true` | `openai` |
 | `grok-build` | all six | `true` | `xai` |
 | `antigravity-acp` | none declared | – | none |
-| `opencode` | none declared | – | none |
+| `opencode` | input, output, total | `true` | from the model id prefix (`claude-agent` → `anthropic`) |
 
-`input_includes_cache = true` subtracts cache reads and cache writes from input before the input rate applies, so Grok's cache tokens are not billed twice. Reasoning tokens are never billed separately: they stay inside output. A provider that declares no semantics produces **no calculated cost**; its occupancy and harness cost are still recorded.
+`input_includes_cache = true` subtracts cache reads and cache writes from input before the input rate applies, so cache tokens are not billed twice. ACP defines `inputTokens` as including cached input and `outputTokens` as including thoughts. Reasoning tokens are never billed separately: they stay inside output. A provider that declares no semantics produces **no calculated cost**; its occupancy and harness cost are still recorded.
 
 ## Spend
 
@@ -76,12 +83,12 @@ Ledger rows are written only at a turn's terminal boundary — completion, cance
 `DiscussStreamEvent::AgentMessage` carries optional `turn_usage` (`DiscussTurnUsage`, `types.rs`). It rides the existing envelope; no new event variant exists.
 
 - `turn_ordinal` is set for every dispatched turn, even with no counts. Missing counts stay `None`, and `usage_is_incomplete` is true when the turn has no model entries, so an empty turn is never reported as zero.
-- Only real provider counts are used (`PromptResponse.usage`, `usage_update`); nothing is estimated.
+- Only real provider counts are used (`token_usage`, `usage_update`); nothing is estimated.
 - `end_to_end_ms` exists only for `Completed` turns. Cancelled and failed turns have no elapsed time. Corv records no time-to-first-token.
 - `finish` takes the active turn once, enqueues one `UsageTurn`, and retains it as the last slot.
 - Order at a terminal boundary (`worker.rs`): `finish` enqueues `UsageTurn` first; the assistant row is queued next; `bind_assistant_position` runs only after that queue send succeeds. A failed send leaves the row unbound.
 - Eager cancel (`cancel_turn`) finishes the turn as `Cancelled` before queuing the flushed partial row, so its `finalized_snapshot` carries the cancelled ordinal and no elapsed time.
-- A `PromptResponse` that arrives after the cancel finds no active turn. It reaches the retained slot and enqueues `UpdateTurnUsage` for that ordinal, with the bound position when a row was queued. Uncorrelated late evidence is dropped.
+- Usage that arrives after the cancel (`token_usage`, or a `PromptResponse` carrying provider metadata) finds no active turn. It reaches the retained slot and enqueues `UpdateTurnUsage` for that ordinal, with the bound position when a row was queued. Uncorrelated late evidence is dropped.
 
 ## Related
 

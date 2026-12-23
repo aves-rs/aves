@@ -28,9 +28,12 @@ pub enum DiscussHarnessCostKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Type, ::schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscussUsageEvidenceSource {
-    /// Standard prompt response.
+    /// Prompt-response counts from ACP releases before `token_usage`; read from stored rows only.
     #[serde(rename = "prompt_response")]
     Response,
+    /// Standard ACP session updates.
+    #[serde(rename = "token_usage")]
+    TokenUsage,
     /// Usage metadata on a prompt response.
     #[serde(rename = "prompt_response_meta")]
     ResponseMeta,

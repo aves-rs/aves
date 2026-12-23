@@ -1184,6 +1184,7 @@ fn cost_kind_value(value: DiscussHarnessCostKind) -> &'static str {
 fn evidence_value(value: DiscussUsageEvidenceSource) -> &'static str {
     match value {
         DiscussUsageEvidenceSource::Response => "prompt_response",
+        DiscussUsageEvidenceSource::TokenUsage => "token_usage",
         DiscussUsageEvidenceSource::ResponseMeta => "prompt_response_meta",
         DiscussUsageEvidenceSource::Complete => "prompt_complete",
     }

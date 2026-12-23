@@ -318,6 +318,25 @@ mod helpers {
 
     use super::*;
 
+    #[test]
+    fn routine_sender_requires_bare_address_without_affecting_mailbox_parsing() {
+        use super::super::helpers::{parse_mailbox, validate_routine_forms};
+        use crate::messaging::channels::ProviderFormError;
+
+        for sender in [
+            "Alice <alice@example.com>",
+            "<alice@example.com>",
+            " alice@example.com ",
+        ] {
+            assert!(matches!(
+                validate_routine_forms(None, &[sender.to_owned()]),
+                Err(ProviderFormError::Sender { reason }) if reason.contains("bare email address")
+            ));
+        }
+        assert!(validate_routine_forms(None, &["alice@example.com".to_owned()]).is_ok());
+        assert!(parse_mailbox("Alice <alice@example.com>").is_ok());
+    }
+
     fn message(from_address: serde_json::Value) -> NormalizedMessage {
         NormalizedMessage {
             body: String::new(),

@@ -384,10 +384,7 @@ fn calculate_cost(
             .saturating_sub(entry.cached_write_tokens.unwrap_or_default());
     }
     let total = (|| {
-        let mut output = entry.output_tokens?;
-        if semantics.output_excludes_thought {
-            output = output.checked_add(entry.thought_tokens.unwrap_or_default())?;
-        }
+        let output = entry.output_tokens?;
         let mut value = charge(input, &cost.input)?.checked_add(charge(output, &cost.output)?)?;
         if let Some(price) = &cost.cache_read {
             value = value.checked_add(charge(entry.cached_read_tokens.unwrap_or_default(), price)?)?;

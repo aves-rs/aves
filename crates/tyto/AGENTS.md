@@ -1,8 +1,8 @@
 # Tyto
 
-Aves-based crate with two sibling private domains on one runtime: **Messaging** (inbound Email/Slack/Telegram listener runtime AND outbound `subscription.send`) and **Feeds** (RSS/Atom subscriptions and article enrichment). Tyto never depends on Poseidon or knows how the embedding application stores credentials.
+Aves-based crate with three sibling private domains on one runtime: **Messaging** (inbound Email/Slack/Telegram listener runtime AND outbound `subscription.send`, plus the application-owned routine side branch), **Feeds** (RSS/Atom subscriptions and article enrichment), and **Hooks** (in-process provider webhook listener and receipt intake). Tyto never depends on Poseidon or knows how the embedding application stores credentials.
 
-`src/lib.rs` is the only crate-root export boundary; `mod feeds` and `mod messaging` are private. Paths in the Messaging section are relative to `crates/tyto/src/messaging/` and paths in the Feeds section are relative to `crates/tyto/src/feeds/`, unless shown in full.
+`src/lib.rs` is the only crate-root export boundary; `mod feeds`, `mod hooks`, and `mod messaging` are private. Paths in the Messaging section are relative to `crates/tyto/src/messaging/`, paths in the Feeds section are relative to `crates/tyto/src/feeds/`, and paths in the Hooks section are relative to `crates/tyto/src/hooks/`, unless shown in full.
 
 ## Messaging (`src/messaging/`)
 
@@ -17,8 +17,8 @@ Aves-based crate with two sibling private domains on one runtime: **Messaging** 
 - `messaging_nodes.rs`: MessageNode start/tick/cancel implementation.
 - `permission_node.rs`: PermissionNode start/tick/cancel, interactive send, permission-request persistence.
 - `permission_callbacks.rs`: Permission callback arbitration (`handle_interaction`), provider edit dispatch, expiry scanning.
-- `domain.rs`: Generic runtime registration, Flow trigger validation (`SUBSCRIPTION_TRIGGER_ADAPTER_KIND = "messaging"`), and the privileged `MessagingRuntimeService` (`SupplyCredential` / `RemoveCredential`).
-- `handle.rs`: Generated service routing and source-event forwarding.
+- `domain.rs`: Generic runtime registration, `SUBSCRIPTION_TRIGGER_ADAPTER_KIND = "messaging"` and `ROUTINE_TRIGGER_ADAPTER_KIND = "messaging_routine"` constants, `is_connection_trigger` (raw `connection_id` string match against the subscription kind), `messaging_trigger_registry()` which registers **both** adapter kinds, and the privileged `MessagingRuntimeService` / `MessagingRoutineService`.
+- `handle.rs`: Generated service routing; subscribes to `FlowBroadcast::TriggersChanged` on the root broadcast and dispatches `MessagingRequestPayload::TriggersChanged` to the actor (which re-applies routine registrations only — the legacy path does not react to this broadcast).
 - `messages.rs`: Request/response envelopes, broadcast events, and generated RPC types.
 - `types.rs`: Non-secret settings, trigger configuration, `MessagingCredentials`, `MessagingSenderConfig` (Email/Slack/Telegram variants), `PersistencePolicy`, `MessagingSendError`, `MessagingError` (stable `subscription` domain), `RetentionDuration`, `ConnectionRecord`, `NewConnection`, `EditConnection`, and provider config types.
 - `database.rs`: `MessageStore` — `messages.db` query interface (connection CRUD, history writes, permission lifecycle, retention prune). The actor is the sole caller and writer of Messaging's tables.
@@ -43,7 +43,7 @@ Aves-based crate with two sibling private domains on one runtime: **Messaging** 
 
 ### Connection model
 
-`messages.db.messaging_connections` is the **sole authority** for provider connections. The retired `peitho` Config section, `ReloadSettings`, `listChannelConfigs`, `config_key`, `MessagingConfigMap`, and `MessagingSettings` are gone. One inflow runs per enabled connection, keyed by the connection UUID. Each row holds `id`, `display_name`, `provider_type`, `credential_id` (Enclave UUID), `transport_settings` (JSON `ConnectionTransport`), `enabled`, and `retention_seconds`. Public bus ops: `listConnections`, `createConnection`, `updateConnection`, `setConnectionEnabled`, `deleteConnection`. `DeleteConnection` walks Flow on a best-effort basis — list or delete failures warn and continue — then `mark_deleted_for_connection` finalizes pending permission requests and `delete_connection` removes the row. A failed Flow walk can leave trigger rows pointing at a deleted connection.
+`messages.db.messaging_connections` is the **sole authority** for provider connections. The retired `peitho` Config section, `ReloadSettings`, `listChannelConfigs`, `config_key`, `MessagingConfigMap`, and `MessagingSettings` are gone. One inflow runs per enabled connection, keyed by the connection UUID. Each row holds `id`, `display_name`, `provider_type`, `credential_id` (Enclave UUID), `transport_settings` (JSON `ConnectionTransport`), `enabled`, and `retention_seconds`. Public bus ops: `listConnections`, `createConnection`, `updateConnection`, `setConnectionEnabled`, `deleteConnection`. `DeleteConnection` walks Flow on a best-effort basis via `remove_connection_triggers` — it iterates all Flows, calls `ListFlowTriggers`, filters each record with `is_connection_trigger` (compares `adapter_kind == "messaging"` and the raw `connection_id` string against `adapter_config.connection_id`), deletes matches, then `mark_deleted_for_connection` finalizes pending permission requests and `delete_connection` removes the row. A failed walk can leave trigger rows pointing at a deleted connection.
 
 ### Sender config
 
@@ -51,7 +51,7 @@ Aves-based crate with two sibling private domains on one runtime: **Messaging** 
 
 ### Subscription trigger config
 
-`SubscriptionTriggerConfig` is `{ connection_id, subscribed_channels, allowed_senders, persistence }` only — no `listener_type`, no `config_key`, no `credential_id`. The connection UUID carries provider, credential, and transport. `messaging_trigger_registry` validates only that `connection_id` is non-nil.
+`SubscriptionTriggerConfig` is `{ connection_id, subscribed_channels, allowed_senders, persistence }` only — no `listener_type`, no `config_key`, no `credential_id`. The connection UUID carries provider, credential, and transport. `messaging_trigger_registry()` validates both kinds: `connection_id` non-nil for the subscription kind, plus non-empty `allowed_senders` for the routine kind.
 
 ### Flow node kinds
 
@@ -96,9 +96,28 @@ Each inbound `SubscriptionTriggerConfig` and each outbound sender config carries
 
 ### Reconcile
 
-`reconcile` calls `flows.list_source_triggers(ListSourceTriggersInput { adapter_kind: "subscription" })` at `StartServer`, `SupplyCredential`, `RemoveCredential`, and on every connection mutation (`CreateConnection`, `UpdateConnection`, `SetConnectionEnabled`, `DeleteConnection`). It also runs after connection CRUD. Messaging does not subscribe to Flow's `TriggersChanged` broadcast and does not poll (accepted limitation).
+`reconcile` calls `flows.list_source_triggers(ListSourceTriggersInput { adapter_kind: SUBSCRIPTION_TRIGGER_ADAPTER_KIND.to_owned() })` (i.e. `"messaging"`) at `StartServer`, `SupplyCredential`, `RemoveCredential`, and on every connection mutation. It also runs after connection CRUD. `reconcile` also calls `reapply_routine_registrations`, so the routine side branch stays current with the same events — see the routine section below. Messaging does not poll and, for the legacy path, does not subscribe to Flow's `TriggersChanged` broadcast (accepted limitation); the routine side branch does react to that broadcast via `handle.rs`, which dispatches `MessagingRequestPayload::TriggersChanged` to the actor.
 
-> **Open discrepancy (pre-existing; not introduced by the Feeds reorganization):** the registered adapter kind is `messaging` (`SUBSCRIPTION_TRIGGER_ADAPTER_KIND`, `domain.rs`), while this inventory call and the connection-delete walk (`connections.rs`) filter on the literal `"subscription"`. Do not treat the two values as equivalent until reconciled.
+### Routine side branch (`messaging_routine`)
+
+Routines are application-owned registrations pushed through `MessagingRoutineService` (privileged: `AddRoutineRegistration`, `UpdateRoutineRegistration`, `RemoveRoutineRegistration`, `RefreshRoutineRegistrations`, `TakeRoutineReceipts`). They reuse `SubscriptionTriggerConfig` as the filter form but are **not** reconciled from Flow's trigger inventory.
+
+`RoutineState` splits `desired` (`RoutineDesiredSet`) from `live` (filter + receipt tasks keyed by `routine_id`). A missing inflow, credential or invalid transport keeps the routine in `desired` and surfaces it in `refused`. Per-inflow `InflowIncarnation(Uuid)` tags filter tasks; `offer_routine_copy` (called from `handle_inbound_delivery` in `delivery.rs`) uses non-blocking `try_send` — independent routine copies never wait on each other and never on legacy channels. `project_routine_receipt` extracts channel/sender/provider-message-id per provider; a missing matching sender drops the receipt silently. Refusal variants are typed (`RoutineRefusal::Connection | SenderAllowlist | ChannelSelection`). Intake capacity is 100; serialized receipts are capped at `RECEIPT_SIZE_LIMIT_BYTES` (100 MB); oversize receipts warn and drop (count bound, not aggregate-byte bound). `TakeRoutineReceipts { count }` drains and returns.
+
+**Snapshot id semantics.** `add` / `update` return a `snapshot_id`, but:
+
+  - A provider change suspends the existing pin. An explicit update
+    admitted on the new provider gets a fresh `snapshot_id`. If its
+    `connection_id`, `subscribed_channels` and `allowed_senders` are
+    unchanged and admission fails, update can still return the old ID
+    while refresh reports the provider mismatch and no live
+    registration.
+- An `add` whose initial admission fails is **not** retained at all — `RoutineRejected` is returned and no entry is stored.
+- Previously desired entries **survive `StopServer`** (only `routines.live` is cleared and `routines.intake` is rebuilt); they do **not** survive a process restart — routine state has no persistence and there is no replay.
+
+Use `RefreshRoutineRegistrations` to read the current `RoutineRegistrationReport { admitted, refused }` as a claim-time fact. Do not treat a successful `add` / `update` return as proof the routine is live.
+
+Legacy identity: the legacy `messaging` adapter kind and its Flow inventory/deletion lookup use the same `SUBSCRIPTION_TRIGGER_ADAPTER_KIND` (`"messaging"`); deletion filters with `is_connection_trigger` against the raw connection-UUID text in `adapter_config.connection_id`. Legacy triggers persist in `flow_triggers`; routine registrations persist only in memory. The two paths share `SubscriptionTriggerConfig`, connections and credentials but are not reconciled against each other. Legacy spawned waiting sends are not bounded by channel counts and are independent of `permission_requests` rows.
 
 ### Lifecycle
 
@@ -106,16 +125,7 @@ Connection edits and credential changes apply live. Stopping the runtime aborts 
 
 ### Crate exports
 
-Messaging crate-root exports (from `src/lib.rs`): `MessagingDomain`, `MessagingRuntimeService`, `messaging_trigger_registry`, `MessagingBroadcast`, `RemoveCredentialInput`, `SupplyCredentialInput`, `SuccessOutput`, `MessagingCredentials`, `MessagingError`, `SubscriptionTriggerConfig`, `messaging_operation_descriptors_with_root_error`, `messaging_specta_operations`. Wire types (MessagingSenderConfig, NormalizedMessage) are not crate-root Rust exports; they are reachable only through generated RPC/TS bindings.
-
-**Consumer reexports** (delivered 2026-10-29; all listed in `src/lib.rs`):
-- Connection DTOs: `ConnectionRecord`, `NewConnection`, `EditConnection`, `ConnectionTransport`
-- Provider configs: `EmailConfig`, `SlackConfig`, `TelegramConfig`
-- Enums: `RetentionDuration`, `ListenerType`
-- Connection CRUD dispatchers: `ListConnectionsInput`, `ConnectionsOutput`, `dispatch_list_connections`, `CreateConnectionInput`, `ConnectionOutput`, `dispatch_create_connection`, `UpdateConnectionInput`, `dispatch_update_connection`, `SetConnectionEnabledInput`, `dispatch_set_connection_enabled`, `DeleteConnectionInput`, `dispatch_delete_connection`
-- TestConnection: `TestConnectionInput`, `dispatch_test_connection` (pre-save credential verification)
-
-Implementation modules (`actor`, `channels`, `connections`, `database`, ...) stay private; only consumer contracts move to the root.
+See `src/lib.rs` for the authoritative Messaging surface. The crate root reexports the domain marker, services (`MessagingDomain`, `MessagingRuntimeService`, `MessagingRoutineService`), the trigger helper (`messaging_trigger_registry`, `ROUTINE_TRIGGER_ADAPTER_KIND`), the broadcast, error, settings and config DTOs (`MessagingBroadcast`, `MessagingError`, `MessagingCredentials`, `SubscriptionTriggerConfig`, the provider configs, `RetentionDuration`, `ListenerType`, `PersistencePolicy`), connection CRUD IO types, and all routine DTOs (`RoutineRegistration`, `RoutineFilterSnapshot`, `RoutineReceipt`, `RoutineRefusal`, `RoutineRegistrationReport`, the routine input/output types, `dispatch_*` for connection CRUD and `TestConnection`). Wire types (`MessagingSenderConfig`, `NormalizedMessage`) are not crate-root Rust exports.
 
 ## Feeds (`src/feeds/`)
 
@@ -130,11 +140,31 @@ Implementation modules (`actor`, `channels`, `connections`, `database`, ...) sta
 - `retention.rs`, `store_retention.rs`, `queries/retention_*.sql`: anchor-derived expiry per slot and reference, set-based purge with in-flight exclusions. SQL filters candidates by policy kind and anchors; Rust `is_expired` decides due-ness.
 - `flow.rs`: `register_feeds_triggers(&mut TriggerRegistry)`, `FeedsTriggerConfig` validation, inventory reads, and best-effort dispatch through `FlowTriggerSourceService`.
 - `database.rs`, `migrations.rs`, `store_*.rs`, `queries/`: opens `<BootDirectories.data_dir>/messages.db` through `MigrationRunner::new("__feeds_migrations", FEEDS_MIGRATIONS)` and registers `crates/tyto/migrations/0002_feeds_store.sql`. The same `messages.db` holds Messaging's ledger and tables; they are disjoint.
-- Tests and shared RDF, RSS 2.0, and Atom fixtures live in `actor/tests.rs`. Unit tests that exercise private helpers stay inline with their owners.
 
 ### Crate exports
 
-Feeds reexports from `src/lib.rs`: `FeedsDomain`, `FeedsBroadcast`, `FeedsError`, `FeedsTriggerConfig`, `register_feeds_triggers`, the DTOs (`NewFeed`, `EditFeed`, `FeedEnrichment`, `FeedRetention`, `RetentionPolicy`, `FeedRecord`, `FeedItemSummary`, `FeedItemDetail`), the input and output types, `StartServerInput`/`StopServerInput`, the `dispatch_*` dispatchers for the public operations, `feeds_operation_descriptors_with_root_error`, and `feeds_specta_operations`. Feeds exports no Messaging-equivalent credential surface.
+See `src/lib.rs` for the authoritative Feeds surface.
+
+## Hooks (`src/hooks/`)
+
+### Ownership
+
+- `domain.rs`: `aves::domain!` with `marker HooksDomain`, target `hooks`, three privileged services (`HooksLifecycleService`, `HooksManagementService`, `HooksSecretService`). No broadcasts. Start/stop dispatch `StartServer`/`StopServer`. `HOOKS_TRIGGER_ADAPTER_KIND = "webhook"` lives in `flow.rs`.
+- `handle.rs`: construction is eager; `HooksStore::open` against `<BootDirectories.data_dir>/messages.db` and the `__hooks_migrations` ledger (migration `0005_hooks_store.sql`) **panic on failure** via `new(...).expect` — the same `messages.db` holds Messaging and Feeds tables under disjoint ledgers.
+- `actor.rs`: actor state, listener generation, staged bind, offer routing. `registry.load()` (source inventory) and `registry.get_endpoint()` are warn-and-continue; the actor accepts requests with `loaded=false` and no endpoint. `StopServer` calls `registry.maintain()` but **retains the store** (no reopen or re-migrate); `StartServer` re-uses the existing store handle.
+- `listener.rs`: the in-process `axum` TCP server on a `SocketAddr` parsed numerically, HMAC-SHA256 signature verification over the raw body, body-limit enforcement at the handler (`DefaultBodyLimit::max(RECEIPT_SIZE_LIMIT_BYTES)`, 100 MB in `src/limits.rs`), 4 in-flight slots (semaphore), 30 s body and offer deadlines. The per-listener shutdown task uses a 5-second `tokio::time::timeout` before abort — a shutdown-timeout cap, not a fixed drain. **`application/x-www-form-urlencoded` is the only rejected content type** — there is no strict content-type allowlist, and `application/json` is the documented provider configuration. **TLS and external exposure are the embedding application's responsibility**; Hooks binds a plain TCP listener.
+- `intake.rs`: memory-only `VecDeque<HookReceipt>` capped at `INTAKE_CAPACITY = 64`. The offer channel is also capacity 64. No receipt is persisted. Offers are fenced by listener `generation`, source `version`, `secret_generation` and the `accepting` flag.
+- `management.rs`: `HooksSourceRegistry`, `ListenerState`, memory-only `SourceSecretState`. `version` advances in `update_source` and `advance_secret_versions` transactions. A source is `available` only when server running, endpoint configured, listener bound, source enabled, and secret supplied.
+- `database.rs`: `hooks_sources` and `hooks_endpoint` (single-row) tables; `advance_secret_versions` atomically fences every source using a rotated reference.
+- `messages.rs`: every request is `#[privileged]`; Hooks has no public bus surface. `SupplySecretInput.secret` is `Zeroizing<String>`, skipped on serialize, redacted in `Debug`.
+- `flow.rs`: registers the `webhook` adapter kind against `HookTriggerConfig { source_id }` (validates non-nil UUID). The application calls `register_hooks_triggers(&mut registry)` — Hooks does not read Flow's trigger inventory.
+- `types.rs`: `HookProvider::GitHub` (wire value `"github"`), `HookEventKind::PullRequestOpened`, `HookReceipt`, `HookLookup`, `HookDiscovery`. `HookLookup::Found { available, version }` is a claim-time fact; it is not a promise that the next delivery will succeed.
+
+**Delivery response semantics.** Path `POST /hooks/{source_id}` (`hooks_delivery_path`); required headers `x-hub-signature-256: sha256=<64 hex>`, `x-github-event`, `x-github-delivery` (UUID, parsed; non-UUID rejected); repository and PR number come from the body, the delivery id is correlation only (authenticity comes from the HMAC over the body, not the header). `204` is the accepted-authenticated response — returned both for qualifying deliveries that are admitted and for authenticated-but-ignored events (ping, wrong action, wrong repo); it is not returned for bad signatures or unavailable sources. `401` invalid or missing signature. `404` source unknown or unavailable (disabled, missing secret, not in snapshot). `408` body read timed out (`BODY_DEADLINE`). `409` stale offered configuration — the listener's source/snapshot generation moved between verification and admission. `413` body or serialized receipt exceeds `RECEIPT_SIZE_LIMIT_BYTES`. `503` closed intake, full intake (count bound 64), handler-saturation (no in-flight permit), or retired listener observed at request entry. `504` offer reply channel lapsed — admission is uncertain; the receipt may still have been admitted.
+
+### Crate exports
+
+See `src/lib.rs` for the authoritative Hooks surface. Hooks has no credential surface and no dispatchers (every op is privileged).
 
 ## Scope-local rules
 
@@ -152,6 +182,8 @@ Messaging tests live in `src/messaging/actor/tests.rs` (actor + nested types tes
 ## Commands and related docs
 
 - `direnv exec . cargo test --package aves-tyto`
-- [Tyto Credential Supply](../../docs/architecture/tyto/credentials.md), [Tyto Connection](../../docs/architecture/tyto/connection.md), [Tyto Subscriptions](../../docs/architecture/tyto/subscriptions.md), [Tyto Send](../../docs/architecture/tyto/send.md)
+- [Tyto Credential Supply](../../docs/architecture/tyto/credentials.md), [Tyto Connection](../../docs/architecture/tyto/connection.md), [Tyto Subscriptions](../../docs/architecture/tyto/subscriptions.md), [Tyto Send](../../docs/architecture/tyto/send.md), [Tyto Hooks](../../docs/architecture/tyto/hooks.md)
 - [Tyto Feeds Architecture](../../docs/architecture/tyto/feeds.md), [Using Feeds](../../docs/guides/using-feeds.md)
+- [Using External Routine Receipts](../../docs/guides/using-external-routine-receipts.md)
 - [Messaging Send and Persistence](../../docs/concepts/messaging-send-and-persistence.md)
+- Hooks tests live in `src/hooks/actor/tests.rs` and `src/hooks/listener/tests.rs`; `management.rs`, `flow.rs`, `types.rs`, `messages.rs` and `intake.rs` carry inline `#[cfg(test)]` modules.

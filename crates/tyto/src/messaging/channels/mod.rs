@@ -23,6 +23,26 @@ pub(super) const CHANNEL_MESSAGE_BUFFER_SIZE: usize = 100;
 
 pub(super) type MessagingPluginHandle = Arc<Mutex<Box<dyn MessagingPlugin>>>;
 
+/// A routine filter contains a provider-specific invalid sender or channel form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProviderFormError {
+    Sender { reason: String },
+    Channel { reason: String },
+}
+
+/// Validate provider filter forms without authenticating any sender.
+pub(crate) fn validate_routine_forms(
+    provider: ListenerType,
+    subscribed_channels: Option<&[String]>,
+    allowed_senders: &[String],
+) -> Result<(), ProviderFormError> {
+    match provider {
+        ListenerType::Email => email::validate_routine_forms(subscribed_channels, allowed_senders),
+        ListenerType::Slack => slack::validate_routine_forms(subscribed_channels, allowed_senders),
+        ListenerType::Telegram => telegram::validate_routine_forms(subscribed_channels, allowed_senders),
+    }
+}
+
 /// A raw provider delivery captured at ingress plus its optional normalized projection.
 #[derive(Debug, Clone)]
 pub(super) struct InboundEvent {
@@ -128,5 +148,59 @@ pub(super) fn for_kind(kind: ListenerType) -> Box<dyn MessagingPlugin> {
         ListenerType::Email => Box::new(email::EmailPlugin::default()),
         ListenerType::Slack => Box::new(slack::SlackPlugin::default()),
         ListenerType::Telegram => Box::new(telegram::TelegramPlugin::default()),
+    }
+}
+
+#[cfg(test)]
+mod routine_form_tests {
+    use super::{ListenerType, ProviderFormError, validate_routine_forms};
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn validates_provider_forms_and_classifies_refusals() {
+        assert!(
+            validate_routine_forms(
+                ListenerType::Email,
+                Some(&strings(&["INBOX"])),
+                &strings(&["a@example.com"])
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_routine_forms(ListenerType::Email, None, &strings(&["not-an-address"])),
+            Err(ProviderFormError::Sender { .. })
+        ));
+        assert!(matches!(
+            validate_routine_forms(ListenerType::Email, Some(&strings(&["  "])), &[]),
+            Err(ProviderFormError::Channel { .. })
+        ));
+        assert!(validate_routine_forms(ListenerType::Slack, Some(&strings(&["C123"])), &strings(&["U123"])).is_ok());
+        assert!(matches!(
+            validate_routine_forms(ListenerType::Slack, Some(&strings(&[" "])), &[]),
+            Err(ProviderFormError::Channel { .. })
+        ));
+        assert!(matches!(
+            validate_routine_forms(ListenerType::Slack, None, &strings(&[" "])),
+            Err(ProviderFormError::Sender { .. })
+        ));
+        assert!(
+            validate_routine_forms(
+                ListenerType::Telegram,
+                Some(&strings(&["-123"])),
+                &strings(&["123", "@alice", "alice_1"])
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_routine_forms(ListenerType::Telegram, Some(&strings(&["chat"])), &[]),
+            Err(ProviderFormError::Channel { .. })
+        ));
+        assert!(matches!(
+            validate_routine_forms(ListenerType::Telegram, None, &strings(&["@"])),
+            Err(ProviderFormError::Sender { .. })
+        ));
     }
 }

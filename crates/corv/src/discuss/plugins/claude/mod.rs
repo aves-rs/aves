@@ -109,8 +109,7 @@ impl DiscussAgentPlugin for ClaudePlugin {
     fn billing_semantics(&self) -> BillingCategorySemantics {
         BillingCategorySemantics {
             guaranteed_categories: BILLING_INPUT | BILLING_OUTPUT | BILLING_TOTAL,
-            input_includes_cache: Some(false),
-            output_excludes_thought: false,
+            input_includes_cache: Some(true),
         }
     }
 

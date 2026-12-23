@@ -1,7 +1,7 @@
 ---
 title: Aves Auth Domain Architecture
 type: architecture
-updated: 2026-10-23
+updated: 2026-12-23
 references:
   - crates/aves/src/auth/mod.rs
   - crates/aves/src/auth/actor.rs
@@ -48,6 +48,7 @@ Auth declares **only** privileged sudo operations in its `aves::domain!` declara
 - **Keyring service namespace** is supplied via `RuntimeOptions.keyring_service_namespace`. Aves never hard-codes the application name. Empty namespace is rejected at boot.
 - **Load-or-create:** the `iroh::SecretKey` loads on first boot; if no entry exists, it creates one. This is a read-then-write sequence, not an atomic operation; concurrent first-boot processes may race and create multiple keys, with the last write winning. The key survives restarts and uses zeroizing private-byte carriers.
 - **Issuer material:** derives the canonical `iroh::PublicKey` Display identity as the issuer string plus its 32 public bytes as verification material. The bus stores accepted issuers as a vector; this pass inserts only the local machine issuer.
+- **Store selection:** on Linux with the default `keyring` feature, Aves registers the `zbus-secret-service-keyring-store` 2.x store itself, unless the application already set a default store. `keyring` 4.2 bundles the 1.x store, whose credentials would not match the type Aves uses to set the display label. Android and iOS also register their store directly; other builds let `keyring` choose.
 - **Mock keyring store:** `MachineIdentityKeyring::new_mock` uses `keyring_core::mock::Store` for deterministic tests, avoiding OS-keyring variance across platforms.
 
 ## JWT contract

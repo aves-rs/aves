@@ -11,13 +11,13 @@ use std::{
 
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, ArchiveSessionRequest, AudioContent, AuthCapabilities, AuthMethod, AuthStatusRequest,
-    CancelNotification, ClientCapabilities, CloseSessionRequest, ContentBlock, CreateElicitationRequest,
-    CreateElicitationResponse, DeleteSessionRequest, ElicitationAction, ElicitationCapabilities,
-    ElicitationFormCapabilities, ElicitationScope, ImageContent, InitializeRequest, LoadSessionRequest, McpServer,
-    Meta, NewSessionRequest, NewSessionResponse, PromptRequest, RequestPermissionRequest, RequestPermissionResponse,
-    ResourceLink, SessionConfigOptionValue, SessionId, SessionInfo, SessionOptionsRequest,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, SubagentCapabilities, SystemPrompt, TextContent,
-    UnarchiveSessionRequest,
+    CancelNotification, ClientCapabilities, ClientSessionCapabilities, CloseSessionRequest, ContentBlock,
+    CreateElicitationRequest, CreateElicitationResponse, DeleteSessionRequest, ElicitationAction,
+    ElicitationCapabilities, ElicitationFormCapabilities, ElicitationScope, ImageContent, InitializeRequest,
+    LoadSessionRequest, McpServer, Meta, NewSessionRequest, NewSessionResponse, PromptRequest,
+    RequestPermissionRequest, RequestPermissionResponse, ResourceLink, SessionConfigOptionValue, SessionId,
+    SessionInfo, SessionOptionsRequest, SetSessionConfigOptionRequest, SetSessionModeRequest, SubagentCapabilities,
+    SystemPrompt, TextContent, TokenUsageCapabilities, UnarchiveSessionRequest,
 };
 // The protocol version is crate-level; v1::schema does not re-export it.
 use agent_client_protocol::schema::ProtocolVersion;
@@ -574,6 +574,7 @@ pub fn initialize_request() -> InitializeRequest {
     let capabilities = ClientCapabilities::new()
         .auth(AuthCapabilities::new().terminal(true))
         .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()))
+        .session(ClientSessionCapabilities::new().token_usage(TokenUsageCapabilities::new()))
         .subagents(SubagentCapabilities::new())
         .meta(meta);
     InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities)

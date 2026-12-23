@@ -74,7 +74,16 @@ impl MachineIdentityKeyring {
     }
 
     fn initialize_store() -> Result<(), AvesAuthError> {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        // Registered here, not by `keyring`, so credentials downcast to this crate's `Wrapper`.
+        #[cfg(all(target_os = "linux", feature = "keyring"))]
+        if keyring_core::get_default_store().is_none() {
+            keyring_core::set_default_store(zbus_secret_service_keyring_store::Store::new()?);
+        }
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "ios",
+            all(target_os = "linux", feature = "keyring")
+        )))]
         if keyring_core::get_default_store().is_none() {
             keyring::v1::Entry::store_status()
                 .as_ref()

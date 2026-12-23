@@ -1,7 +1,7 @@
 ---
 title: Discuss Accepted Limits
 type: concept
-updated: 2026-11-17
+updated: 2026-12-23
 references:
   - crates/corv/src/discuss/usage.rs
   - crates/corv/src/discuss/reports.rs
@@ -27,6 +27,7 @@ or re-raises them as new findings. Each entry states the current behaviour, not 
   the abort stay recorded.
 - **A cancelled turn's late response is credited to the next turn.** After cancelling
   turn A and sending turn B, A's late `PromptResponse` or turn boundary finalizes B.
+  A's late `token_usage` updates are likewise added to B.
   B's real usage is lost and B is recorded as cancelled.
 - **A reconnect can drop one ledger row.** The turn ordinal is read from the ledger when
   the session spawns. A reconnect inside the previous worker's persistence-drain window
@@ -54,9 +55,8 @@ or re-raises them as new findings. Each entry states the current behaviour, not 
 
 ## Test coverage
 
-- `pricing.rs`, `reports.rs`, `usage.rs`, `allowance.rs`, `assets.rs`,
-  `asset_sources.rs`, `identity.rs`, `session_turns.rs`, `teams.rs`, and `worker.rs` carry
-  no owner-local unit tests.
+- `reports.rs`, `allowance.rs`, `assets.rs`, `asset_sources.rs`, `identity.rs`,
+  `session_turns.rs`, and `teams.rs` carry no owner-local unit tests.
 - The URL-import skill path is not covered: `complete_custom_import` is exercised only
   with an agent, so the stale-skill-file cleanup never runs in a test. The
   `prepare_custom_import` / `start_custom_import` / `finish_custom_import` spawn and

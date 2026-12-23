@@ -61,8 +61,6 @@ pub(super) const BILLING_TOTAL: u8 = 1 << 5;
 pub(super) struct BillingCategorySemantics {
     pub guaranteed_categories: u8,
     pub input_includes_cache: Option<bool>,
-    /// Whether reported output omits thought tokens, which are then charged at the output rate.
-    pub output_excludes_thought: bool,
 }
 
 impl BillingCategorySemantics {

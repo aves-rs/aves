@@ -31,6 +31,21 @@ pub(super) struct ModelUsage {
     pub total_tokens: Option<u64>,
 }
 
+impl ModelUsage {
+    /// Add another model call's counts. A headline count stays known only while every call reports it;
+    /// the optional parts add up whatever was reported.
+    fn add_call(&mut self, call: &Self) {
+        let whole = |a: Option<u64>, b: Option<u64>| a.zip(b).map(|(a, b)| a.saturating_add(b));
+        let part = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).reduce(u64::saturating_add);
+        self.input_tokens = whole(self.input_tokens, call.input_tokens);
+        self.output_tokens = whole(self.output_tokens, call.output_tokens);
+        self.total_tokens = whole(self.total_tokens, call.total_tokens);
+        self.thought_tokens = part(self.thought_tokens, call.thought_tokens);
+        self.cached_read_tokens = part(self.cached_read_tokens, call.cached_read_tokens);
+        self.cached_write_tokens = part(self.cached_write_tokens, call.cached_write_tokens);
+    }
+}
+
 /// Bounded, normalized evidence; raw provider metadata is never retained.
 #[derive(Clone, Debug)]
 pub(super) struct DiscussUsageEvidence {
@@ -54,7 +69,7 @@ pub(super) enum UsageCaptureEvent<'a> {
 /// Standard ACP capture shared by every provider.
 pub(super) fn capture_standard_usage(event: &UsageCaptureEvent<'_>) -> Option<DiscussUsageEvidence> {
     let mut evidence = DiscussUsageEvidence {
-        source: DiscussUsageEvidenceSource::Response,
+        source: DiscussUsageEvidenceSource::TokenUsage,
         models: Vec::new(),
         context_used_tokens: None,
         context_window_tokens: None,
@@ -64,12 +79,12 @@ pub(super) fn capture_standard_usage(event: &UsageCaptureEvent<'_>) -> Option<Di
         turn_correlatable: false,
     };
     match event {
-        UsageCaptureEvent::PromptResponse(response) => {
-            let usage = response.usage.as_ref()?;
+        UsageCaptureEvent::Update(SessionUpdate::TokenUsage(update)) => {
+            let usage = &update.usage;
             evidence.models.push(ModelUsage {
-                model_id: None,
-                input_tokens: Some(usage.input_tokens),
-                output_tokens: Some(usage.output_tokens),
+                model_id: update.model.clone(),
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
                 thought_tokens: usage.thought_tokens,
                 cached_read_tokens: usage.cached_read_tokens,
                 cached_write_tokens: usage.cached_write_tokens,
@@ -189,7 +204,7 @@ impl UsageTurnAccumulator {
             harness_cost_kind: None,
             usage_is_incomplete: false,
             cost_is_partial: false,
-            evidence_source: DiscussUsageEvidenceSource::Response,
+            evidence_source: DiscussUsageEvidenceSource::TokenUsage,
             evidence_json: None,
             created_at_ms: now,
         };
@@ -280,7 +295,7 @@ fn priority(source: DiscussUsageEvidenceSource) -> u8 {
     match source {
         DiscussUsageEvidenceSource::ResponseMeta => 3,
         DiscussUsageEvidenceSource::Complete => 2,
-        DiscussUsageEvidenceSource::Response => 1,
+        DiscussUsageEvidenceSource::TokenUsage | DiscussUsageEvidenceSource::Response => 1,
     }
 }
 
@@ -291,6 +306,10 @@ fn assemble(active: &ActiveTurn) -> (DiscussTurnRecord, Vec<DiscussModelUsageEnt
     if let Some(first) = sources.first() {
         turn.evidence_source = first.source;
     }
+    // A provider's own turn total already contains the calls `token_usage` reports one by one.
+    let has_turn_total = sources
+        .iter()
+        .any(|item| item.source != DiscussUsageEvidenceSource::TokenUsage && !item.models.is_empty());
     let mut models: Vec<ModelUsage> = Vec::new();
     for evidence in sources {
         turn.usage_is_incomplete |= evidence.usage_is_incomplete;
@@ -302,6 +321,10 @@ fn assemble(active: &ActiveTurn) -> (DiscussTurnRecord, Vec<DiscussModelUsageEnt
             turn.harness_cost_currency = Some(currency.clone());
             turn.harness_cost_kind = Some(*kind);
         }
+        let per_call = evidence.source == DiscussUsageEvidenceSource::TokenUsage;
+        if per_call && has_turn_total {
+            continue;
+        }
         for model in &evidence.models {
             let mut model = model.clone();
             if model.model_id.is_none() {
@@ -311,6 +334,10 @@ fn assemble(active: &ActiveTurn) -> (DiscussTurnRecord, Vec<DiscussModelUsageEnt
                 .iter_mut()
                 .find(|item| item.model_id == model.model_id)
             {
+                if per_call {
+                    existing.add_call(&model);
+                    continue;
+                }
                 existing.input_tokens = existing.input_tokens.or(model.input_tokens);
                 existing.output_tokens = existing.output_tokens.or(model.output_tokens);
                 existing.thought_tokens = existing.thought_tokens.or(model.thought_tokens);
@@ -354,4 +381,87 @@ fn assemble(active: &ActiveTurn) -> (DiscussTurnRecord, Vec<DiscussModelUsageEnt
         })
         .collect();
     (turn, entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use agent_client_protocol::v1::schema::{TokenUsage, Usage};
+
+    use super::*;
+
+    fn call(model: Option<&str>, usage: Usage) -> DiscussUsageEvidence {
+        let update = SessionUpdate::TokenUsage(TokenUsage::new(usage).model(model.map(str::to_owned)));
+        capture_standard_usage(&UsageCaptureEvent::Update(&update)).expect("token usage is evidence")
+    }
+
+    async fn finished(evidence: Vec<DiscussUsageEvidence>) -> (DiscussTurnRecord, Vec<DiscussModelUsageEntry>) {
+        let (queue, mut jobs) = mpsc::channel(4);
+        let mut usage = UsageTurnAccumulator::new("session".to_owned(), "provider".to_owned(), 0);
+        usage.dispatch(Some("selected".to_owned()));
+        for item in evidence {
+            usage.capture(item, &queue).await;
+        }
+        usage
+            .finish(DiscussCompletionKind::Completed, None, &queue)
+            .await;
+        let Some(PersistenceJob::UsageTurn { turn, entries }) = jobs.recv().await else {
+            panic!("finish queues one usage turn");
+        };
+        (turn, entries)
+    }
+
+    #[tokio::test]
+    async fn token_usage_adds_up_model_calls_per_model() {
+        let (turn, entries) = finished(vec![
+            call(
+                None,
+                Usage::new(110)
+                    .input_tokens(100)
+                    .output_tokens(10)
+                    .cached_read_tokens(60),
+            ),
+            call(None, Usage::new(230).input_tokens(200).output_tokens(30)),
+            call(Some("other"), Usage::new(7).input_tokens(5).output_tokens(2)),
+        ])
+        .await;
+
+        assert_eq!(turn.evidence_source, DiscussUsageEvidenceSource::TokenUsage);
+        assert_eq!(entries.len(), 2);
+        let selected = entries
+            .iter()
+            .find(|entry| entry.model_id.as_deref() == Some("selected"))
+            .expect("calls without a model use the turn's model");
+        assert_eq!(selected.input_tokens, Some(300));
+        assert_eq!(selected.output_tokens, Some(40));
+        assert_eq!(selected.total_tokens, Some(340));
+        assert_eq!(selected.cached_read_tokens, Some(60));
+        assert_eq!(selected.thought_tokens, None);
+    }
+
+    #[tokio::test]
+    async fn a_call_without_an_input_count_leaves_the_turn_input_unknown() {
+        let (_, entries) = finished(vec![
+            call(None, Usage::new(110).input_tokens(100).output_tokens(10)),
+            call(None, Usage::new(50)),
+        ])
+        .await;
+
+        assert_eq!(entries[0].input_tokens, None);
+        assert_eq!(entries[0].total_tokens, Some(160));
+    }
+
+    #[tokio::test]
+    async fn a_provider_turn_total_replaces_per_call_counts() {
+        let mut total = call(Some("billed"), Usage::new(110).input_tokens(100).output_tokens(10));
+        total.source = DiscussUsageEvidenceSource::ResponseMeta;
+        let (_, entries) = finished(vec![
+            call(None, Usage::new(110).input_tokens(100).output_tokens(10)),
+            total,
+        ])
+        .await;
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].model_id.as_deref(), Some("billed"));
+        assert_eq!(entries[0].total_tokens, Some(110));
+    }
 }

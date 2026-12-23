@@ -38,9 +38,11 @@ aves-kea = { path = "../kea", version = "=0.50.0" }  # needed for "save to" func
 # external
 async-imap = { workspace = true }
 async-trait = { workspace = true }
+axum = { workspace = true }
 chrono = { workspace = true }
 dom_smoothie = { workspace = true }
 feed-rs = { workspace = true }
+hmac = { workspace = true }
 htmd = { workspace = true }
 lettre = { workspace = true }
 mail-parser = { workspace = true }

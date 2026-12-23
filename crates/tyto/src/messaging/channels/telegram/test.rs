@@ -588,6 +588,22 @@ mod helpers {
     };
 
     #[test]
+    fn routine_sender_requires_canonical_numeric_id_or_username() {
+        use super::super::helpers::validate_routine_forms;
+        use crate::messaging::channels::ProviderFormError;
+
+        for sender in ["+42", "0042", "@42", "18446744073709551616"] {
+            assert!(matches!(
+                validate_routine_forms(None, &[sender.to_owned()]),
+                Err(ProviderFormError::Sender { reason }) if reason.contains("canonical decimal")
+            ));
+        }
+        for sender in ["42", "alice", "@alice", "alice_1", "0"] {
+            assert!(validate_routine_forms(None, &[sender.to_owned()]).is_ok(), "{sender}");
+        }
+    }
+
+    #[test]
     fn permission_keyboard_carries_decodable_approve_and_deny_payloads() {
         let request_id = SpectaUuid(Uuid::nil());
         let keyboard = serde_json::to_value(permission_keyboard(request_id)).unwrap();

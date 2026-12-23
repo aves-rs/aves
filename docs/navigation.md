@@ -1,7 +1,7 @@
 ---
 title: Aves Engineering Navigation
 type: reference
-updated: 2026-12-14
+updated: 2026-12-23
 references:
   - AGENTS.md
   - crates/aves/AGENTS.md
@@ -43,9 +43,10 @@ Start with the nearest `AGENTS.md`; use this index to load only the relevant sup
 | [Knowledge Domain](architecture/kea/knowledge-domain.md) | Notes, Data and Canvas |
 | [Tyto Credentials](architecture/tyto/credentials.md) | Credential supply boundary |
 | [Tyto Connection](architecture/tyto/connection.md) | Provider connections and inflows |
-| [Tyto Subscriptions](architecture/tyto/subscriptions.md) | Inbound triggers and reconciliation |
+| [Tyto Subscriptions](architecture/tyto/subscriptions.md) | Inbound triggers, reconciliation and routine side branch |
 | [Tyto Send](architecture/tyto/send.md) | Outbound provider delivery |
 | [Tyto Feeds](architecture/tyto/feeds.md) | RSS/Atom polling, fetch policy, identity, enrichment, retention and Flow dispatch |
+| [Tyto Hooks](architecture/tyto/hooks.md) | In-process webhook listener, receipt intake and Flow binding |
 
 ## Concepts
 
@@ -82,6 +83,7 @@ Start with the nearest `AGENTS.md`; use this index to load only the relevant sup
 | [Using Shell Nodes](guides/using-shell-nodes.md) | Running host shell commands from a Flow node |
 | [Stale Named References](guides/stale-named-references.md) | Diagnosing missing Tyto connections |
 | [Using Feeds](guides/using-feeds.md) | Registering feeds, reading items, Feeds Flow triggers and troubleshooting |
+| [Using External Routine Receipts](guides/using-external-routine-receipts.md) | Draining Hooks webhook receipts and Messaging routine receipts |
 
 ## External Documentation Cache
 

@@ -11,6 +11,7 @@ use aves::bus::BusRpcContext;
 use aves::utils::uuid::SpectaUuid;
 
 use super::domain::MessagingDomain;
+use super::routine::{RoutineReceipt, RoutineRegistration, RoutineRegistrationReport};
 use super::types::{
     ConnectionRecord, ConnectionTransport, EditConnection, MessagingCredentials, MessagingError, MessagingSendReceipt,
     MessagingSenderConfig, NewConnection, NormalizedMessage,
@@ -41,6 +42,26 @@ pub enum MessagingRequestPayload {
     /// Remove one credential from Tyto's memory-only store.
     #[privileged(reason = "Enclave-owned messaging credential removal")]
     RemoveCredential { credential_id: SpectaUuid },
+
+    /// Add application-owned routine intent.
+    #[privileged(reason = "Application-owned routine registration")]
+    AddRoutineRegistration { registration: RoutineRegistration },
+
+    /// Update application-owned routine intent.
+    #[privileged(reason = "Application-owned routine registration")]
+    UpdateRoutineRegistration { registration: RoutineRegistration },
+
+    /// Remove application-owned routine intent.
+    #[privileged(reason = "Application-owned routine registration")]
+    RemoveRoutineRegistration { routine_id: String },
+
+    /// Re-admit desired routine registrations.
+    #[privileged(reason = "Application-owned routine registration")]
+    RefreshRoutineRegistrations,
+
+    /// Take pending routine receipts.
+    #[privileged(reason = "Application-owned routine receipt consumption")]
+    TakeRoutineReceipts { count: u32 },
 
     /// Lists all persisted messaging connections.
     #[operation(name = "listConnections", kind = "query", response = ConnectionsOutput, response_variant = "Connections")]
@@ -88,6 +109,10 @@ pub enum MessagingRequestPayload {
     /// Stops every active subscription listener without deleting persisted subscriptions.
     #[operation(name = "stopServer", kind = "mutation", response = SuccessOutput, response_variant = "Success")]
     StopServer,
+
+    /// Re-admit routine registrations after a Flow trigger change.
+    #[serde(skip)]
+    TriggersChanged,
 }
 
 #[aves::bus_responses]
@@ -125,6 +150,17 @@ pub enum MessagingResponse {
 
     /// JSON Schema for the selected provider's outbound message metadata.
     SendMetadataSchema { schema: Value },
+
+    /// Pinned filter identity for an added registration.
+    RoutineRegistrationAdded { snapshot_id: SpectaUuid },
+    /// Pinned filter identity for an updated registration.
+    RoutineRegistrationUpdated { snapshot_id: SpectaUuid },
+    /// Confirmation that a registration was removed.
+    RoutineRegistrationRemoved,
+    /// Current admission results for desired registrations.
+    RoutineRegistrationsRefreshed { report: RoutineRegistrationReport },
+    /// Pending receipts removed from the intake.
+    RoutineReceiptsTaken { receipts: Vec<RoutineReceipt> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

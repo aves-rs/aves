@@ -1,6 +1,9 @@
 use aves::bus::{BusRpcContext, EventBus};
 use aves::config::BootDirectories;
-use aves::flow::{FlowTriggerSourceService, NodeRegistrationSupply, TriggerRegistrationError, TriggerRegistry};
+use aves::flow::{
+    FlowBroadcast, FlowTriggerRecord, FlowTriggerSourceService, NodeRegistrationSupply, TriggerRegistrationError,
+    TriggerRegistry,
+};
 use aves::runtime::{
     ConstructionFacade, DomainCallbacks, DomainDescriptorFactory, DomainFuture, ServicePublisher, ServiceReader,
     dispatch_lifecycle_request,
@@ -8,19 +11,37 @@ use aves::runtime::{
 
 use super::handle::new as new_handle;
 use super::messages::{
-    MessagingBroadcast, MessagingPrivilegedRemoveCredential, MessagingPrivilegedSupplyCredential, MessagingRequest,
-    MessagingRequestPayload, MessagingResponse, MessagingSudoServicePrivilegeMapping, RemoveCredentialInput,
-    SuccessOutput, SupplyCredentialInput,
+    AddRoutineRegistrationInput, MessagingBroadcast, MessagingPrivilegedAddRoutineRegistration,
+    MessagingPrivilegedRefreshRoutineRegistrations, MessagingPrivilegedRemoveCredential,
+    MessagingPrivilegedRemoveRoutineRegistration, MessagingPrivilegedSupplyCredential,
+    MessagingPrivilegedTakeRoutineReceipts, MessagingPrivilegedUpdateRoutineRegistration, MessagingRequest,
+    MessagingRequestPayload, MessagingResponse, MessagingSudoServicePrivilegeMapping, RefreshRoutineRegistrationsInput,
+    RemoveCredentialInput, RemoveRoutineRegistrationInput, RoutineReceiptsTakenOutput, RoutineRegistrationAddedOutput,
+    RoutineRegistrationRemovedOutput, RoutineRegistrationUpdatedOutput, RoutineRegistrationsRefreshedOutput,
+    SuccessOutput, SupplyCredentialInput, TakeRoutineReceiptsInput, UpdateRoutineRegistrationInput,
 };
 use super::types::{MessagingError, SubscriptionTriggerConfig};
 
 pub(super) const SUBSCRIPTION_TRIGGER_ADAPTER_KIND: &str = "messaging";
+
+pub(super) fn is_connection_trigger(trigger: &FlowTriggerRecord, connection_id: &str) -> bool {
+    trigger.adapter_kind == SUBSCRIPTION_TRIGGER_ADAPTER_KIND
+        && trigger
+            .adapter_config
+            .get("connection_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(connection_id)
+}
+
+/// Flow adapter kind for application-owned routine message bindings.
+pub const ROUTINE_TRIGGER_ADAPTER_KIND: &str = "messaging_routine";
 
 /// Inbound channel runtime composed independently of the application's root broadcast.
 pub struct MessagingDomain;
 
 pub(super) struct MessagingKernelServices {
     pub(super) runtime: ServicePublisher<dyn MessagingRuntimeService>,
+    pub(super) routine: ServicePublisher<dyn MessagingRoutineService>,
     pub(super) flows: ServiceReader<dyn FlowTriggerSourceService>,
 }
 
@@ -37,6 +58,14 @@ aves::domain! {
         RemoveCredential => Success,
     }
 
+    pub service MessagingRoutineService {
+        AddRoutineRegistration => RoutineRegistrationAdded,
+        UpdateRoutineRegistration => RoutineRegistrationUpdated,
+        RemoveRoutineRegistration => RoutineRegistrationRemoved,
+        RefreshRoutineRegistrations => RoutineRegistrationsRefreshed,
+        TakeRoutineReceipts => RoutineReceiptsTaken,
+    }
+
     outbound MessagingResponse => MessagingBroadcast {
         SubscriptionTrigger => Trigger,
         ChannelMessage { body, metadata } => ChannelMessage { body, metadata },
@@ -49,6 +78,7 @@ impl<Root> DomainDescriptorFactory<EventBus<Root>> for MessagingDomain
 where
     Root: Clone + Send + 'static,
     MessagingBroadcast: Into<Root> + Clone + Send + 'static,
+    FlowBroadcast: TryFrom<Root>,
 {
     /// Builds the handler at construction and routes start/stop through Aves lifecycle requests.
     fn callbacks() -> DomainCallbacks<EventBus<Root>> {
@@ -58,6 +88,7 @@ where
         where
             Root: Clone + Send + 'static,
             MessagingBroadcast: Into<Root> + Clone + Send + 'static,
+            FlowBroadcast: TryFrom<Root>,
         {
             let context = facade.root_context().clone();
             let directories = facade.reader::<BootDirectories>();
@@ -69,6 +100,7 @@ where
 
             let services = MessagingKernelServices {
                 runtime: facade.publisher(),
+                routine: facade.publisher(),
                 flows: facade.reader(),
             };
 
@@ -113,5 +145,20 @@ pub fn messaging_trigger_registry() -> TriggerRegistry {
             Ok(())
         })
         .expect("subscription trigger configuration registers once");
+    registry
+        .register_configuration::<SubscriptionTriggerConfig, _>(ROUTINE_TRIGGER_ADAPTER_KIND, |configuration| {
+            if configuration.connection_id.0.is_nil() {
+                return Err(TriggerRegistrationError::InvalidConfiguration {
+                    reason: "a non-nil connection UUID is required",
+                });
+            }
+            if configuration.allowed_senders.is_empty() {
+                return Err(TriggerRegistrationError::InvalidConfiguration {
+                    reason: "a nonempty sender allowlist is required",
+                });
+            }
+            Ok(())
+        })
+        .expect("routine trigger configuration registers once");
     registry
 }

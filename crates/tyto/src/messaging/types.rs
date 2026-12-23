@@ -22,6 +22,7 @@ use aves::utils::{bigint::SpectaBigInt, integers::IntegerCastError, uuid::Specta
 use super::channels::MessagingSubscription;
 use super::database::StoreError;
 use super::messages::{ListenerType, MessagingResponse};
+use super::routine::RoutineRefusal;
 
 /// Single-provider settings projected from one persisted connection.
 #[derive(Debug, Clone, Serialize, Deserialize, Type, JsonSchema, Default)]
@@ -660,6 +661,15 @@ impl PermissionButtonPayload {
 /// cross RPC boundaries without retaining raw external error types.
 #[derive(Error, Debug, Clone, Serialize, Deserialize, Type, JsonSchema, ErrorCode)]
 pub enum MessagingError {
+    /// The routine identity is already registered.
+    #[error("routine already exists: {routine_id}")]
+    RoutineAlreadyExists { routine_id: String },
+    /// The routine identity is not registered.
+    #[error("routine not found: {routine_id}")]
+    RoutineNotFound { routine_id: String },
+    /// Routine admission rejected the registration.
+    #[error("routine rejected: {reason:?}")]
+    RoutineRejected { reason: RoutineRefusal },
     /// The generated client could not acquire an admitted dispatch context.
     #[error("bus dispatch failed: {message}")]
     BusDispatch { message: String },

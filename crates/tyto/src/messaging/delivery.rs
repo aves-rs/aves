@@ -20,6 +20,7 @@ use kea::{
 use super::actor::{Actor, ActorInbound, SendCompletion};
 use super::channels::{InboundEvent, for_kind};
 use super::messages::MessagingResponse;
+use super::routine_runtime::{InflowIncarnation, offer_routine_copy};
 use super::types::{
     MessagingConfig, MessagingCredentials, MessagingError, MessagingSendError, MessagingSendReceipt,
     MessagingSenderConfig, NormalizedMessage, PersistencePolicy, persistence_identifier,
@@ -69,9 +70,14 @@ impl Actor {
 
     /// Persists the raw event before fan-out; persistence failure never blocks delivery.
     pub(super) async fn handle_inbound_delivery(&mut self, inbound: ActorInbound) {
-        let ActorInbound { connection_id, event } = inbound;
+        let ActorInbound {
+            connection_id,
+            incarnation,
+            event,
+        } = inbound;
         self.persist_inbound(&connection_id, &event).await;
-        self.fan_out_inbound(connection_id, event.normalized).await;
+        self.fan_out_inbound(connection_id, incarnation, event.normalized)
+            .await;
     }
 
     async fn persist_inbound(&mut self, connection_id: &SpectaUuid, event: &InboundEvent) {
@@ -144,7 +150,12 @@ impl Actor {
         }
     }
 
-    async fn fan_out_inbound(&mut self, connection_id: SpectaUuid, normalized: Option<NormalizedMessage>) {
+    async fn fan_out_inbound(
+        &mut self,
+        connection_id: SpectaUuid,
+        incarnation: InflowIncarnation,
+        normalized: Option<NormalizedMessage>,
+    ) {
         let Some(normalized) = normalized else { return };
         let Some(inflow) = self.inflows.get(&connection_id) else {
             return;
@@ -173,6 +184,9 @@ impl Actor {
         let mut subscribers = inflow.subscribers.lock().await;
         for trigger_id in closed {
             subscribers.remove(&trigger_id);
+        }
+        if inflow.incarnation == incarnation {
+            offer_routine_copy(&self.routines, connection_id, incarnation, &normalized);
         }
     }
 

@@ -6,6 +6,33 @@ use serde_json::{Value, json};
 use crate::messaging::messages::ListenerType;
 use crate::messaging::types::{MessagingSendError, MessagingSendErrorCode, NormalizedMessage};
 
+use super::super::ProviderFormError;
+
+/// Mailbox transport authentication does not authenticate the message's From header.
+pub(in crate::messaging::channels) fn validate_routine_forms(
+    channels: Option<&[String]>,
+    senders: &[String],
+) -> Result<(), ProviderFormError> {
+    for channel in channels.into_iter().flatten() {
+        if channel.trim().is_empty() {
+            return Err(ProviderFormError::Channel {
+                reason: "Email folder cannot be blank".into(),
+            });
+        }
+    }
+    for sender in senders {
+        let mailbox = parse_mailbox(sender).map_err(|_| ProviderFormError::Sender {
+            reason: "Email sender must be a bare email address".into(),
+        })?;
+        if mailbox.name.is_some() || mailbox.email.to_string() != *sender {
+            return Err(ProviderFormError::Sender {
+                reason: "Email sender must be a bare email address".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Projects a parsed email into the shared message representation.
 pub(super) fn normalize_update(raw: &[u8]) -> Option<NormalizedMessage> {
     let parser = MessageParser::default();

@@ -61,6 +61,7 @@ feed-rs = { version = "=3.1.0" }
 futures-util = { version = "=0.3.34" }
 gethostname = { version = "=1.1.0" }
 getrandom = { version = "=0.4.4" }
+hmac = { version = "=0.13.0" }
 hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "chacha", "getrandom", "hkdfsha2", "x25519"] }
 htmd = { version = "=0.8.0" }
 iroh = { version = "=1.7.0" }

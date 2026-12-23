@@ -19,7 +19,13 @@ use super::actor::{Actor, ActorInbound, ActorInteraction, Inflow, Listener, Prod
 use super::channels::{
     CHANNEL_MESSAGE_BUFFER_SIZE, InboundEvent, MessagingPluginHandle, MessagingSubscription, MessagingTask,
 };
+use super::domain::SUBSCRIPTION_TRIGGER_ADAPTER_KIND;
 use super::messages::MessagingResponse;
+use super::routine::{
+    RoutineAdmittedRegistration, RoutineRefusal, RoutineRefusedRegistration, RoutineRegistrationReport,
+};
+use super::routine_admission::{LiveConnectionState, admit_against_live_state};
+use super::routine_runtime::{InflowIncarnation, remove_routine_registration, replace_routine_registration};
 use super::types::{
     ConnectionTransport, MessagingCredentials, MessagingError, MessagingInteraction, NormalizedMessage,
     PersistencePolicy, SubscriptionTriggerConfig,
@@ -34,6 +40,7 @@ impl Actor {
 
         let desired = self.desired_connections().await?;
         let stale = self.reconcile_inflows(&desired);
+        self.reapply_routine_registrations().await;
         if let Some(triggers) = self.trigger_inventory().await {
             let desired = self.desired_listeners(triggers);
             self.remove_stale_listeners(&desired, &stale).await;
@@ -43,9 +50,139 @@ impl Actor {
         Ok(MessagingResponse::Success)
     }
 
+    pub(super) async fn reapply_routine_registrations(&mut self) -> RoutineRegistrationReport {
+        let mut report = RoutineRegistrationReport::default();
+        if !self.running {
+            self.routines.live.clear();
+            return self.refuse_desired_routines("server is stopped");
+        }
+
+        let connections = match self.store().await {
+            Ok(store) => store.list_connections().await.map_err(MessagingError::from),
+            Err(error) => Err(error),
+        };
+        let connections = match connections {
+            Ok(connections) => connections,
+            Err(error) => {
+                tracing::warn!(%error, "Could not read messaging connections for routine admission");
+                let report = self.refuse_desired_routines("connection store is unavailable");
+                for refusal in &report.refused {
+                    tracing::warn!(routine_id = %refusal.routine_id, reason = ?refusal.reason, "Routine registration refused");
+                }
+                return report;
+            }
+        };
+
+        let desired: Vec<_> = self
+            .routines
+            .desired
+            .iter()
+            .map(|(registration, snapshot, id)| (registration.clone(), snapshot.clone(), id))
+            .collect();
+        let removed: Vec<_> = self
+            .routines
+            .live
+            .keys()
+            .filter(|id| {
+                !desired
+                    .iter()
+                    .any(|(registration, _, _)| &registration.routine_id == *id)
+            })
+            .cloned()
+            .collect();
+        for id in removed {
+            remove_routine_registration(&mut self.routines, &id);
+        }
+
+        for (registration, snapshot, snapshot_id) in desired {
+            let routine_id = registration.routine_id.clone();
+            let connection = connections.iter().find(|connection| {
+                Uuid::parse_str(&connection.id).ok().map(SpectaUuid) == Some(registration.config.connection_id)
+            });
+            let current_provider = connection
+                .and_then(|connection| from_str::<ConnectionTransport>(&connection.transport_settings).ok())
+                .map(|transport| transport.provider());
+            let admission = admit_against_live_state(
+                &registration,
+                LiveConnectionState {
+                    connection,
+                    credentials: &self.credentials,
+                },
+            );
+            let result = match admission {
+                _ if current_provider.is_some_and(|provider| provider != snapshot.provider) => {
+                    Err(RoutineRefusal::Connection {
+                        provider: current_provider,
+                        reason: "connection provider changed since registration".to_owned(),
+                    })
+                }
+                Err(reason) => Err(reason),
+                Ok(_) => match self.inflows.get(&snapshot.connection_id) {
+                    None => Err(RoutineRefusal::Connection {
+                        provider: None,
+                        reason: "connection has no live inflow".to_owned(),
+                    }),
+                    Some(inflow) => {
+                        let provider = inflow.transport.provider();
+                        let incarnation = inflow.incarnation;
+                        let mut plugin = Actor::reconciliation_plugin(&inflow.transport);
+                        replace_routine_registration(
+                            &mut self.routines,
+                            plugin.as_mut(),
+                            provider,
+                            routine_id.clone(),
+                            snapshot.clone(),
+                            snapshot_id,
+                            incarnation,
+                        )
+                        .await
+                        .map_err(|error| RoutineRefusal::Connection {
+                            provider: Some(provider),
+                            reason: format!("could not start routine filter: {error}"),
+                        })
+                    }
+                },
+            };
+            match result {
+                Ok(()) => report.admitted.push(RoutineAdmittedRegistration {
+                    routine_id,
+                    snapshot_id,
+                    snapshot,
+                }),
+                Err(reason) => {
+                    tracing::warn!(%routine_id, ?reason, "Routine registration refused");
+                    remove_routine_registration(&mut self.routines, &routine_id);
+                    report
+                        .refused
+                        .push(RoutineRefusedRegistration { routine_id, reason });
+                }
+            }
+        }
+        report
+    }
+
+    fn refuse_desired_routines(&self, reason: &str) -> RoutineRegistrationReport {
+        RoutineRegistrationReport {
+            admitted: Vec::new(),
+            refused: self
+                .routines
+                .desired
+                .iter()
+                .map(|(registration, _, _)| RoutineRefusedRegistration {
+                    routine_id: registration.routine_id.clone(),
+                    reason: RoutineRefusal::Connection {
+                        provider: None,
+                        reason: reason.to_owned(),
+                    },
+                })
+                .collect(),
+        }
+    }
+
     async fn desired_connections(
         &mut self,
-    ) -> Result<HashMap<SpectaUuid, (ConnectionTransport, MessagingCredentials, u64, i64)>, MessagingError> {
+    ) -> Result<HashMap<SpectaUuid, (ConnectionTransport, MessagingCredentials, SpectaUuid, u64, i64)>, MessagingError>
+    {
         let connections = self.store().await?.list_connections().await?;
         let mut desired = HashMap::new();
         for connection in connections
@@ -84,7 +221,13 @@ impl Actor {
                 .unwrap_or_default();
             desired.insert(
                 connection_id,
-                (transport, credentials, generation, connection.retention_seconds),
+                (
+                    transport,
+                    credentials,
+                    credential_id,
+                    generation,
+                    connection.retention_seconds,
+                ),
             );
         }
         Ok(desired)
@@ -92,16 +235,17 @@ impl Actor {
 
     fn reconcile_inflows(
         &mut self,
-        desired: &HashMap<SpectaUuid, (ConnectionTransport, MessagingCredentials, u64, i64)>,
+        desired: &HashMap<SpectaUuid, (ConnectionTransport, MessagingCredentials, SpectaUuid, u64, i64)>,
     ) -> Vec<SpectaUuid> {
         let stale: Vec<_> = self
             .inflows
             .iter()
             .filter_map(|(id, inflow)| {
-                let Some((transport, _, generation, _)) = desired.get(id) else {
+                let Some((transport, _, credential_id, generation, _)) = desired.get(id) else {
                     return Some(*id);
                 };
-                (inflow.credential_generation != *generation
+                (inflow.credential_id != *credential_id
+                    || inflow.credential_generation != *generation
                     || to_value(&inflow.transport).ok() != to_value(transport).ok())
                 .then_some(*id)
             })
@@ -109,7 +253,7 @@ impl Actor {
         for id in &stale {
             self.inflows.remove(id);
         }
-        for (connection_id, (transport, credentials, generation, retention_seconds)) in desired {
+        for (connection_id, (transport, credentials, credential_id, generation, retention_seconds)) in desired {
             if let Some(inflow) = self.inflows.get_mut(connection_id) {
                 inflow.retention_seconds = *retention_seconds;
                 continue;
@@ -119,10 +263,12 @@ impl Actor {
                 *connection_id,
                 Inflow {
                     connection_id: *connection_id,
+                    incarnation: InflowIncarnation::new(),
                     retention_seconds: *retention_seconds,
                     plugin: Arc::new(Mutex::new(plugin)),
                     transport: transport.clone(),
                     credentials: credentials.clone(),
+                    credential_id: *credential_id,
                     credential_generation: *generation,
                     subscribers: Arc::new(Mutex::new(HashMap::new())),
                     task: None,
@@ -140,7 +286,7 @@ impl Actor {
         };
         match flows
             .list_source_triggers(ListSourceTriggersInput {
-                adapter_kind: "subscription".to_owned(),
+                adapter_kind: SUBSCRIPTION_TRIGGER_ADAPTER_KIND.to_owned(),
             })
             .await
         {
@@ -269,6 +415,7 @@ impl Actor {
                     inflow.credentials.clone(),
                     inflow.producer.clone(),
                     inflow.connection_id,
+                    inflow.incarnation,
                     self.ingress_tx.clone(),
                 )));
             }
@@ -281,6 +428,7 @@ impl Actor {
         credentials: MessagingCredentials,
         active: Arc<StdMutex<ProducerState>>,
         connection_id: SpectaUuid,
+        incarnation: InflowIncarnation,
         ingress_tx: mpsc::Sender<ProviderIngress>,
     ) {
         let settings = transport.messaging_config();
@@ -317,6 +465,7 @@ impl Actor {
                 &mut event_rx,
                 &mut inter_rx,
                 connection_id,
+                incarnation,
                 &ingress_tx,
                 &mut backoff,
             )
@@ -346,6 +495,7 @@ impl Actor {
         events: &mut mpsc::Receiver<InboundEvent>,
         interactions: &mut mpsc::Receiver<MessagingInteraction>,
         connection_id: SpectaUuid,
+        incarnation: InflowIncarnation,
         ingress_tx: &mpsc::Sender<ProviderIngress>,
         backoff: &mut RetryBackoff,
     ) -> bool {
@@ -360,7 +510,7 @@ impl Actor {
                 event = events.recv() => {
                     let Some(event) = event else { task.abort(); return false; };
                     backoff.reset();
-                    if ingress_tx.send(ProviderIngress::Message(ActorInbound { connection_id, event })).await.is_err() { task.abort(); return false; }
+                    if ingress_tx.send(ProviderIngress::Message(ActorInbound { connection_id, incarnation, event })).await.is_err() { task.abort(); return false; }
                 }
                 interaction = interactions.recv() => {
                     let Some(interaction) = interaction else { task.abort(); return false; };

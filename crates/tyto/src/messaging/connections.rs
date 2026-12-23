@@ -1,5 +1,5 @@
 use chrono::Utc;
-use serde_json::{Value, from_str, to_string};
+use serde_json::{from_str, to_string};
 use std::time::Duration;
 use tokio::spawn;
 use tokio::sync::oneshot;
@@ -14,6 +14,7 @@ use aves::utils::uuid::SpectaUuid;
 
 use super::actor::Actor;
 use super::database::MessagingConnection;
+use super::domain::is_connection_trigger;
 use super::messages::{ListenerType, MessagingResponse, SubscriptionRow};
 use super::types::{
     ConnectionRecord, ConnectionTransport, EditConnection, MessagingError, NewConnection, RetentionDuration,
@@ -177,12 +178,7 @@ impl Actor {
                     {
                         Ok(output) => {
                             for trigger in output.triggers {
-                                if trigger.adapter_kind == "subscription"
-                                    && trigger
-                                        .adapter_config
-                                        .get("connection_id")
-                                        .and_then(Value::as_str)
-                                        == Some(connection_id)
+                                if is_connection_trigger(&trigger, connection_id)
                                     && let Err(error) = dispatch_delete_flow_trigger(
                                         &self.knowledge_context,
                                         DeleteFlowTriggerInput {

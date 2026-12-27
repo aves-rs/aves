@@ -118,8 +118,8 @@ impl From<SavedResetError> for SubscriptionError {
                 last_reset_at_ms: last_reset_at.timestamp_millis(),
             },
             SavedResetError::ProviderRefused(_) => Self::ResetRefused,
-            SavedResetError::ProviderUnavailable(_) => Self::ResetUnavailable,
-            SavedResetError::InvalidRequest(_) => Self::ResetInvalidRequest,
+            SavedResetError::ProviderUnavailable(_) | SavedResetError::LocalSourceUnavailable => Self::ResetUnavailable,
+            SavedResetError::InvalidRequest(_) | SavedResetError::PersonRequired => Self::ResetInvalidRequest,
             SavedResetError::ProviderCooldown(retry_at) => Self::ResetCooldown {
                 retry_at_ms: retry_at.map(|at| at.timestamp_millis()),
             },

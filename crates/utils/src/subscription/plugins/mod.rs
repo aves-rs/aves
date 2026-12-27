@@ -98,6 +98,7 @@ impl CredentialSource for CliCredentials {
             expires_at_ms: login.expires_at_ms,
             record_version: login.record_version,
             account_id: login.account_id,
+            person_id: None,
             project_id: None,
             email: login.email,
             org_name: None,
@@ -117,6 +118,7 @@ impl CredentialSource for CliCredentials {
                     record_version: login.record_version,
                     state: "ready".to_owned(),
                     account_id: login.account_id,
+                    person_id: None,
                 })
             })
             .collect();

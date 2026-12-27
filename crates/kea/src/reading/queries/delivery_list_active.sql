@@ -1,0 +1,1 @@
+SELECT id, origin, account_id, kind, source_path, reference, remote_id, document_id, state, failure, created_at, updated_at FROM deliveries WHERE state IN ('uploading', 'upload_failed', 'upload_unknown', 'awaiting_return', 'returning') AND (?1 IS NULL OR account_id = ?1) ORDER BY created_at, id

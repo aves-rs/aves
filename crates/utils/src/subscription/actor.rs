@@ -77,7 +77,7 @@ impl Actor {
                 let registry = Arc::clone(&observation.registry);
                 tokio::spawn(async move {
                     let response = registry
-                        .use_saved_reset(&provider, &account, &request_id, kind.as_deref())
+                        .use_saved_reset(&provider, &account, None, &request_id, kind.as_deref())
                         .await
                         .map(|(outcome, decided_at)| SubscriptionResponse::SavedResetUsed {
                             outcome: outcome.into(),
@@ -118,8 +118,8 @@ fn observe(registry: Arc<Registry>, context: BusRpcContext, cancel: Cancellation
 
     tokio::spawn(async move {
         registry
-            .refresh_loop_observed(cancel, move |entries| {
-                let _ = sender.try_send(entries);
+            .refresh_loop_observed(cancel, move |snapshot| {
+                let _ = sender.try_send(snapshot.entries);
                 std::future::ready(())
             })
             .await;

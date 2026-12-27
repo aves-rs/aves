@@ -1,0 +1,1 @@
+INSERT INTO deliveries (id, origin, account_id, kind, source_path, reference, remote_id, document_id, state, failure, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, ?9)

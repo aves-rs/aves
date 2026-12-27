@@ -12,7 +12,6 @@ resolver = "2"
 [workspace.package]
 authors = ["Aves Authors <engineering@sluice.trade>"]
 edition = "2024"
-version = "0.1.0"
 
 # aves-utils is git-only and resolves Aves crates by registry version so a git
 # consumer unifies them with its own registry Aves; this patch keeps the
@@ -29,11 +28,9 @@ android-native-keyring-store = { version = "=2.0.0" }
 apple-native-keyring-store = { version = "=1.0.3", features = ["protected"] }
 arc-malachitebft-app-channel = { version = "=0.8.2" } # 0.9.0 brings in super old js-sys dependency via an old wasm-bindgen dependency
 arc-malachitebft-codec = { version = "=0.8.2" }
-arc-malachitebft-config = { version = "=0.8.2" }
 arc-malachitebft-core-consensus = { version = "=0.8.2" }
 arc-malachitebft-core-types = { version = "=0.8.2", features = ["serde"] }
 arc-malachitebft-engine = { version = "=0.8.2" }
-arc-malachitebft-metrics = { version = "=0.8.2" }
 arc-malachitebft-network = { version = "=0.8.2" }
 arc-malachitebft-signing = { version = "=0.8.2" }
 arc-malachitebft-sync = { version = "=0.8.2" }
@@ -42,7 +39,7 @@ async-imap = { version = "=0.12.0", default-features = false, features = [
   "tokio",
 ] }
 aes = { version = "=0.9.4" }
-async-trait = { version = "=0.1.92" }
+async-trait = { version = "=0.1.95" }
 axum = { version = "=0.8.9", default-features = false, features = [
   "http1",
   "json",
@@ -54,10 +51,10 @@ bytes = { version = "=1.12.2", default-features = false }
 cbc = { version = "=0.2.1" }
 chacha20poly1305 = { version = "=0.11.0" }
 chrono = { version = "=0.4.46", features = ["serde"] }
-croner = { version = "=5.1.1" }
+croner = { version = "=5.1.2" }
 dom_smoothie = { version = "=0.20.0" }
 ed25519-dalek = { version = "=3.0.0" }
-feed-rs = { version = "=3.1.0" }
+feed-rs = { version = "=3.1.1" }
 futures-util = { version = "=0.3.34" }
 gethostname = { version = "=1.1.0" }
 getrandom = { version = "=0.4.4" }
@@ -69,8 +66,8 @@ iroh-blobs = { version = "=0.105.0", default-features = false, features = ["fs-s
 iroh-gossip = { version = "=0.103.0" }
 jsonwebtoken = { version = "=12.0.0", default-features = false, features = ["rust_crypto"] }
 keyring = { version = "=4.2.0", features = ["v1"] }
-keyring-core = { version = "=1.1.0" }
-lettre = { version = "=0.11.26", default-features = false, features = [
+keyring-core = { version = "=1.1.1" }
+lettre = { version = "=0.11.27", default-features = false, features = [
   "tokio1",
   "tokio1-rustls-tls",
   "rustls",
@@ -79,7 +76,8 @@ lettre = { version = "=0.11.26", default-features = false, features = [
   "smtp-transport",
   "builder",
 ] }
-mail-parser = { version = "=1.0.6" }
+lopdf = { version = "=0.48.0", default-features = false }
+mail-parser = { version = "=1.1.2" }
 num-integer = { version = "=0.1.47" }
 oxc = { version = "=0.164.0", features = [
   "codegen",
@@ -87,9 +85,9 @@ oxc = { version = "=0.164.0", features = [
   "transformer",
 ] }
 pkcs8 = { version = "=0.11.0", features = ["alloc"] }
-proc-macro2 = { version = "=1.0.107" }
+proc-macro2 = { version = "=1.0.113" }
 quick-xml = { version = "=0.43.0" }
-quota-core = { git = "https://github.com/cortexkit/insula", tag = "v0.7.0" }
+quota-core = { git = "https://github.com/cortexkit/insula", tag = "v0.11.2" }
 quote = { version = "=1.0.47" }
 ractor = { version = "=0.15.10", features = ["async-trait"] } # exact version required by malachite
 rand = { version = "=0.10.5" }
@@ -107,30 +105,30 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde-big-array = { version = "=0.5.1" }
 serde_json = { version = "=1.0.157" }
 sha2 = { version = "=0.11.3" }
-slack-morphism = { version = "=2.35.0", default-features = false, features = [
+slack-morphism = { version = "=2.36.0", default-features = false, features = [
   "hyper",
 ] }
 specta = { version = "=2.0.0-rc.29", features = [
   "derive",
   "serde_json1",
 ] }
-syn = { version = "=3.0.10", features = ["full"] }
+syn = { version = "=3.0.11", features = ["full"] }
 teloxide-core = { version = "=0.13.0", default-features = false, features = [
   "rustls",
 ] }
 tempfile = { version = "=3.27.0" }
 thiserror = { version = "=2.0.24" }
-tokio = { version = "=1.55.0", features = ["full"] }
+tokio = { version = "=1.55.1", features = ["full"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
 tokio-stream = { version = "=0.1.19" }
 tokio-util = { version = "=0.7.20" }
 toml = { version = "=1.2.3" }
 tower = { version = "=0.5.3" }
 tracing = { version = "=0.1.45" }
-turbovault-core = { version = "=5.0.0" }
-turbovault-parser = { version = "=5.0.0" }
-turbovault-tools = { version = "=5.0.0" }
-turbovault-vault = { version = "=5.0.0" }
+turbovault-core = { version = "=6.0.0" }
+turbovault-parser = { version = "=6.0.0" }
+turbovault-tools = { version = "=6.0.0" }
+turbovault-vault = { version = "=6.0.0" }
 turso = { version = "=0.8.4", default-features = false }
 url = { version = "=2.5.9" }
 uuid = { version = "=1.30.0", features = ["serde", "v4"] }

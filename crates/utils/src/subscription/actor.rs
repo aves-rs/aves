@@ -116,9 +116,10 @@ impl Actor {
 fn observe(registry: Arc<Registry>, context: BusRpcContext, cancel: CancellationToken) {
     let (sender, mut receiver) = mpsc::channel::<Vec<ProviderUsage>>(DEFAULT_BUFFER_SIZE);
 
+    let refresh_cancel = cancel.clone();
     tokio::spawn(async move {
         registry
-            .refresh_loop_observed(cancel, move |snapshot| {
+            .refresh_loop_observed(refresh_cancel, move |snapshot| {
                 let _ = sender.try_send(snapshot.entries);
                 std::future::ready(())
             })
@@ -132,7 +133,11 @@ fn observe(registry: Arc<Registry>, context: BusRpcContext, cancel: Cancellation
                 continue;
             }
             last_recorded = Some(Instant::now());
-            let entries = entries.iter().map(projection).collect();
+            let mut entries: Vec<_> = entries.iter().map(projection).collect();
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                _ = super::antigravity::refresh(&context, &mut entries) => {}
+            }
             match dispatch_record_allowance(&context, RecordAllowanceInput { entries }).await {
                 Ok(_) | Err(DiscussError::AccountingUnavailable) => {}
                 Err(error) => tracing::warn!(%error, "Could not record allowance snapshot"),
